@@ -6,8 +6,11 @@ burn-in, then 64 scored; each decision scored equally often within a source; 1 g
 
 Losses, on the scored decisions:
     policy   KL(Exeggcute's blend || the model's policy) where the decision has a label (no imitation of the strong bots)
-    value    the cross-entropy of the outcome (win / loss / tie, from the observer's side) for the value head; its gradient
-             reaches the shared trunk at --value-trunk-scale (0.25, the 1.3M recipe's), the value head at full strength
+    value    the cross-entropy, for the value head, of self-play's target: the categorical lambda-return (--value-lambda 0.8)
+             on the EMA weights' own predictions, from the outcome (win / loss / tie, the observer's side) after the game's
+             last decision, or from the prediction where a window stops mid-game; lambda goes from 1 (the outcome alone) to
+             0.8 over the first --value-lambda-ramp steps. Its gradient reaches the shared trunk at --value-trunk-scale (0.25,
+             the 1.3M recipe's), the value head at full strength. (Validation reports it against the outcome, comparably.)
 The recurrence runs the whole window; the gradient is cut every --bptt steps (the state carries across the cut), as
 self-play's chunks do. AdamW, warm-up then cosine decay, gradient clip 1, bf16 on GPU, EMA 0.999 of the weights.
 
@@ -51,6 +54,7 @@ class EventWindows(ds.Windows):
         w = super()._item(game, start, lo, hi, source)
         n = game["legal"].shape[0]
         end = min(start + self.size, n)
+        w["at_end"] = np.array(end == n)  # (the window holds the game's last decision: the outcome follows it)
         for key in ("events", "n_events"):
             a = game[key][start:end]
             if len(a) < self.size:
@@ -79,8 +83,53 @@ def outcome_target(win: torch.Tensor) -> torch.Tensor:
     return torch.stack([win == 1.0, win == 0.0, (win > 0.0) & (win < 1.0)], -1).float()
 
 
-def run_window(model, batch: dict, device, args, amp: bool, train: bool):
-    """Losses and statistics of one batch of windows; with train, backpropagates chunk by chunk (gradients summed)."""
+@torch.no_grad()
+def window_values(model, batch: dict, device, amp: bool) -> torch.Tensor:
+    """The value head's (win, loss, tie) probabilities at every step of the windows [B, W, 3] (no gradient)."""
+    ids, floats = flat_inputs(batch, device)
+    ev = batch["events"].to(device, non_blocking=True)
+    nev = batch["n_events"].to(device, non_blocking=True)
+    legal = batch["legal"].to(device, non_blocking=True)
+    valid = batch["valid"].to(device)
+    B, W = valid.shape
+    h = torch.zeros(B, model.cfg.d, device=device)
+    out = torch.zeros(B, W, 3, device=device)
+    for k in range(W):
+        legal_k = legal[:, k].clone()
+        legal_k[legal_k.sum(-1) == 0, 0] = 1
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+            _, value, h_new = model.step(ids[:, k], floats[:, k], ev[:, k], nev[:, k], legal_k, h)
+        h = torch.where(valid[:, k, None], h_new.float(), h)
+        out[:, k] = torch.softmax(value.float(), -1)
+    return out
+
+
+def lambda_targets(values: torch.Tensor, batch: dict, lam: float, device) -> torch.Tensor:
+    """Self-play's value targets on the windows: the categorical lambda-return xi_t = (1 - lam) v(x_{t+1}) + lam xi_{t+1},
+    backward from the outcome (one-hot) after the game's last decision, or, where a window stops before the game's end, from
+    the prediction at its last decision. `values` are the target network's (the EMA's) predictions."""
+    valid = batch["valid"].to(device)
+    B, W = valid.shape
+    outcome = outcome_target(batch["win"].to(device))
+    at_end = batch["at_end"].to(device).bool()
+    last = valid.long().sum(1) - 1  # (each window's last decision)
+    xi = torch.zeros(B, W, 3, device=device)
+    nxt_v = torch.zeros(B, 3, device=device)
+    nxt_xi = torch.zeros(B, 3, device=device)
+    for k in range(W - 1, -1, -1):
+        is_last = last == k
+        tgt = (1 - lam) * nxt_v + lam * nxt_xi
+        tgt = torch.where((is_last & at_end)[:, None], outcome, tgt)
+        tgt = torch.where((is_last & ~at_end)[:, None], values[:, k], tgt)
+        xi[:, k] = torch.where(valid[:, k, None], tgt, torch.zeros_like(tgt))
+        nxt_v = torch.where(valid[:, k, None], values[:, k], nxt_v)
+        nxt_xi = torch.where(valid[:, k, None], tgt, nxt_xi)
+    return xi
+
+
+def run_window(model, batch: dict, device, args, amp: bool, train: bool, value_targets: torch.Tensor | None = None):
+    """Losses and statistics of one batch of windows; with train, backpropagates chunk by chunk (gradients summed). The
+    value head's target: `value_targets` [B, W, 3] (lambda-returns) or else the outcome; accuracy is always the outcome's."""
     ids, floats = flat_inputs(batch, device)
     ev = batch["events"].to(device, non_blocking=True)
     nev = batch["n_events"].to(device, non_blocking=True)
@@ -116,7 +165,8 @@ def run_window(model, batch: dict, device, args, amp: bool, train: bool):
                 mv = scored[:, k]
                 if bool(mv.any()):
                     lv = torch.log_softmax(value.float(), -1)
-                    ce = -(target * lv).sum(-1)
+                    vt = value_targets[:, k] if value_targets is not None else target
+                    ce = -(vt * lv).sum(-1)
                     loss = loss + args.value_weight * (ce * mv).sum() / n_val
                     st["ce"] += float((ce * mv).sum().detach())
                     pred = lv[:, :2].argmax(-1)  # (win vs loss)
@@ -130,6 +180,13 @@ def run_window(model, batch: dict, device, args, amp: bool, train: bool):
     st["acc"] /= float(n_val)
     st["n_pol"], st["n_val"] = int(n_pol), int(n_val)
     return st
+
+
+def value_lambda(step: int, args) -> float:
+    if args.value_lambda >= 1.0 or args.value_lambda_ramp <= 0:
+        return min(1.0, args.value_lambda)
+    t = min(1.0, step / args.value_lambda_ramp)
+    return 1.0 + t * (args.value_lambda - 1.0)
 
 
 def lr_at(step: int, args) -> float:
@@ -156,6 +213,9 @@ def main() -> None:
     ap.add_argument("--clip", type=float, default=1.0)
     ap.add_argument("--value-weight", type=float, default=1.0)
     ap.add_argument("--value-trunk-scale", type=float, default=0.25)
+    ap.add_argument("--value-lambda", type=float, default=0.8, help="the value target: self-play's categorical lambda-return on the "
+                                                                    "EMA's predictions (1: the outcome alone)")
+    ap.add_argument("--value-lambda-ramp", type=int, default=5000, help="steps over which lambda goes from 1 (the outcome) to --value-lambda")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--val-every", type=int, default=2000)
     ap.add_argument("--val-batches", type=int, default=40, help="validation batches per check (a fixed prefix of the held-out windows)")
@@ -275,8 +335,14 @@ def main() -> None:
         for g in opt.param_groups:
             g["lr"] = lr_at(state["step"], args)
         opt.zero_grad(set_to_none=True)
+        lam = value_lambda(state["step"], args)
         for _ in range(args.accum):
-            st = run_window(model, next(it), device, args, amp, train=True)
+            batch = next(it)
+            vt = None
+            if lam < 1.0:
+                ema.eval()
+                vt = lambda_targets(window_values(ema, batch, device, amp), batch, lam, device)
+            st = run_window(model, batch, device, args, amp, train=True, value_targets=vt)
             for k in sums:
                 sums[k] += st[k] / args.accum
         if args.accum > 1:
@@ -292,8 +358,9 @@ def main() -> None:
         n_sum += 1
         if state["step"] % 100 == 0:
             dt = time.time() - t0
-            log(out, f"step {state['step']} lr {lr_at(state['step'], args):.2e} | KL {sums['kl'] / n_sum:.4f} top-1 {sums['top1'] / n_sum:.3f} "
-                     f"value CE {sums['ce'] / n_sum:.4f} acc {sums['acc'] / n_sum:.3f} | {n_sum / dt:.2f} steps/s")
+            log(out, f"step {state['step']} lr {lr_at(state['step'], args):.2e} lambda {value_lambda(state['step'], args):.3f} | KL "
+                     f"{sums['kl'] / n_sum:.4f} top-1 {sums['top1'] / n_sum:.3f} value CE (vs its target) {sums['ce'] / n_sum:.4f} "
+                     f"accuracy (vs the outcome) {sums['acc'] / n_sum:.3f} | {n_sum / dt:.2f} steps/s")
             t0, sums, n_sum = time.time(), {k: 0.0 for k in sums}, 0
         if state["step"] % args.val_every == 0:
             validate()
