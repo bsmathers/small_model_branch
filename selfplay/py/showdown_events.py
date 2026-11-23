@@ -34,7 +34,7 @@ KIND = {name: i for i, name in enumerate(
     "HitCount Prepare MustRecharge Activate FieldActivate Start End OHKO Crit SuperEffective Resisted Immune Transform".split())}
 STATUS = {"": 0, "slp": 1, "psn": 2, "brn": 3, "frz": 4, "par": 5, "tox": 6}
 CANT = {"slp": 0, "frz": 1, "par": 2, "partiallytrapped": 3, "flinch": 4, "disable": 5, "recharge": 6, "nopp": 7}
-DAMAGE = {"": 0, "psn": 1, "brn": 2, "confusion": 3, "leechseed": 4, "recoil": 5}
+DAMAGE = {"": 0, "psn": 1, "tox": 1, "brn": 2, "confusion": 3, "leechseed": 4, "recoil": 5}  # (newer logs: "[from] tox")
 HEAL = {"": 0, "silent": 1, "drain": 2}
 BOOST = {"atk": 1, "def": 2, "spe": 3, "spa": 4, "spd": 5, "accuracy": 6, "evasion": 7}  # (0: Attack from Rage)
 FAIL = {"": 0, "slp": 1, "psn": 2, "brn": 3, "frz": 4, "par": 5, "tox": 6, "substitute": 7}  # (8: Substitute, [weak])
@@ -200,7 +200,8 @@ class ShowdownLog:
             elif cmd == "-activate":
                 actor = self._ident(args[0]) if args[0] else (None, 0)
                 what = next((_effect(a) for a in pos[1:] if a), "")
-                row("Activate", actor=actor, reason=ACTIVATE.get(what, -1))
+                if what in ACTIVATE:  # (newer Showdown versions add effects the Gen 1 engine has no event for: no row)
+                    row("Activate", actor=actor, reason=ACTIVATE[what])
             elif cmd == "-fieldactivate":
                 row("FieldActivate")
             elif cmd == "-start":
@@ -212,13 +213,14 @@ class ShowdownLog:
                     of = next((k for k in kw if k.startswith("[of]")), None)
                     row("Start", actor=self._ident(args[0]), target=self._ident(of[4:].strip()) if of else None, reason=9,
                         num=types[0] | (types[-1] << 4))
-                else:
+                elif what in START:
                     move = MOVES.get(to_id(pos[2]), 0) if what in ("disable", "mimic") and len(pos) > 2 else 0
-                    row("Start", actor=self._ident(args[0]), move=move, reason=START.get(what, -1))
+                    row("Start", actor=self._ident(args[0]), move=move, reason=START[what])
             elif cmd == "-end":
                 what = _effect(pos[1])
-                reason = END_SILENT.get(what, -1) if "[silent]" in kw else END.get(what, -1)
-                row("End", actor=self._ident(args[0]), reason=reason)
+                reason = END_SILENT.get(what) if "[silent]" in kw else END.get(what)
+                if reason is not None:  # (e.g. newer logs' "-end|...|Wrap|[partiallytrapped]": no engine event, no row)
+                    row("End", actor=self._ident(args[0]), reason=reason)
             elif cmd == "-ohko":
                 row("OHKO")
             elif cmd == "-crit":
