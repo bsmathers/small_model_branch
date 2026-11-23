@@ -43,6 +43,7 @@ sys.path.insert(0, str(REPO))
 from metamon.recurrent import dataset as ds  # noqa: E402
 from metamon.recurrent.model import FLOAT_KEYS, ID_KEYS  # noqa: E402
 from model import Config, SelfPlayModel, count_parameters  # noqa: E402
+from cpus import available_cpus  # noqa: E402
 
 
 class EventWindows(ds.Windows):
@@ -221,7 +222,7 @@ def main() -> None:
     ap.add_argument("--val-batches", type=int, default=40, help="validation batches per check (a fixed prefix of the held-out windows)")
     ap.add_argument("--patience", type=int, default=10, help="validations without improvement before stopping (0: never)")
     ap.add_argument("--min-delta", type=float, default=1e-4)
-    ap.add_argument("--workers", type=int, default=min(12, os.cpu_count() or 1))
+    ap.add_argument("--workers", type=int, default=min(12, available_cpus()))
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--width", type=int, default=288)

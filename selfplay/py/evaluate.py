@@ -30,6 +30,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO))
 from model import Config, SelfPlayModel  # noqa: E402
 from pkrl import Env  # noqa: E402
+from cpus import available_cpus  # noqa: E402
 
 # the 1.3M reference model (weights_10000.pt: the recurrent 1.3M model distilled from Exeggcute, then fine-tuned on the strong
 # bots' play), versioned in the repository
@@ -112,7 +113,7 @@ def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float 
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     amp = (device.type == "cuda") if amp is None else amp
     games = max(4, -(-games // 4) * 4)
-    env = Env(games, threads or os.cpu_count() or 1, seed, tables, teams, share_a=share_a, max_turns=max_turns, lib=lib)
+    env = Env(games, threads or available_cpus(), seed, tables, teams, share_a=share_a, max_turns=max_turns, lib=lib)
     env.set_paired(True)
     t0 = time.time()
     try:

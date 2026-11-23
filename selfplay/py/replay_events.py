@@ -30,6 +30,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1]))
 from showdown_events import ShowdownLog  # noqa: E402
+from cpus import available_cpus  # noqa: E402
 
 MAX_EVENTS = 32
 FIELDS = 12
@@ -142,7 +143,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("raw_dir")
     ap.add_argument("out_dir")
-    ap.add_argument("--workers", type=int, default=os.cpu_count())
+    ap.add_argument("--workers", type=int, default=available_cpus())
     ap.add_argument("--only", default=None, help="a trajectory folder: only the games it has")
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
@@ -155,6 +156,15 @@ def main() -> None:
     print(f"{len(files)} replays to read", flush=True)
     ok = 0
     retry = []
+    if files:
+        # one replay here first: it fills the parser's caches (Metamon's usage statistics, downloaded into METAMON_CACHE_DIR on
+        # first use) before the workers start, so that they do not all fetch them at once into the same folder
+        path, r = _work((files[0], args.out_dir))
+        if isinstance(r, int):
+            ok += r
+        else:
+            retry.append(path)
+        files = files[1:]
     with Pool(args.workers) as pool:
         for path, r in pool.imap_unordered(_work, [(f, args.out_dir) for f in files], chunksize=8):
             if isinstance(r, int):

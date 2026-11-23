@@ -128,7 +128,9 @@ def smoke(paths: dict, work: Path, args) -> dict:
 
     prop = torch.cuda.get_device_properties(dev) if cuda else None
     total = prop.total_memory if cuda else 64 * 2**30
-    cpus = os.cpu_count() or 1
+    from cpus import available_cpus
+
+    cpus = available_cpus()  # (a container's quota, not the host's cores)
     threads = args.threads or cpus
     name = prop.name if cuda else "cpu"
     say(f"device {name}, {total / 2**30:.1f} GiB; {cpus} CPUs")

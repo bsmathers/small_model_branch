@@ -36,6 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from model import Config, SelfPlayModel, count_parameters  # noqa: E402
 from pkrl import Env  # noqa: E402
 import evaluate as evalmod  # noqa: E402
+from cpus import available_cpus  # noqa: E402
 
 NEG = -1e4  # (log-probability of an illegal slot, finite for fp16 storage)
 
@@ -341,7 +342,7 @@ def main() -> None:
     device = torch.device(args.device)
     amp = device.type == "cuda"
     torch.manual_seed(args.seed)
-    threads = args.threads or os.cpu_count() or 1
+    threads = args.threads or available_cpus()  # (a container's quota, not the host's cores)
     env = Env(args.games, threads, args.seed, args.tables, (args.teams_a, args.teams_b), share_a=args.share_a, max_turns=args.max_turns)
     if args.init:
         model = evalmod.load_selfplay(args.init, device).train()

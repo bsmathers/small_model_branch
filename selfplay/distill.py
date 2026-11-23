@@ -30,6 +30,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 SP = REPO / "selfplay"
 sys.path.insert(0, str(SP))
+sys.path.insert(0, str(SP / "py"))
+from cpus import available_cpus  # noqa: E402
 
 SOURCES = {
     # source: (trajectories zip in --traj-repo, labels zip in --labels-repo, raw logs zip in --raw-repo)
@@ -47,7 +49,9 @@ def run(cmd: list, env: dict | None = None) -> None:
     subprocess.run([str(c) for c in cmd], check=True, env=env)
 
 
-def download(repo: str, name: str, work: Path) -> str:
+def download(repo: str, name: str, work: Path, args) -> str:
+    if args.zip_dir:  # (local copies of the archives: tests, or a machine without the network)
+        return os.path.join(args.zip_dir, name)
     from huggingface_hub import hf_hub_download
 
     say(f"downloading {repo}/{name}")
@@ -63,6 +67,32 @@ def members(path: str, suffixes: tuple[str, ...]):
     return z, out
 
 
+def _game(b: str) -> str:
+    return b.split("_")[0]
+
+
+def _raw_game(b: str) -> str:
+    return b.rsplit(".", 1)[0].replace("_", "-")
+
+
+def _extract(items, opener, dest: Path, keep: set, key, overwrite: bool = False) -> int:
+    n = 0
+    for b, ref in items:
+        if key(b) not in keep or (not overwrite and (dest / b).exists()):
+            continue
+        with opener(ref) as f, open(dest / b, "wb") as o:  # (the basename only)
+            o.write(f.read())
+        n += 1
+    return n
+
+
+def _done_with(z, args) -> None:
+    path = z.filename
+    z.close()
+    if not args.keep_zips and not args.zip_dir:
+        os.remove(path)  # (each archive is deleted once extracted: the disk holds one big archive at a time)
+
+
 def fetch_source(name: str, args, work: Path) -> Path:
     src = work / name
     traj, labels, raw = src / "trajectories", src / "labels", src / "raw"
@@ -74,44 +104,39 @@ def fetch_source(name: str, args, work: Path) -> Path:
         d.mkdir(parents=True, exist_ok=True)
     traj_zip, labels_zip, raw_zip = SOURCES[name]
     local = dict(x.split("=", 1) for x in args.local) if args.local else {}
+
+    def pick(traj_names, raw_names) -> set:
+        ids = sorted({_game(b) for b in traj_names} & {_raw_game(b) for b in raw_names})
+        every = max(1, len(ids) // args.games) if args.games else 1
+        keep = set(ids[::every])
+        say(f"{name}: {len(ids)} games with both a parsed game and a raw log; keeping every {every}th ({len(keep)})")
+        return keep
+
+    counts = {}
     if name in local:
         t_dir, l_dir, r_dir = local[name].split(",")
-        lists = {
-            "traj": [(f, os.path.join(t_dir, f)) for f in os.listdir(t_dir) if f.endswith(".json.lz4")],
-            "labels": [(f, os.path.join(l_dir, f)) for f in os.listdir(l_dir) if f.endswith(".npz")],
-            "raw": [(f, os.path.join(r_dir, f)) for f in os.listdir(r_dir) if f.endswith((".log", ".json"))],
-        }
-        opener = {k: (lambda ref: open(ref, "rb")) for k in lists}
-        zips = []
+        opener = lambda ref: open(ref, "rb")
+        t = [(f, os.path.join(t_dir, f)) for f in os.listdir(t_dir) if f.endswith(".json.lz4")]
+        l = [(f, os.path.join(l_dir, f)) for f in os.listdir(l_dir) if f.endswith(".npz")]
+        r = [(f, os.path.join(r_dir, f)) for f in os.listdir(r_dir) if f.endswith((".log", ".json"))]
+        keep = pick([b for b, _ in t], [b for b, _ in r])
+        counts = {"traj": _extract(t, opener, traj, keep, _game), "labels": _extract(l, opener, labels, keep, _game),
+                  "raw": _extract(r, opener, raw, keep, _raw_game)}
     else:
-        zt, mt = members(download(args.traj_repo, traj_zip, work), (".json.lz4", ".npz"))
-        zl, ml = members(download(args.labels_repo, labels_zip, work), (".npz",))
-        zr, mr = members(download(args.raw_repo, raw_zip, work), (".log", ".json"))
-        # (the labels repo's label files first: a game labelled in both keeps that one)
-        lists = {"traj": [m for m in mt if m[0].endswith(".json.lz4")], "labels": ml + [m for m in mt if m[0].endswith(".npz")], "raw": mr}
-        opener = {"traj": zt.open, "labels": lambda ref, zt=zt, zl=zl, ml=set(r for _, r in ml): (zl if ref in ml else zt).open(ref), "raw": zr.open}
-        zips = [zt, zl, zr]
-    game = lambda b: b.split("_")[0]
-    raw_game = lambda b: b.rsplit(".", 1)[0].replace("_", "-")
-    ids = sorted({game(b) for b, _ in lists["traj"]} & {raw_game(b) for b, _ in lists["raw"]})
-    every = max(1, len(ids) // args.games) if args.games else 1
-    keep = set(ids[::every])
-    say(f"{name}: {len(ids)} games with both a parsed game and a raw log; keeping every {every}th ({len(keep)})")
-    counts = {}
-    for kind, dest, key in (("traj", traj, game), ("labels", labels, game), ("raw", raw, raw_game)):
-        n = 0
-        for b, ref in lists[kind]:
-            if key(b) not in keep or (dest / b).exists():
-                continue
-            with opener[kind](ref) as f, open(dest / b, "wb") as o:  # (the basename only)
-                o.write(f.read())
-            n += 1
-        counts[kind] = n
-    for z in zips:
-        path = z.filename
-        z.close()
-        if not args.keep_zips:
-            os.remove(path)  # (the zips are no longer needed)
+        # one archive on disk at a time (the strong source's parsed games are 14 GB): the raw logs' list first (small), then
+        # the parsed games, extracted and deleted, then the labels (which replace any label file the games' archive had),
+        # then the raw logs
+        zr, mr = members(download(args.raw_repo, raw_zip, work, args), (".log", ".json"))
+        zt, mt = members(download(args.traj_repo, traj_zip, work, args), (".json.lz4", ".npz"))
+        keep = pick([b for b, _ in mt if b.endswith(".json.lz4")], [b for b, _ in mr])
+        counts["traj"] = _extract([m for m in mt if m[0].endswith(".json.lz4")], zt.open, traj, keep, _game)
+        _extract([m for m in mt if m[0].endswith(".npz")], zt.open, labels, keep, _game)
+        _done_with(zt, args)
+        zl, ml = members(download(args.labels_repo, labels_zip, work, args), (".npz",))
+        counts["labels"] = _extract(ml, zl.open, labels, keep, _game, overwrite=True)
+        _done_with(zl, args)
+        counts["raw"] = _extract(mr, zr.open, raw, keep, _raw_game)
+        _done_with(zr, args)
     marker.write_text(f"{len(keep)} games: {counts}\n")
     say(f"{name}: extracted {counts}")
     return src
@@ -129,12 +154,13 @@ def main() -> None:
                     help="a 1.3M PolicyValueModel to play at every validation (default: the reference weights_10000.pt in the repository; "
                          "'none': no games)")
     ap.add_argument("--eval-games", type=int, default=1000)
-    ap.add_argument("--workers", type=int, default=os.cpu_count())
+    ap.add_argument("--workers", type=int, default=available_cpus(), help="processes for parsing and building (default: the CPUs this container may use)")
     ap.add_argument("--traj-repo", default="bsmathers/labeled_gen1_retrajectories")
     ap.add_argument("--labels-repo", default="bsmathers/gen1ou-labels-backup")
     ap.add_argument("--raw-repo", default="bsmathers/raw_replays")
     ap.add_argument("--local", action="append", default=[], help="source=TRAJ_DIR,LABELS_DIR,RAW_DIR: local folders instead of the downloads")
     ap.add_argument("--keep-zips", action="store_true")
+    ap.add_argument("--zip-dir", default=None, help="a folder with the archives already downloaded (their dataset names), instead of downloading")
     ap.add_argument("--skip-setup", action="store_true", help="(no engine or library: no games against --eval-weights)")
     args = ap.parse_args(argv)
     work = Path(args.work)
