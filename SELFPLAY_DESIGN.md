@@ -1,6 +1,6 @@
 # Self-play from scratch: design
 
-Goal: a ~5M-parameter Gen 1 OU policy/value model with a recurrent history and direct reading of the battle log, trained
+Goal: a ~7.6M-parameter Gen 1 OU policy/value model (5.5M at first; raised 2026-11-20: width 288, 7 layers) with a recurrent history and direct reading of the battle log, trained
 from scratch by Ataraxos-style self-play on one RTX 4090 (24 GB). Zig does everything that is not the network (engine,
 observations, log tokens, legal masks, rewards) in-process; PyTorch does the network (acting and training) on the GPU.
 
@@ -69,19 +69,19 @@ Changed for one GPU:
    measured. If it exceeds 2× a target, the next iteration's lr multiplier drops by 1.5×; below 0.5× the target, it rises
    by 1.5× (never above `lr_sched`). Target KL = 0.01 per iteration (an educated guess; logged so it can be tuned).
 
-## 2. The model (~5.1M parameters, width 256)
+## 2. The model (7,635,651 parameters: width 288, 7 layers, ff 864)
 
 One step per decision of one player, recurrent through a carried state token, as in the 1.3M model, with the "last turn"
 features replaced by a reading of the battle log since that player's previous decision (the Gen 3 model's idea).
 
-**Log encoder (≈1.0M).** The pkmn engine's own protocol log (binary events: move, switch, damage, heal, status, boost,
+**Log encoder (≈1.2M at width 288; figures below are for the first width, 256).** The pkmn engine's own protocol log (binary events: move, switch, damage, heal, status, boost,
 cant, faint, crit, miss, activate, start/end, ...) is tokenized in Zig per player's view: each event is up to 12 fields
 (kind, actor side/slot, target side/slot, move, species, status, reason, two numbers, flags). Numbers are Showdown's: our
 exact HP, the opponent's HP as its public percentage. Each field: a 32-wide embedding; the 12 are concatenated (384) →
 MLP 384 → 512 → 256 → LayerNorm (≈0.33M). Then one transformer layer (width 256, 8 heads, ff 768) over up to 32 events plus
 a summary token (≈0.66M); the summary is the update token.
 
-**Core (≈3.9M).** 16 tokens: carried state, update token, 6 own Pokémon, 6 opponent Pokémon, field/request, value token.
+**Core (≈5.8M at width 288, 7 layers, 9 heads, ff 864; ≈3.9M at the first 256 / 6 / 768).** 16 tokens: carried state, update token, 6 own Pokémon, 6 opponent Pokémon, field/request, value token.
 The Pokémon and field tokens come from the existing native features (rnative.zig, already exact against the Python
 pipeline). 6 pre-LayerNorm transformer layers, width 256, 8 heads (32 wide, like the native search's), ff 768.
 
@@ -134,6 +134,23 @@ iteration ≈ 70k decisions/s ≈ 250M decisions per hour (Ataraxos: about 1.9B 
 4. **Evaluation**: games against TaurosV0 every N iterations (the new model as a policy server for the duel harness, which
    then also has to send the protocol events), and against the 1.3M model. Not yet.
 5. **Launcher** — done (selfplay/launch.py): setup, a GPU smoke test that measures the settings, then training after approval.
+
+## Stage 1: distillation from Exeggcute (a cheap machine), then self-play (the 4090)
+
+1. **Distil** (`selfplay/distill.py --work /root/work/distill [--games N] [--eval-weights weights_10000.pt]`): downloads the
+   parsed games, Exeggcute's labels and the raw logs (public datasets), computes each decision's battle-log rows
+   (`py/replay_events.py`: the parser's own state boundaries, then `py/showdown_events.py`, a Showdown-text converter exact
+   against the engine on 2,200 random games replayed in Showdown: 394,460 update views, 0 different), builds the games with
+   them (`metamon.recurrent.build --events`) and trains (`py/distill_selfplay.py`): KL to Exeggcute's blend, no imitation
+   of the strong bots; the outcome (win/loss/tie) for the value head, its gradient into the trunk at 0.25; windows of 32 +
+   64 decisions, gradient cut every 16; EMA; early stopping on validation. Output: `WORK/run/weights_best.pt`.
+2. **Self-play** (`selfplay/launch.py --init weights_best.pt --eval-opponent w10000=pv:weights_10000.pt`): the schedules
+   start at Ataraxos iteration 50 (learning rate under its cap, magnet 0.016 instead of 0.05) and the first 3 iterations
+   train the value head only (the policy fixed), so that the first advantages come from a value head calibrated on
+   self-play.
+3. **Evaluation during training** (`py/evaluate.py`, every 25 iterations): paired games in the self-play environment (games
+   2k and 2k+1 the same teams, sides swapped; the same pairs at every evaluation) of the EMA weights against fixed players:
+   the 1.3M models (`pv:`, from the environment's native features, their exact training input) and the starting weights.
 
 ## Running it (GPU machine)
 

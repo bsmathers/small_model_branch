@@ -1,0 +1,186 @@
+"""Stage 1 on one machine: distil Exeggcute into the self-play model, the starting point of the self-play run.
+
+    python selfplay/distill.py --work /root/work/distill                       # everything, resumable
+    python selfplay/distill.py --work /root/work/distill --games 30000 --eval-weights /root/weights_10000.pt
+
+Stages (each skipped when done; run the same command again after an interruption):
+  1. setup        Zig, the pkmn engine, libpkrl (for the games against --eval-weights), the teams, the feature tables
+                  (selfplay/launch.py's setup)
+  2. data         per source (human, strong): the parsed games (bsmathers/labeled_gen1_retrajectories), Exeggcute's labels
+                  (bsmathers/gen1ou-labels-backup <source>_labels.zip) and the raw logs (bsmathers/raw_replays), public; with
+                  --games N, about N games per source (both points of view), the same games in all three
+  3. events       selfplay/py/replay_events.py: each decision's battle-log rows
+  4. build        metamon.recurrent.build --events: features, labels and rows per game (WORK/<source>/built_ev)
+  5. train        selfplay/py/distill_selfplay.py (WORK/run): KL to Exeggcute's blend + the outcome for the value head
+The model: WORK/run/weights_best.pt. Then on the GPU machine:
+    python selfplay/launch.py ... or train_selfplay.py OUT --init weights_best.pt --eval-opponent w10000=pv:weights_10000.pt
+Extra arguments after `--` go to distill_selfplay.py (e.g. -- --batch 128 --accum 2).
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+SP = REPO / "selfplay"
+sys.path.insert(0, str(SP))
+
+SOURCES = {
+    # source: (trajectories zip in --traj-repo, labels zip in --labels-repo, raw logs zip in --raw-repo)
+    "human": ("human.zip", "human_labels.zip", "human_logs.zip"),
+    "strong": ("strong_bot.zip", "strong_labels.zip", "strong_model_replays.zip"),
+}
+
+
+def say(text: str) -> None:
+    print(f"{time.strftime('%H:%M:%S')} distill: {text}", flush=True)
+
+
+def run(cmd: list, env: dict | None = None) -> None:
+    say("$ " + " ".join(str(c) for c in cmd))
+    subprocess.run([str(c) for c in cmd], check=True, env=env)
+
+
+def download(repo: str, name: str, work: Path) -> str:
+    from huggingface_hub import hf_hub_download
+
+    say(f"downloading {repo}/{name}")
+    return hf_hub_download(repo_id=repo, repo_type="dataset", filename=name, local_dir=str(work / "hf"))
+
+
+def members(path: str, suffixes: tuple[str, ...]):
+    """A zip's files with these suffixes, by basename (no folders, no hidden files: nothing outside the destination)."""
+    z = zipfile.ZipFile(path)
+    out = [(os.path.basename(m), m) for m in z.namelist()
+           if not m.endswith("/") and not m.startswith("__MACOSX") and not os.path.basename(m).startswith(".")
+           and os.path.basename(m).endswith(suffixes)]
+    return z, out
+
+
+def fetch_source(name: str, args, work: Path) -> Path:
+    src = work / name
+    traj, labels, raw = src / "trajectories", src / "labels", src / "raw"
+    marker = src / ".data_done"
+    if marker.exists():
+        say(f"{name}: data already here ({marker.read_text().strip()})")
+        return src
+    for d in (traj, labels, raw):
+        d.mkdir(parents=True, exist_ok=True)
+    traj_zip, labels_zip, raw_zip = SOURCES[name]
+    local = dict(x.split("=", 1) for x in args.local) if args.local else {}
+    if name in local:
+        t_dir, l_dir, r_dir = local[name].split(",")
+        lists = {
+            "traj": [(f, os.path.join(t_dir, f)) for f in os.listdir(t_dir) if f.endswith(".json.lz4")],
+            "labels": [(f, os.path.join(l_dir, f)) for f in os.listdir(l_dir) if f.endswith(".npz")],
+            "raw": [(f, os.path.join(r_dir, f)) for f in os.listdir(r_dir) if f.endswith((".log", ".json"))],
+        }
+        opener = {k: (lambda ref: open(ref, "rb")) for k in lists}
+        zips = []
+    else:
+        zt, mt = members(download(args.traj_repo, traj_zip, work), (".json.lz4", ".npz"))
+        zl, ml = members(download(args.labels_repo, labels_zip, work), (".npz",))
+        zr, mr = members(download(args.raw_repo, raw_zip, work), (".log", ".json"))
+        # (the labels repo's label files first: a game labelled in both keeps that one)
+        lists = {"traj": [m for m in mt if m[0].endswith(".json.lz4")], "labels": ml + [m for m in mt if m[0].endswith(".npz")], "raw": mr}
+        opener = {"traj": zt.open, "labels": lambda ref, zt=zt, zl=zl, ml=set(r for _, r in ml): (zl if ref in ml else zt).open(ref), "raw": zr.open}
+        zips = [zt, zl, zr]
+    game = lambda b: b.split("_")[0]
+    raw_game = lambda b: b.rsplit(".", 1)[0].replace("_", "-")
+    ids = sorted({game(b) for b, _ in lists["traj"]} & {raw_game(b) for b, _ in lists["raw"]})
+    every = max(1, len(ids) // args.games) if args.games else 1
+    keep = set(ids[::every])
+    say(f"{name}: {len(ids)} games with both a parsed game and a raw log; keeping every {every}th ({len(keep)})")
+    counts = {}
+    for kind, dest, key in (("traj", traj, game), ("labels", labels, game), ("raw", raw, raw_game)):
+        n = 0
+        for b, ref in lists[kind]:
+            if key(b) not in keep or (dest / b).exists():
+                continue
+            with opener[kind](ref) as f, open(dest / b, "wb") as o:  # (the basename only)
+                o.write(f.read())
+            n += 1
+        counts[kind] = n
+    for z in zips:
+        path = z.filename
+        z.close()
+        if not args.keep_zips:
+            os.remove(path)  # (the zips are no longer needed)
+    marker.write_text(f"{len(keep)} games: {counts}\n")
+    say(f"{name}: extracted {counts}")
+    return src
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    extra = argv[argv.index("--") + 1:] if "--" in argv else []
+    argv = argv[: argv.index("--")] if "--" in argv else argv
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--work", default=os.path.expanduser("~/work/distill"))
+    ap.add_argument("--mix", action="append", default=[], help="source=weight (default human=0.4, strong=0.6: the 1.3M recipe's)")
+    ap.add_argument("--games", type=int, default=0, help="about this many games per source (0: all)")
+    ap.add_argument("--eval-weights", default=None, help="a 1.3M PolicyValueModel (e.g. weights_10000.pt): games against it at every validation")
+    ap.add_argument("--eval-games", type=int, default=1000)
+    ap.add_argument("--workers", type=int, default=os.cpu_count())
+    ap.add_argument("--traj-repo", default="bsmathers/labeled_gen1_retrajectories")
+    ap.add_argument("--labels-repo", default="bsmathers/gen1ou-labels-backup")
+    ap.add_argument("--raw-repo", default="bsmathers/raw_replays")
+    ap.add_argument("--local", action="append", default=[], help="source=TRAJ_DIR,LABELS_DIR,RAW_DIR: local folders instead of the downloads")
+    ap.add_argument("--keep-zips", action="store_true")
+    ap.add_argument("--skip-setup", action="store_true", help="(no engine or library: no games against --eval-weights)")
+    args = ap.parse_args(argv)
+    work = Path(args.work)
+    work.mkdir(parents=True, exist_ok=True)
+    mix = dict(m.split("=", 1) for m in args.mix) if args.mix else {"human": "0.4", "strong": "0.6"}
+    py = sys.executable
+    env = {**os.environ, "PYTHONPATH": f"{REPO}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
+    env.setdefault("METAMON_CACHE_DIR", str(work / "metamon-cache"))
+    os.makedirs(env["METAMON_CACHE_DIR"], exist_ok=True)
+
+    # 1. setup
+    paths = None
+    if not args.skip_setup:
+        from launch import setup
+
+        paths = setup(work)
+    tables = SP / "data" / "tables" / "tables"
+    if not (tables / "species_ids.json").exists():
+        sys.path.insert(0, str(REPO))
+        from metamon.recurrent.tables import Tables
+
+        Tables.from_dex(1).write(tables)
+    # 2-4. data, events, build
+    sources = []
+    for name, weight in mix.items():
+        if float(weight) <= 0:
+            continue
+        if name not in SOURCES:
+            raise SystemExit(f"unknown source {name} (known: {', '.join(SOURCES)})")
+        src = fetch_source(name, args, work)
+        events, built = src / "events", src / "built_ev"
+        if not (src / ".events_done").exists():
+            run([py, SP / "py" / "replay_events.py", src / "raw", events, "--workers", args.workers, "--only", src / "trajectories"], env)
+            (src / ".events_done").write_text("ok\n")
+        if not (src / ".built_done").exists():
+            run([py, "-m", "metamon.recurrent.build", src / "trajectories", src / "labels", built, tables, "--workers", args.workers,
+                 "--events", events], env)
+            (src / ".built_done").write_text("ok\n")
+        sources += ["--source", f"{name}={built}:{weight}"]
+    # 5. train
+    cmd = [py, SP / "py" / "distill_selfplay.py", work / "run", *sources, "--workers", min(12, args.workers)]
+    if args.eval_weights:
+        if paths is None:
+            raise SystemExit("--eval-weights needs the setup (the engine library): drop --skip-setup")
+        cmd += ["--eval-opponent", f"w10000=pv:{os.path.abspath(args.eval_weights)}", "--eval-games", args.eval_games,
+                "--tables", paths["tables"], "--teams-a", paths["teams_a"], "--teams-b", paths["teams_b"]]
+    run(cmd + extra, env)
+    say(f"done: {work / 'run' / 'weights_best.pt'} (start self-play with train_selfplay.py --init on it)")
+
+
+if __name__ == "__main__":
+    main()

@@ -54,6 +54,7 @@ def _load(path: Path) -> ctypes.CDLL:
     lib.pkrl_destroy.argtypes = [ctypes.c_void_p]
     lib.pkrl_error.restype = ctypes.c_char_p
     lib.pkrl_pool_sizes.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32 * 2)]
+    lib.pkrl_set_paired.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     return lib
 
 
@@ -102,6 +103,12 @@ class Env:
         if self.lib.pkrl_step(self.handle, ctypes.c_void_p(ptr), ctypes.byref(self._bufs)) != 0:
             raise RuntimeError(self.lib.pkrl_error().decode())
         return self.obs
+
+    def set_paired(self, on: bool = True) -> None:
+        """Evaluation mode (before reset): games 2k and 2k+1 play the same two teams with the sides swapped."""
+        if on and self.n_games % 2:
+            raise ValueError("paired games need an even number of games")
+        self.lib.pkrl_set_paired(self.handle, 1 if on else 0)
 
     def pool_sizes(self) -> tuple[int, int]:
         out = (ctypes.c_uint32 * 2)()

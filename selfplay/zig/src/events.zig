@@ -11,7 +11,8 @@
 //!   reason   the event's reason enum + 1 (0 none)
 //!   hp       HP as Showdown shows it: the percentage, rounded up, 99 below full, 0 fainted (both sides: the exact own HP is
 //!            in the board input)
-//!   num      a number: Turn's turn (at most 255), Switch's level, Boost's amount + 128, HitCount, Magnitude, Win's side
+//!   num      a number: Turn's turn (at most 255), Switch's level, Boost's amount + 128, HitCount, Magnitude, Win's side,
+//!            Conversion's types (type1 | type2 << 4); target: Transform's and Conversion's other Pokemon, Recoil's and drain's [of]
 //!   flags    0 (reserved)
 //! Nothing here is private: the log is what Showdown shows a spectator, with the opponent's HP as a percentage.
 const std = @import("std");
@@ -188,7 +189,11 @@ pub fn decode(log: []const u8, battle: *const Battle, viewer: usize, out: []Row,
                 ident(battle, viewer, try r.byte(), &row, F.actor_side, F.actor_species);
                 const reason = try r.byte();
                 row[F.reason] = reason +| 1;
-                if (reason == @intFromEnum(P.Start.TypeChange)) row[F.num] = try r.byte() else if (reason >= @intFromEnum(P.Start.Disable)) row[F.move] = try r.byte();
+                if (reason == @intFromEnum(P.Start.TypeChange)) {
+                    // (Conversion: the new types, type1 in the low nibble, then the Pokemon whose types were copied, [of])
+                    row[F.num] = try r.byte();
+                    ident(battle, viewer, try r.byte(), &row, F.target_side, F.target_species);
+                } else if (reason >= @intFromEnum(P.Start.Disable)) row[F.move] = try r.byte();
             },
             .Transform => {
                 ident(battle, viewer, try r.byte(), &row, F.actor_side, F.actor_species);

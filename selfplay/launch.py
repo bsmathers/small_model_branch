@@ -97,9 +97,9 @@ def fetch_teams(root: Path) -> Path:
 # ---------------------------------------------------------------- 2. smoke test
 
 
-def bytes_per_game_turn(env) -> int:
+def bytes_per_game_turn(env, d: int) -> int:
     """GPU bytes of the iteration buffers (train_selfplay.Collector) per game and turn: two rows."""
-    row = env.IDS * 2 + env.FLOATS * 2 + env.MAX_EVENTS * env.FIELDS + 1 + env.SLOTS + 3 + 256 * 2 + 8 + env.SLOTS * 2 + 3 * 2
+    row = env.IDS * 2 + env.FLOATS * 2 + env.MAX_EVENTS * env.FIELDS + 1 + env.SLOTS + 3 + d * 2 + 8 + env.SLOTS * 2 + 3 * 2
     return 2 * row + 2
 
 
@@ -148,7 +148,12 @@ def smoke(paths: dict, work: Path, args) -> dict:
     report["env_decisions_per_s"] = round(env_rate)
     env.close()
 
-    model = SelfPlayModel(Config()).to(dev)
+    if args.init:  # (measured at the size the run will train)
+        from evaluate import load_selfplay
+
+        model = load_selfplay(args.init, dev).train()
+    else:
+        model = SelfPlayModel(Config()).to(dev)
     say(f"model: {count_parameters(model):,} parameters")
 
     # acting: games per forward
@@ -213,7 +218,7 @@ def smoke(paths: dict, work: Path, args) -> dict:
     peak_reset()
 
     # turns per iteration: the iteration's buffers next to the training peak
-    per_turn = games * bytes_per_game_turn(env)
+    per_turn = games * bytes_per_game_turn(env, model.cfg.d)
     budget = 0.90 * total - train_peak - 2 * 2**30  # (headroom: the model, the acting batch, the allocator)
     t_max = max(1, int(budget // per_turn))
     t_min = max(4, -(-8 * chunks * 8 // int(2 * games * 0.9)))  # (at least 8 gradient steps per iteration)
@@ -229,7 +234,9 @@ def smoke(paths: dict, work: Path, args) -> dict:
     if smoke_dir.exists():
         for f in smoke_dir.glob("*"):
             f.unlink()
-    cmd = train_cmd(paths, smoke_dir, games, turns, chunks, threads) + ["--iterations", "2", "--device", str(dev)]
+    cmd = train_cmd(paths, smoke_dir, games, turns, chunks, threads) + ["--iterations", "2", "--device", str(dev), "--eval-every", "0"]
+    if args.init:
+        cmd += ["--init", os.path.abspath(args.init)]
     say("2 iterations: " + " ".join(cmd))
     subprocess.run(cmd, check=True)
     lines = [l for l in (smoke_dir / "log.txt").read_text().splitlines() if " iter " in l]
@@ -256,6 +263,11 @@ def main() -> None:
     ap.add_argument("--batch-chunks", type=int, default=0, help="8-decision chunks per gradient step (0: measured)")
     ap.add_argument("--threads", type=int, default=0, help="environment threads (0: the CPUs)")
     ap.add_argument("--device", default="cuda", help="cpu: only checks that the smoke test runs (needs --games and --batch-chunks)")
+    ap.add_argument("--init", default=None, help="start from these weights (selfplay/distill.py's WORK/run/weights_best.pt): "
+                                                 "train_selfplay.py --init (its schedules start later, a value warm-up first)")
+    ap.add_argument("--eval-opponent", action="append", default=[], help="NAME=pv:PATH or NAME=sp:PATH (train_selfplay.py): e.g. "
+                                                                          "w10000=pv:weights_10000.pt; with --init the start is added")
+    ap.add_argument("--eval-every", type=int, default=25)
     args = ap.parse_args()
     work = Path(args.work)
     paths = setup(work)
@@ -269,6 +281,11 @@ def main() -> None:
     for line in report.get("smoke_iterations", []):
         print("  smoke:", line)
     cmd = train_cmd(paths, work / "run", report["games"], report["turns"], report["batch_chunks"], report["threads"])
+    if args.init:
+        cmd += ["--init", os.path.abspath(args.init)]
+    for spec in args.eval_opponent:
+        cmd += ["--eval-opponent", spec]
+    cmd += ["--eval-every", str(args.eval_every)]
     print("\ntraining command:\n  " + " ".join(cmd))
     if args.smoke_only:
         return

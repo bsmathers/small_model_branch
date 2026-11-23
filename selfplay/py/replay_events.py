@@ -1,0 +1,179 @@
+"""The battle-log rows of every decision of parsed replays, for distilling into the self-play model.
+
+The recurrent pipeline's trajectories (metamon.recurrent.parse) have one state per decision of the observer (its turns and its
+forced switches). This re-parses each raw replay with the same parser and records where in the log each of those states is
+made (a turn's state, the battle at the end of that turn, at the next |turn| line; a forced switch's at the replacement's
+|switch|), then converts the log between one state
+and the next (showdown_events.py, exact against the engine) into rows: the events since the observer's previous decision, the
+latest MAX_EVENTS kept, as the self-play environment gives them.
+
+One `<trajectory stem>.npz` per point of view: events uint8 [S, 32, 12], n_events uint8 [S], turn int16 [S], forced bool [S]
+(S = the trajectory's states; turn and forced let the build check the alignment).
+
+    python replay_events.py RAW_DIR OUT_DIR [--workers N]
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import random
+import sys
+import warnings
+import zlib
+from datetime import datetime
+from multiprocessing import Pool
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parents[1]))
+from showdown_events import ShowdownLog  # noqa: E402
+
+MAX_EVENTS = 32
+FIELDS = 12
+
+_POS = {"i": 0}  # the index of the log message being interpreted
+
+
+def _install_stamps() -> None:
+    """Each Turn made by the parser records where in the log it was made (`_cut`: the states' log boundaries)."""
+    from metamon.backend.replay_parser import forward
+    from metamon.backend.replay_parser.replay_state import Turn
+
+    if getattr(Turn, "_stamped", False):
+        return
+    interpret = forward.SimProtocol.interpret_message
+
+    def interpret_message(self, message):
+        r = interpret(self, message)
+        _POS["i"] += 1
+        return r
+
+    next_turn, subturn = Turn.create_next_turn, Turn.create_subturn
+
+    def create_next_turn(self):
+        # A Turn holds the battle at the end of its turn: its state is the decision of the next turn, made at the next |turn|
+        # line, where the parser makes the next Turn (the last Turn's state, the end of the game, ends at the end of the log)
+        t = next_turn(self)
+        self._end = _POS["i"] + 1
+        return t
+
+    def create_subturn(self, force_switch):
+        # a forced switch's state: a copy made at the replacement's |switch| line, which comes after its decision
+        t = subturn(self, force_switch)
+        t._sub_cut = _POS["i"]
+        return t
+
+    forward.SimProtocol.interpret_message = interpret_message
+    Turn.create_next_turn, Turn.create_subturn = create_next_turn, create_subturn
+    Turn._stamped = True
+
+
+def _parser_class():
+    from metamon.recurrent.parse import RecurrentReplayParser
+
+    class EventsParser(RecurrentReplayParser):
+        """parse.py's parser; instead of the trajectory, it writes each state's log rows."""
+
+        def __init__(self, out_dir: str):
+            super().__init__(replay_output_dir=None)
+            self.events_dir = out_dir
+            self.lines: list[str] = []
+            self.written = 0
+
+        def parse_data(self, gameid, data, pov_username=None):
+            self.lines = ["|" + "|".join(m) for m in self.clean_log(data)]
+            _POS["i"] = 0
+            return super().parse_data(gameid, data, pov_username)
+
+        def save_to_disk(self, replay, time_played, player_username, opponenent_username):
+            if replay.result is None:
+                return
+            # parse.py's file name (the trajectory's stem)
+            stem = f"{replay.gameid}_{replay.rating}_{player_username}_vs_{opponenent_username}_{time_played.strftime('%m-%d-%Y')}_{replay.result}"
+            viewer = "p1" if replay.from_p1_pov else "p2"
+            turns = list(replay.povturnlist)
+            log = ShowdownLog()
+            S = len(turns)
+            events = np.zeros((S, MAX_EVENTS, FIELDS), np.uint8)
+            n_events = np.zeros(S, np.uint8)
+            turn_no = np.zeros(S, np.int16)
+            forced = np.zeros(S, bool)
+            start = 0
+            for i, t in enumerate(turns):
+                cut = getattr(t, "_sub_cut", None) if getattr(t, "is_force_switch", False) else getattr(t, "_end", len(self.lines))
+                if cut is None or cut < start:
+                    raise ValueError(f"{stem}: state {i} has no log position")
+                rows = log.update(self.lines[start:cut], viewer)[-MAX_EVENTS:]
+                start = cut
+                if rows:
+                    events[i, : len(rows)] = np.asarray(rows, np.uint8)
+                n_events[i] = len(rows)
+                turn_no[i] = t.turn_number if t.turn_number is not None else -1
+                forced[i] = bool(getattr(t, "is_force_switch", False))
+            tmp = os.path.join(self.events_dir, stem + ".npz.partial")
+            with open(tmp, "wb") as f:
+                np.savez_compressed(f, events=events, n_events=n_events, turn=turn_no, forced=forced)
+            os.replace(tmp, os.path.join(self.events_dir, stem + ".npz"))
+            self.written += 1
+
+    return EventsParser
+
+
+def _work(job):
+    path, out_dir = job
+    _install_stamps()
+    warnings.simplefilter("ignore")
+    parser = _parser_class()(out_dir)
+    try:
+        ok = parser.parse_replay(path)
+    except Exception as e:  # (one odd game must not stop the rest)
+        return path, f"{type(e).__name__}: {e}"
+    return path, parser.written if ok else "parse failed"
+
+
+def main() -> None:
+    # (parse.py's reproducibility: a fixed hash seed, as it re-executes itself with)
+    if os.environ.get("PYTHONHASHSEED") != "0":
+        os.environ["PYTHONHASHSEED"] = "0"
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("raw_dir")
+    ap.add_argument("out_dir")
+    ap.add_argument("--workers", type=int, default=os.cpu_count())
+    ap.add_argument("--only", default=None, help="a trajectory folder: only the games it has")
+    args = ap.parse_args()
+    os.makedirs(args.out_dir, exist_ok=True)
+    files = sorted(os.path.join(args.raw_dir, f) for f in os.listdir(args.raw_dir) if f.endswith((".log", ".json")))
+    if args.only:
+        wanted = {n.split("_")[0] for n in os.listdir(args.only)}
+        files = [f for f in files if os.path.basename(f).rsplit(".", 1)[0].replace("_", "-") in wanted]
+    done = {n.split("_")[0] for n in os.listdir(args.out_dir) if n.endswith(".npz")}
+    files = [f for f in files if os.path.basename(f).rsplit(".", 1)[0].replace("_", "-") not in done]
+    print(f"{len(files)} replays to read", flush=True)
+    ok = 0
+    retry = []
+    with Pool(args.workers) as pool:
+        for path, r in pool.imap_unordered(_work, [(f, args.out_dir) for f in files], chunksize=8):
+            if isinstance(r, int):
+                ok += r
+            else:
+                retry.append(path)
+    # (a fresh METAMON_CACHE_DIR makes every worker fetch the usage statistics at once, and their first games can fail:
+    # the failures get one more try here, one at a time)
+    failed = 0
+    for path in retry:
+        _, r = _work((path, args.out_dir))
+        if isinstance(r, int):
+            ok += r
+        else:
+            failed += 1
+            if failed <= 10:
+                print(f"  {os.path.basename(path)}: {r}", flush=True)
+    print(f"wrote {ok} points of view; {failed} replays failed ({len(retry)} retried)", flush=True)
+
+
+if __name__ == "__main__":
+    main()

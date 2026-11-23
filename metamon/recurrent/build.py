@@ -13,6 +13,8 @@ One `<name>.npz` per game with
                              does not say which: it was asleep, fully paralyzed, flinched, ...), -1 for no usable action
     kind           uint8 [T] the decision's kind (see decision_kind): normal, fight-or-switch, forced
     bc_game        bool scalar  the observer is one of the `--bc-players` (strong bots whose play is imitated)
+    events         uint8 [T, 32, 12], n_events uint8 [T]  (with --events: the battle-log rows since the observer's previous
+                   decision, selfplay/py/replay_events.py; the self-play model's log input)
 
 Exeggcute's action indices (moves 0-3 by sorted name, then the alive reserves by sorted species) are
 this model's slots too (features.canonical_own uses the same order); `features.label_slot_map` still
@@ -34,7 +36,7 @@ import numpy as np
 
 from metamon.recurrent.tables import Tables
 from metamon.recurrent.model import FLOAT_KEYS, ID_KEYS
-from metamon.recurrent.records import iter_decisions
+from metamon.recurrent.records import iter_decisions, load_trajectory
 from metamon.recurrent.features import ENCODING_STAMP, ENCODING_VERSION, check_encoding
 
 _TABLES = None
@@ -133,7 +135,8 @@ def observer_name(path: str) -> str | None:
 
 
 def build_game(args) -> tuple[str, int] | tuple[str, str]:
-    traj_path, label_path, out_path = args
+    traj_path, label_path, out_path = args[:3]
+    events_path = args[3] if len(args) > 3 else None
     global _TABLES
     try:
         labels = np.load(label_path)
@@ -181,6 +184,17 @@ def build_game(args) -> tuple[str, int] | tuple[str, str]:
         out["win"] = np.float32(decisions[0].win)
         out["played"] = np.array([played_code(d, kinds[t], mapped["legal"][t]) for t, d in enumerate(decisions)], np.int8)
         out["bc_game"] = np.bool_(observer_name(traj_path) in _BC_PLAYERS)
+        if events_path is not None:
+            if not os.path.exists(events_path):
+                return traj_path, "no events (replay_events.py did not write this point of view)"
+            ev = np.load(events_path)
+            extras = load_trajectory(traj_path)["extras"]
+            turns = np.array([e["turn"] for e in extras], np.int64)
+            forced = np.array([bool(e["forced_switch"]) for e in extras])
+            if len(ev["turn"]) != len(extras) or not np.array_equal(ev["turn"].astype(np.int64), turns) or not np.array_equal(ev["forced"], forced):
+                return traj_path, "events do not align with the trajectory's states"
+            out["events"] = ev["events"][:n].astype(np.uint8)
+            out["n_events"] = ev["n_events"][:n].astype(np.uint8)
         # written under a temporary name and renamed when complete: an interrupted build never leaves a partial
         # archive under the final name (which a restart would skip as built)
         tmp = out_path + TMP_SUFFIX
@@ -206,6 +220,7 @@ def main() -> None:
     ap.add_argument("tables")
     ap.add_argument("--workers", type=int, default=os.cpu_count())
     ap.add_argument("--bc-players", default=DEFAULT_BC_PLAYERS, help="comma-separated usernames whose own actions are imitated")
+    ap.add_argument("--events", default=None, help="a folder of replay_events.py outputs: store each decision's log rows (games without them fail)")
     ap.add_argument("--max-failed", type=float, default=0.05, help="exit with an error when more than this share of the games fails (stale labels or trajectories)")
     args = ap.parse_args()
     os.makedirs(args.output, exist_ok=True)
@@ -228,7 +243,8 @@ def main() -> None:
     for label in sorted(glob.glob(os.path.join(args.labels, "*.npz"))):
         stem = os.path.basename(label)[: -len(".npz")]
         if stem in trajectories and stem not in built:
-            jobs.append((trajectories[stem], label, os.path.join(args.output, stem + ".npz")))
+            job = (trajectories[stem], label, os.path.join(args.output, stem + ".npz"))
+            jobs.append(job + ((os.path.join(args.events, stem + ".npz"),) if args.events else ()))
     print(f"{len(jobs)} games to build ({len(built)} already built)", flush=True)
     done = failed = 0
     reasons: dict[str, int] = {}

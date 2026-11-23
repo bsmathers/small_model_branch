@@ -1,4 +1,4 @@
-"""The self-play model (~5.2M parameters, SELFPLAY_DESIGN.md): one recurrent step per decision of one player.
+"""The self-play model (~7.6M parameters: width 288, 7 layers, ff 864; SELFPLAY_DESIGN.md): one recurrent step per decision of one player.
 
 Inputs (one environment row, selfplay/zig/src/env.zig): the board (ids / floats: the 1.3M model's input layout), the log
 events since the player's previous decision (events [32, 12], n_events) and the carried state h_prev [d].
@@ -33,9 +33,9 @@ EVENT_VOCAB = {"kind": 96, "side": 3, "species": 152, "move": 256, "status": 8, 
 
 @dataclass
 class Config:
-    d: int = 256
-    layers: int = 6
-    ff: int = 768
+    d: int = 288
+    layers: int = 7
+    ff: int = 864
     log_layers: int = 1
     event_emb: int = 32
     log_hidden: int = 512
@@ -141,6 +141,9 @@ class SelfPlayModel(nn.Module):
         self.query = nn.Linear(d, d)
         self.move_key = nn.Sequential(nn.Linear(cfg.emb + 1 + d, d), nn.GELU(), nn.Linear(d, d))
         self.switch_key = nn.Linear(d, d)
+        # the share of the value loss's gradient that reaches the shared trunk through the value token (the value head itself
+        # gets all of it): a setting of the run, not of the weights (distillation uses 0.25, as the 1.3M recipe did; self-play 1)
+        self.value_trunk_scale = 1.0
 
     def board_tokens(self, ids: dict, floats: dict) -> torch.Tensor:
         sp, mv, st = self.species, self.moves, self.status
@@ -167,7 +170,10 @@ class SelfPlayModel(nn.Module):
             x = block(x)
         x = self.final_norm(x)
         h = x[:, 0]
-        value = self.value_head(x[:, -1])
+        vx = x[:, -1]
+        if self.value_trunk_scale != 1.0:
+            vx = vx * self.value_trunk_scale + vx.detach() * (1.0 - self.value_trunk_scale)
+        value = self.value_head(vx)
         # pointer head: moves 0-3 (the active Pokemon, own token 0), switches 4-8 (own tokens 1-5)
         active = x[:, 2]
         move_in = torch.cat([self.moves(i["own_moves"][:, 0]), f["own"][:, 0, 6:10, None], active[:, None].expand(-1, 4, -1)], dim=-1)

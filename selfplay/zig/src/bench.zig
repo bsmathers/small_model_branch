@@ -72,17 +72,20 @@ fn choose(b: *const Bufs, rows: usize, r: std.Random, actions: []u8) void {
 pub fn main(init: std.process.Init) !void {
     const a = std.heap.c_allocator;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len > 1 and std.mem.eql(u8, args[1], "ids")) return printIds();
     if (args.len < 7) {
-        std.debug.print("usage: pkrl-bench speed|check GAMES STEPS THREADS TABLES TEAMS_A [TEAMS_B]\n", .{});
+        std.debug.print("usage: pkrl-bench speed|check|trace|leak|leak-control|dump GAMES STEPS THREADS TABLES TEAMS_A [TEAMS_B]; pkrl-bench ids - - - - -\n", .{});
         return error.Usage;
     }
     const mode = args[1];
+    if (std.mem.eql(u8, mode, "ids")) return printIds();
     const games = try std.fmt.parseUnsigned(u32, args[2], 10);
     const steps = try std.fmt.parseUnsigned(u32, args[3], 10);
     const threads = try std.fmt.parseUnsigned(u32, args[4], 10);
     const tables = try a.dupeZ(u8, args[5]);
     const teams_a = try a.dupeZ(u8, args[6]);
     const teams_b = try a.dupeZ(u8, if (args.len > 7) args[7] else "");
+    if (std.mem.eql(u8, mode, "dump")) return dump(a, init, games, steps, threads, args[6], if (args.len > 7) args[7] else "");
     const check = std.mem.eql(u8, mode, "check");
     const trace = std.mem.eql(u8, mode, "trace");
     const leak = std.mem.eql(u8, mode, "leak") or std.mem.eql(u8, mode, "leak-control");
@@ -164,5 +167,99 @@ fn printRow(b: *const Bufs, r: usize) void {
         if (row[9] != 0 or kind == .Damage or kind == .Switch) std.debug.print(" hp {d}%", .{row[9]});
         if (row[10] != 0) std.debug.print(" num {d}", .{row[10]});
         std.debug.print("\n", .{});
+    }
+}
+
+/// `ids`: the engine's Gen 1 species and move identifiers, as JSON (name -> number), for the Showdown-log converter.
+fn printIds() !void {
+    std.debug.print("{{\"species\": {{", .{});
+    inline for (@typeInfo(pkmn.gen1.Species).@"enum".fields, 0..) |f, i| std.debug.print("{s}\"{s}\": {d}", .{ if (i == 0) "" else ", ", f.name, f.value });
+    std.debug.print("}}, \"moves\": {{", .{});
+    inline for (@typeInfo(pkmn.gen1.Move).@"enum".fields, 0..) |f, i| std.debug.print("{s}\"{s}\": {d}", .{ if (i == 0) "" else ", ", f.name, f.value });
+    std.debug.print("}}, \"types\": {{", .{});
+    inline for (@typeInfo(pkmn.gen1.Type).@"enum".fields, 0..) |f, i| std.debug.print("{s}\"{s}\": {d}", .{ if (i == 0) "" else ", ", f.name, f.value });
+    std.debug.print("}}}}\n", .{});
+}
+
+/// `dump GAMES MAX_UPDATES SEED - TEAMS_A [TEAMS_B]`: random games (uniformly random legal choices) as JSON lines on stderr,
+/// for replaying in Showdown (selfplay/tools/ps_log.js): per game its engine seed and team files, then per update the two
+/// choices (Showdown's input form: "move <name>", "switch <species>", "move 1" for a forced one, "pass"), the result and
+/// turn after it, and its event rows (events.zig) for each viewer.
+fn dump(a: std.mem.Allocator, init: std.process.Init, games: u32, max_updates: u32, seed: u32, teams_a: []const u8, teams_b: []const u8) !void {
+    const io = init.io;
+    var pools: [2][]env.team_loader.Team = .{ &.{}, &.{} };
+    const dirs = [2][]const u8{ teams_a, teams_b };
+    for (dirs, 0..) |dir, k| {
+        if (dir.len == 0) continue;
+        var stats = env.team_loader.LoadStats{};
+        pools[k] = try env.team_loader.loadDir(a, io, dir, &stats);
+    }
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    var log_buf: [8192]u8 = undefined;
+    for (0..games) |g| {
+        var pick: [2]usize = undefined;
+        var idx: [2]usize = undefined;
+        for (0..2) |p| {
+            pick[p] = if (pools[1].len == 0 or r.boolean()) 0 else 1;
+            idx[p] = r.uintLessThan(usize, pools[pick[p]].len);
+        }
+        const bseed = r.int(u64);
+        var battle = pkmn.gen1.helpers.Battle.init(bseed, pools[pick[0]][idx[0]].mons, pools[pick[1]][idx[1]].mons);
+        std.debug.print("{{\"type\": \"start\", \"game\": {d}, \"seed\": \"{x:0>16}\", \"p1\": \"{s}/{s}\", \"p2\": \"{s}/{s}\"}}\n", .{ g, bseed, dirs[pick[0]], pools[pick[0]][idx[0]].name, dirs[pick[1]], pools[pick[1]][idx[1]].name });
+        var c = [2]pkmn.Choice{ .{}, .{} };
+        var u: u32 = 0;
+        while (u < max_updates) : (u += 1) {
+            const before = battle;
+            var writer: pkmn.protocol.Writer = .{ .buffer = &log_buf };
+            var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
+            const result = try battle.update(c[0], c[1], &options);
+            std.debug.print("{{\"type\": \"step\", \"game\": {d}, \"update\": {d}, \"c\": [", .{ g, u });
+            for (0..2) |p| {
+                if (p == 1) std.debug.print(", ", .{});
+                try printChoice(&before, p, c[p], u == 0);
+            }
+            std.debug.print("], \"result\": \"{s}\", \"turn\": {d}, \"rows\": [", .{ @tagName(result.type), battle.turn });
+            for (0..2) |viewer| {
+                var rows: [64]env.event_rows.Row = undefined;
+                var n: usize = 0;
+                _ = env.event_rows.decode(writer.buffer[0..writer.pos], &battle, viewer, &rows, &n) catch |e| {
+                    std.debug.print("\n decode error {s}\n", .{@errorName(e)});
+                    return e;
+                };
+                std.debug.print("{s}[", .{if (viewer == 0) "" else ", "});
+                for (rows[0..n], 0..) |row, i| {
+                    std.debug.print("{s}[", .{if (i == 0) "" else ", "});
+                    for (row, 0..) |v, j| std.debug.print("{s}{d}", .{ if (j == 0) "" else ",", v });
+                    std.debug.print("]", .{});
+                }
+                std.debug.print("]", .{});
+            }
+            std.debug.print("]}}\n", .{});
+            if (result.type != .None) break;
+            var ch: [2][pkmn.CHOICES_SIZE]pkmn.Choice = undefined;
+            const n1 = battle.choices(.P1, result.p1, &ch[0]);
+            const n2 = battle.choices(.P2, result.p2, &ch[1]);
+            if (n1 == 0 or n2 == 0) break;
+            c = .{ ch[0][r.uintLessThan(usize, n1)], ch[1][r.uintLessThan(usize, n2)] };
+        }
+    }
+}
+
+/// A choice as Showdown's input (the choice is made in `battle`, before the update that plays it).
+fn printChoice(battle: *const env.BattleT, p: usize, c: pkmn.Choice, start: bool) !void {
+    if (start or c.type == .Pass) return std.debug.print("\"pass\"", .{});
+    const side = &battle.sides[p];
+    switch (c.type) {
+        .Move => {
+            if (c.data == 0) return std.debug.print("\"move 1\"", .{}); // (recharge / a locked move: Showdown offers one option)
+            const id = side.active.moves[c.data - 1].id;
+            std.debug.print("\"move {s}\"", .{@tagName(id)});
+        },
+        .Switch => {
+            const slot = side.order[c.data - 1];
+            std.debug.print("\"switch {s}\"", .{@tagName(side.pokemon[slot - 1].species)});
+        },
+        else => std.debug.print("\"pass\"", .{}),
     }
 }

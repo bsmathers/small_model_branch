@@ -19,6 +19,10 @@ const std = @import("std");
 const pkmn = @import("pkmn");
 const H = @import("harness");
 const events = @import("events.zig");
+/// (for tools: the event decoder, the team loader and the battle type)
+pub const event_rows = events;
+pub const team_loader = H.teams;
+pub const BattleT = pkmn.gen1.Battle(pkmn.gen1.PRNG);
 /// The protocol enums (for tools that print event rows).
 pub const P = @import("protocol_enums.zig");
 
@@ -145,6 +149,10 @@ pub const Env = struct {
     threads: usize,
     max_turns: u32,
     stats: Stats = .{},
+    /// pkrl_set_paired: games 2k and 2k+1 play the same two teams, sides swapped (evaluation), drawn from `pair_seed`
+    paired: bool = false,
+    pair_seed: u64 = 0,
+    starts: []u32 = &.{},
 };
 
 var last_error: [256:0]u8 = @splat(0);
@@ -190,7 +198,10 @@ fn create(n_games: u32, threads: u32, seed: u64, tables_dir: []const u8, teams_a
         .games = try allocator.alloc(Game, n_games),
         .threads = @max(1, @min(threads, n_games)),
         .max_turns = max_turns,
+        .pair_seed = seed ^ 0x9E3779B97F4A7C15,
+        .starts = try allocator.alloc(u32, n_games),
     };
+    @memset(env.starts, 0);
     var root = std.Random.DefaultPrng.init(seed);
     for (env.games) |*g| {
         g.* = .{};
@@ -199,7 +210,14 @@ fn create(n_games: u32, threads: u32, seed: u64, tables_dir: []const u8, teams_a
     return env;
 }
 
+/// Evaluation mode (before pkrl_reset): games 2k and 2k+1 get the same two teams with the sides swapped, each time they
+/// start (their battles' random numbers differ). Needs an even number of games.
+pub export fn pkrl_set_paired(env: *Env, on: u32) void {
+    env.paired = on != 0;
+}
+
 pub export fn pkrl_destroy(env: *Env) void {
+    env.allocator.free(env.starts);
     env.allocator.free(env.games);
     env.allocator.destroy(env);
 }
@@ -266,7 +284,12 @@ fn stepGame(job: *Job, g: usize) !void {
     const bufs = job.bufs;
     bufs.ended[g] = 0;
     bufs.outcome[g] = 0;
-    for (0..2) |p| bufs.valid[2 * g + p] = 0;
+    for (0..2) |p| {
+        // (a row's flags mean something only on a decision: cleared here, so a row without one carries none from the last step)
+        bufs.valid[2 * g + p] = 0;
+        bufs.first[2 * g + p] = 0;
+        bufs.forced[2 * g + p] = 0;
+    }
     const actions = job.actions orelse {
         try startGame(job, game, g);
         return;
@@ -338,8 +361,16 @@ fn pickTeam(env: *Env, r: std.Random) []const pkmn.gen1.helpers.Pokemon {
 fn startGame(job: *Job, game: *Game, g: usize) !void {
     const env = job.env;
     const r = game.rng.random();
-    const a = pickTeam(env, r);
-    const b = pickTeam(env, r);
+    var a = pickTeam(env, r);
+    var b = pickTeam(env, r);
+    if (env.paired) {
+        // the pair's teams from its own stream (pair, start), the same for both of its games
+        var pr = std.Random.DefaultPrng.init(env.pair_seed +% @as(u64, g / 2) *% 0x100000001B3 +% @as(u64, env.starts[g]) *% 0xD6E8FEB86659FD93);
+        a = pickTeam(env, pr.random());
+        b = pickTeam(env, pr.random());
+        if (g % 2 == 1) std.mem.swap([]const pkmn.gen1.helpers.Pokemon, &a, &b);
+    }
+    env.starts[g] +%= 1;
     game.battle = pkmn.gen1.helpers.Battle.init(r.int(u64), a, b);
     game.players = .{ .{}, .{} };
     var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
