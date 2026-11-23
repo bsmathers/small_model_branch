@@ -144,7 +144,7 @@ iteration ≈ 70k decisions/s ≈ 250M decisions per hour (Ataraxos: about 1.9B 
    them (`metamon.recurrent.build --events`) and trains (`py/distill_selfplay.py`): KL to Exeggcute's blend, no imitation
    of the strong bots; the outcome (win/loss/tie) for the value head, its gradient into the trunk at 0.25; windows of 32 +
    64 decisions, gradient cut every 16; EMA; early stopping on validation. Output: `WORK/run/weights_best.pt`.
-2. **Self-play** (`selfplay/launch.py --init weights_best.pt --eval-opponent w10000=pv:weights_10000.pt`): the schedules
+2. **Self-play** (`selfplay/launch.py --init weights_best.pt`; both stages play the reference 1.3M model, versioned as `selfplay/models/weights_10000.pt`): the schedules
    start at Ataraxos iteration 50 (learning rate under its cap, magnet 0.016 instead of 0.05) and the first 3 iterations
    train the value head only (the policy fixed), so that the first advantages come from a value head calibrated on
    self-play.

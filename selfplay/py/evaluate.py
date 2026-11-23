@@ -31,6 +31,10 @@ sys.path.insert(0, str(REPO))
 from model import Config, SelfPlayModel  # noqa: E402
 from pkrl import Env  # noqa: E402
 
+# the 1.3M reference model (weights_10000.pt: the recurrent 1.3M model distilled from Exeggcute, then fine-tuned on the strong
+# bots' play), versioned in the repository
+REFERENCE = HERE.parent / "models" / "weights_10000.pt"
+
 # the environment's row layout (env.zig flatten, rmodel.Input order) as the PolicyValueModel's input dicts
 _ID_LAYOUT = (("own_species", (6,)), ("own_status", (6,)), ("own_moves", (6, 4)), ("opp_species", (6,)), ("opp_status", (6,)),
               ("opp_moves", (6, 4)), ("last_own_move", (1,)), ("last_opp_move", (1,)), ("last_own_species", (1,)),

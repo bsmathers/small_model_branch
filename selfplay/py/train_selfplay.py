@@ -323,8 +323,9 @@ def main() -> None:
                                                                         "start at (default: 1 from scratch, 50 with --init)")
     ap.add_argument("--value-warmup", type=int, default=None, help="first iterations that train only the value head "
                                                                    "on every decision, the policy fixed (default: 0 from scratch, 3 with --init)")
-    ap.add_argument("--eval-opponent", action="append", default=[], help="NAME=sp:PATH or NAME=pv:PATH (evaluate.py); repeatable. "
-                                                                          "With --init, init=sp:INIT is added")
+    ap.add_argument("--eval-opponent", action="append", default=[], help="NAME=sp:PATH or NAME=pv:PATH (evaluate.py); repeatable "
+                                                                          "(default: w10000, the 1.3M reference model in selfplay/models; "
+                                                                          "'none': no opponent). With --init, init=sp:INIT is added")
     ap.add_argument("--eval-every", type=int, default=25, help="iterations between evaluations (0: none)")
     ap.add_argument("--eval-games", type=int, default=1000)
     ap.add_argument("--eval-temperature", type=float, default=1.0, help="0: argmax")
@@ -365,7 +366,8 @@ def main() -> None:
              f"value warm-up {args.value_warmup} iterations")
     # evaluation opponents (built once) and the log they write to
     opponents = []
-    specs = list(args.eval_opponent) + ([f"init=sp:{args.init}"] if args.init else [])
+    chosen = [] if args.eval_opponent == ["none"] else (args.eval_opponent or [f"w10000=pv:{evalmod.REFERENCE}"])
+    specs = chosen + ([f"init=sp:{args.init}"] if args.init else [])
     for spec in specs:
         name, _, player = spec.partition("=")
         if not player:

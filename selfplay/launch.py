@@ -265,8 +265,9 @@ def main() -> None:
     ap.add_argument("--device", default="cuda", help="cpu: only checks that the smoke test runs (needs --games and --batch-chunks)")
     ap.add_argument("--init", default=None, help="start from these weights (selfplay/distill.py's WORK/run/weights_best.pt): "
                                                  "train_selfplay.py --init (its schedules start later, a value warm-up first)")
-    ap.add_argument("--eval-opponent", action="append", default=[], help="NAME=pv:PATH or NAME=sp:PATH (train_selfplay.py): e.g. "
-                                                                          "w10000=pv:weights_10000.pt; with --init the start is added")
+    ap.add_argument("--eval-opponent", action="append", default=[], help="NAME=pv:PATH or NAME=sp:PATH (train_selfplay.py; default: "
+                                                                          "the reference selfplay/models/weights_10000.pt; 'none': no games); "
+                                                                          "with --init the start is added")
     ap.add_argument("--eval-every", type=int, default=25)
     args = ap.parse_args()
     work = Path(args.work)

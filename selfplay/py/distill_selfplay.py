@@ -227,7 +227,9 @@ def main() -> None:
     ap.add_argument("--width", type=int, default=288)
     ap.add_argument("--layers", type=int, default=7)
     ap.add_argument("--ff", type=int, default=864)
-    ap.add_argument("--eval-opponent", action="append", default=[], help="NAME=pv:PATH or NAME=sp:PATH: games at every validation")
+    ap.add_argument("--eval-opponent", action="append", default=[], help="NAME=pv:PATH or NAME=sp:PATH: games at every validation "
+                                                                          "(default: w10000, the 1.3M reference model in selfplay/models; "
+                                                                          "'none': no games)")
     ap.add_argument("--eval-games", type=int, default=1000)
     ap.add_argument("--tables", default=str(REPO / "selfplay" / "data" / "tables"))
     ap.add_argument("--teams-a", default=str(REPO / "duel" / "teamset"))
@@ -270,10 +272,11 @@ def main() -> None:
                                          batch_size=args.batch // args.accum, num_workers=args.workers, collate_fn=ds.collate,
                                          pin_memory=device.type == "cuda", persistent_workers=args.workers > 0)
     opponents = []
-    if args.eval_opponent:
-        import evaluate as evalmod
+    import evaluate as evalmod
 
-        for spec in args.eval_opponent:
+    chosen = [] if args.eval_opponent == ["none"] else (args.eval_opponent or [f"w10000=pv:{evalmod.REFERENCE}"])
+    if chosen:
+        for spec in chosen:
             name, _, player = spec.partition("=")
             opponents.append((name, evalmod.make_player(player, device)))
 

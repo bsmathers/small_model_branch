@@ -1,7 +1,7 @@
 """Stage 1 on one machine: distil Exeggcute into the self-play model, the starting point of the self-play run.
 
     python selfplay/distill.py --work /root/work/distill                       # everything, resumable
-    python selfplay/distill.py --work /root/work/distill --games 30000 --eval-weights /root/weights_10000.pt
+    python selfplay/distill.py --work /root/work/distill --games 30000     # (about 30k games per source)
 
 Stages (each skipped when done; run the same command again after an interruption):
   1. setup        Zig, the pkmn engine, libpkrl (for the games against --eval-weights), the teams, the feature tables
@@ -13,7 +13,8 @@ Stages (each skipped when done; run the same command again after an interruption
   4. build        metamon.recurrent.build --events: features, labels and rows per game (WORK/<source>/built_ev)
   5. train        selfplay/py/distill_selfplay.py (WORK/run): KL to Exeggcute's blend + the outcome for the value head
 The model: WORK/run/weights_best.pt. Then on the GPU machine:
-    python selfplay/launch.py ... or train_selfplay.py OUT --init weights_best.pt --eval-opponent w10000=pv:weights_10000.pt
+    python selfplay/launch.py --work /root/work/selfplay --init weights_best.pt
+(both play the reference 1.3M model, selfplay/models/weights_10000.pt, during training)
 Extra arguments after `--` go to distill_selfplay.py (e.g. -- --batch 128 --accum 2).
 """
 from __future__ import annotations
@@ -124,7 +125,9 @@ def main() -> None:
     ap.add_argument("--work", default=os.path.expanduser("~/work/distill"))
     ap.add_argument("--mix", action="append", default=[], help="source=weight (default human=0.4, strong=0.6: the 1.3M recipe's)")
     ap.add_argument("--games", type=int, default=0, help="about this many games per source (0: all)")
-    ap.add_argument("--eval-weights", default=None, help="a 1.3M PolicyValueModel (e.g. weights_10000.pt): games against it at every validation")
+    ap.add_argument("--eval-weights", default=str(SP / "models" / "weights_10000.pt"),
+                    help="a 1.3M PolicyValueModel to play at every validation (default: the reference weights_10000.pt in the repository; "
+                         "'none': no games)")
     ap.add_argument("--eval-games", type=int, default=1000)
     ap.add_argument("--workers", type=int, default=os.cpu_count())
     ap.add_argument("--traj-repo", default="bsmathers/labeled_gen1_retrajectories")
@@ -173,11 +176,15 @@ def main() -> None:
         sources += ["--source", f"{name}={built}:{weight}"]
     # 5. train
     cmd = [py, SP / "py" / "distill_selfplay.py", work / "run", *sources, "--workers", min(12, args.workers)]
-    if args.eval_weights:
+    if args.skip_setup and args.eval_weights == ap.get_default("eval_weights"):
+        args.eval_weights = "none"  # (no engine library: no games, unless asked for)
+    if args.eval_weights and args.eval_weights != "none":
         if paths is None:
             raise SystemExit("--eval-weights needs the setup (the engine library): drop --skip-setup")
         cmd += ["--eval-opponent", f"w10000=pv:{os.path.abspath(args.eval_weights)}", "--eval-games", args.eval_games,
                 "--tables", paths["tables"], "--teams-a", paths["teams_a"], "--teams-b", paths["teams_b"]]
+    if not args.eval_weights or args.eval_weights == "none":
+        cmd += ["--eval-opponent", "none"]
     run(cmd + extra, env)
     say(f"done: {work / 'run' / 'weights_best.pt'} (start self-play with train_selfplay.py --init on it)")
 

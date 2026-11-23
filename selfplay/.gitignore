@@ -1,1 +1,4 @@
 data/
+
+# the reference 1.3M model the evaluations play against (versioned on purpose)
+!models/*.pt
