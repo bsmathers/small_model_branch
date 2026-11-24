@@ -183,6 +183,13 @@ def main() -> None:
         from metamon.recurrent.tables import Tables
 
         Tables.from_dex(1).write(tables)
+    # the parser's usage statistics, once, before any parallel stage; then Hugging Face offline for the stages (as
+    # metamon.recurrent.launch does): parallel first downloads race, and unauthenticated requests are rate-limited
+    cache = Path(env["METAMON_CACHE_DIR"])
+    if not (cache / ".usage_stats_done").exists():
+        run([py, "-c", "from metamon.data.download import download_usage_stats; download_usage_stats(1)"], env)
+        (cache / ".usage_stats_done").write_text("ok\n")
+    offline = {**env, "HF_HUB_OFFLINE": "1"}
     # 2-4. data, events, build
     sources = []
     for name, weight in mix.items():
@@ -193,11 +200,19 @@ def main() -> None:
         src = fetch_source(name, args, work)
         events, built = src / "events", src / "built_ev"
         if not (src / ".events_done").exists():
-            run([py, SP / "py" / "replay_events.py", src / "raw", events, "--workers", args.workers, "--only", src / "trajectories"], env)
-            (src / ".events_done").write_text("ok\n")
+            n_traj = sum(1 for n in os.listdir(src / "trajectories") if n.endswith(".json.lz4"))
+            for attempt in range(3):  # (each run only redoes the games still missing rows)
+                run([py, SP / "py" / "replay_events.py", src / "raw", events, "--workers", args.workers, "--only", src / "trajectories"], offline)
+                n_ev = sum(1 for n in os.listdir(events) if n.endswith(".npz"))
+                say(f"{name}: rows for {n_ev} of {n_traj} points of view ({100 * n_ev / max(n_traj, 1):.1f}%)")
+                if n_ev >= 0.98 * n_traj:
+                    break
+            else:
+                raise SystemExit(f"{name}: rows for only {n_ev} of {n_traj} points of view after 3 tries: see the failure reasons above")
+            (src / ".events_done").write_text(f"{n_ev} of {n_traj}\n")
         if not (src / ".built_done").exists():
             run([py, "-m", "metamon.recurrent.build", src / "trajectories", src / "labels", built, tables, "--workers", args.workers,
-                 "--events", events], env)
+                 "--events", events], offline)
             (src / ".built_done").write_text("ok\n")
         sources += ["--source", f"{name}={built}:{weight}"]
     # 5. train

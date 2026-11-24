@@ -132,7 +132,10 @@ def _work(job):
         ok = parser.parse_replay(path)
     except Exception as e:  # (one odd game must not stop the rest)
         return path, f"{type(e).__name__}: {e}"
-    return path, parser.written if ok else "parse failed"
+    if ok:
+        return path, parser.written
+    kinds = [f"{k}/{name}" for k, v in parser.error_history.items() for name in v]
+    return path, "parse failed: " + (", ".join(kinds) or "unknown")
 
 
 def main() -> None:
@@ -148,11 +151,19 @@ def main() -> None:
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
     files = sorted(os.path.join(args.raw_dir, f) for f in os.listdir(args.raw_dir) if f.endswith((".log", ".json")))
+    gid = lambda f: os.path.basename(f).rsplit(".", 1)[0].replace("_", "-")
+    written = {n[: -len(".npz")] for n in os.listdir(args.out_dir) if n.endswith(".npz")}
     if args.only:
-        wanted = {n.split("_")[0] for n in os.listdir(args.only)}
-        files = [f for f in files if os.path.basename(f).rsplit(".", 1)[0].replace("_", "-") in wanted]
-    done = {n.split("_")[0] for n in os.listdir(args.out_dir) if n.endswith(".npz")}
-    files = [f for f in files if os.path.basename(f).rsplit(".", 1)[0].replace("_", "-") not in done]
+        # a game is done when every one of its trajectories (its points of view) has its rows
+        stems: dict[str, list[str]] = {}
+        for n in os.listdir(args.only):
+            if n.endswith(".json.lz4"):
+                stems.setdefault(n.split("_")[0], []).append(n[: -len(".json.lz4")])
+        done = {g for g, ss in stems.items() if all(s in written for s in ss)}
+        files = [f for f in files if gid(f) in stems and gid(f) not in done]
+    else:
+        done = {n.split("_")[0] for n in written}
+        files = [f for f in files if gid(f) not in done]
     print(f"{len(files)} replays to read", flush=True)
     ok = 0
     retry = []
@@ -174,15 +185,20 @@ def main() -> None:
     # (a fresh METAMON_CACHE_DIR makes every worker fetch the usage statistics at once, and their first games can fail:
     # the failures get one more try here, one at a time)
     failed = 0
+    reasons: dict[str, int] = {}
     for path in retry:
         _, r = _work((path, args.out_dir))
         if isinstance(r, int):
             ok += r
         else:
             failed += 1
+            key = r.split(":")[0][:80]
+            reasons[key] = reasons.get(key, 0) + 1
             if failed <= 10:
-                print(f"  {os.path.basename(path)}: {r}", flush=True)
+                print(f"  {os.path.basename(path)}: {r[:300]}", flush=True)
     print(f"wrote {ok} points of view; {failed} replays failed ({len(retry)} retried)", flush=True)
+    for k, n in sorted(reasons.items(), key=lambda kv: -kv[1])[:8]:
+        print(f"  {n} failed: {k}", flush=True)
 
 
 if __name__ == "__main__":
