@@ -15,25 +15,36 @@ Gradient-norm clip 0.267; Adam; EMA of the weights 0.999 (for evaluation). Learn
 1e-4) with i = 1 + decisions seen / 5e6 (their iteration's size), scaled by sqrt(decisions per step / 24576) (their batch),
 times an adaptive multiplier (<= 1) that keeps the policy's change per iteration near --target-kl.
 
+Throughput (keeping the GPU busy): the games are split into --lanes environments, and one lane's step runs on the CPU while
+the GPU runs the next lane's forward; the network reads the latest 16 events of a decision (no replay decision had more
+than 14); on CUDA the per-decision step (network + loss terms) and the acting forward are torch.compile'd and checked
+against eager on the first iteration (any failure: eager); every gradient step has one shape (the last batch padded); the
+optimizer is fused Adam, which skips a non-finite step on the GPU itself, so a step needs no host read; the EMA is one
+foreach operation. The log reports each iteration's time split and the GPU's busy share (nvidia-smi).
+
     python train_selfplay.py OUT --games 4096 --turns 64 --threads 16
 """
 from __future__ import annotations
 
 import argparse
+import atexit
+import collections
 import json
 import math
 from dataclasses import asdict
 import os
+import shutil
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from model import Config, SelfPlayModel, count_parameters  # noqa: E402
+from model import EVENT_CAP, Config, SelfPlayModel, count_parameters, trim_events  # noqa: E402
 from pkrl import Env  # noqa: E402
 import evaluate as evalmod  # noqa: E402
 from cpus import available_cpus  # noqa: E402
@@ -51,74 +62,160 @@ def log(out: Path, text: str) -> None:
 # ---------------------------------------------------------------- acting
 
 
-class Collector:
-    """Plays the games; keeps each row's recurrent state across iterations."""
+def make_envs(games: int, threads: int, seed: int, tables: str, teams: tuple, lanes: int = 2, **kw) -> list:
+    """`lanes` environments splitting `games` (rows 2g+p across them, in order): while one lane's games step on the CPU,
+    the GPU runs the other lane's forward (Collector)."""
+    lanes = max(1, min(lanes, games))
+    sizes = [games // lanes + (1 if i < games % lanes else 0) for i in range(lanes)]
+    return [Env(n, threads, seed + 1000 * i, tables, teams, **kw) for i, n in enumerate(sizes)]
 
-    def __init__(self, env: Env, device: torch.device, d: int, turns: int):
-        self.env, self.device, self.turns = env, device, turns
-        R, G = env.rows, env.n_games
+
+class _Stepper(threading.Thread):
+    """One lane's environment step in the background (the library releases the GIL; its threads do the work)."""
+
+    def __init__(self, env: Env, actions: torch.Tensor):
+        super().__init__(daemon=True)
+        self.env, self.actions, self.error = env, actions, None
+        self.start()
+
+    def run(self):
+        try:
+            self.env.step(self.actions)
+        except BaseException as e:  # noqa: BLE001 (re-raised in the main thread)
+            self.error = e
+
+    def wait(self):
+        self.join()
+        if self.error is not None:
+            raise self.error
+
+
+class Collector:
+    """Plays the games; keeps each row's recurrent state across iterations. `env`: one Env or a list of them (lanes, from
+    make_envs): each lane's step runs in the background while the next lane's forward runs on the GPU, so the GPU does not
+    wait for the environment. `step`: a FastStep for the acting forward (default: eager)."""
+
+    def __init__(self, env, device: torch.device, d: int, turns: int, step=None):
+        self.envs = list(env) if isinstance(env, (list, tuple)) else [env]
+        self.env = self.envs[0]
+        self.device, self.turns, self.step = device, turns, step
+        e0 = self.env
+        self.rows = [(sum(e.rows for e in self.envs[:i]), sum(e.rows for e in self.envs[:i + 1])) for i in range(len(self.envs))]
+        self.gm = [(sum(e.n_games for e in self.envs[:i]), sum(e.n_games for e in self.envs[:i + 1])) for i in range(len(self.envs))]
+        R, G = self.rows[-1][1], self.gm[-1][1]
         self.R, self.G = R, G
-        self.obs = env.reset()
+        self.obs = [e.reset() for e in self.envs]
         self.h = torch.zeros(R, d, device=device)
         T = turns
         dev = device
         self.buf = {
-            "ids": torch.zeros(T, R, env.IDS, dtype=torch.int16, device=dev),
-            "floats": torch.zeros(T, R, env.FLOATS, dtype=torch.float16, device=dev),
-            "events": torch.zeros(T, R, env.MAX_EVENTS, env.FIELDS, dtype=torch.uint8, device=dev),
+            "ids": torch.zeros(T, R, e0.IDS, dtype=torch.int16, device=dev),
+            "floats": torch.zeros(T, R, e0.FLOATS, dtype=torch.float16, device=dev),
+            "events": torch.zeros(T, R, min(EVENT_CAP, e0.MAX_EVENTS), e0.FIELDS, dtype=torch.uint8, device=dev),
             "n_events": torch.zeros(T, R, dtype=torch.uint8, device=dev),
-            "legal": torch.zeros(T, R, env.SLOTS, dtype=torch.uint8, device=dev),
+            "legal": torch.zeros(T, R, e0.SLOTS, dtype=torch.uint8, device=dev),
             "valid": torch.zeros(T, R, dtype=torch.bool, device=dev),
             "forced": torch.zeros(T, R, dtype=torch.bool, device=dev),
             "first": torch.zeros(T, R, dtype=torch.bool, device=dev),
             "h": torch.zeros(T, R, d, dtype=torch.float16, device=dev),
             "action": torch.zeros(T, R, dtype=torch.long, device=dev),
-            "logp": torch.zeros(T, R, env.SLOTS, dtype=torch.float32, device=dev),
+            "logp": torch.zeros(T, R, e0.SLOTS, dtype=torch.float32, device=dev),
             "probs": torch.zeros(T, R, 3, dtype=torch.float16, device=dev),
             "ended": torch.zeros(T, G, dtype=torch.bool, device=dev),
             "outcome": torch.zeros(T, G, dtype=torch.int8, device=dev),
         }
+        # (game ends, gathered on the host while playing and sent once per iteration)
+        self._ended = torch.zeros(T, G, dtype=torch.bool)
+        self._outcome = torch.zeros(T, G, dtype=torch.int8)
         self.boot = {"valid": None, "first": None, "probs": None}
+        self.bad_rows = torch.zeros((), dtype=torch.long, device=device)
+        self.truncated = torch.zeros((), dtype=torch.long, device=device)  # (decisions with more events than the model reads)
 
-    def _forward(self, model, obs: dict, amp: bool):
-        o = {k: v.to(self.device, non_blocking=True) for k, v in obs.items()}
+    def stats(self) -> dict:
+        out = {}
+        for e in self.envs:
+            for k, v in e.stats().items():
+                out[k] = out.get(k, 0) + v
+        return out
+
+    def close(self) -> None:
+        for e in self.envs:
+            e.close()
+
+    def _forward(self, model, obs: dict, h: torch.Tensor, amp: bool):
+        o = {k: (v.to(self.device, non_blocking=True) if self.device.type != "cpu" else v.clone()) for k, v in obs.items()}
+        self.truncated = self.truncated + (o["n_events"] > EVENT_CAP).sum()
+        o["events"], o["n_events"] = trim_events(o["events"], o["n_events"])
         valid = o["valid"].bool()
         first = o["first"].bool() & valid  # (a row's flags count only on a decision)
-        h_prev = torch.where(first[:, None], torch.zeros_like(self.h), self.h)
+        h_prev = torch.where(first[:, None], torch.zeros_like(h), h)
         legal = o["legal"].clone()
         legal[~valid, 0] = 1  # (invalid rows: a dummy legal slot, so their outputs stay finite)
-        with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=amp):
-            logits, value, h_new = model.step(o["ids"], o["floats"], o["events"], o["n_events"], legal, h_prev)
-        return o, valid, first, h_prev, logits.float(), value.float(), h_new.float()
+        logits, value, h_new = (self.step or act_step)(model, o["ids"], o["floats"], o["events"], o["n_events"], legal, h_prev, amp=amp)
+        return o, valid, first, h_prev, logits, value, h_new
 
     @torch.no_grad()
     def run(self, model, amp: bool, generator: torch.Generator) -> dict:
         model.eval()
         b = self.buf
+        pending = [None] * len(self.envs)
         for t in range(self.turns):
-            o, valid, first, h_prev, logits, value, h_new = self._forward(model, self.obs, amp)
-            logp = torch.log_softmax(logits, -1)
-            action = torch.multinomial(logp.exp(), 1, generator=generator).squeeze(-1)
-            b["ids"][t] = o["ids"]
-            b["floats"][t] = o["floats"].half()
-            b["events"][t] = o["events"]
-            b["n_events"][t] = o["n_events"]
-            b["legal"][t] = o["legal"]
-            b["valid"][t] = valid
-            b["forced"][t] = o["forced"].bool()
-            b["first"][t] = first
-            b["h"][t] = h_prev.half()
-            b["action"][t] = action
-            b["logp"][t] = logp.clamp_min(NEG)
-            b["probs"][t] = torch.softmax(value, -1).half()
-            self.h = torch.where(valid[:, None], h_new, h_prev)
-            self.obs = self.env.step(action.to(torch.uint8).cpu())
-            b["ended"][t] = self.obs["ended"].to(self.device).bool()
-            b["outcome"][t] = self.obs["outcome"].to(self.device)
+            for i, env in enumerate(self.envs):
+                (r0, r1), (g0, g1) = self.rows[i], self.gm[i]
+                if pending[i] is not None:  # (this lane's previous step, run while the other lanes' forwards ran)
+                    pending[i].wait()
+                    pending[i] = None
+                    self._ended[t - 1, g0:g1] = self.obs[i]["ended"].bool()
+                    self._outcome[t - 1, g0:g1] = self.obs[i]["outcome"]
+                o, valid, first, h_prev, logits, value, h_new = self._forward(model, self.obs[i], self.h[r0:r1], amp)
+                # (a row whose outputs are not finite plays uniformly over its legal slots, counted: sampling must not crash)
+                bad = torch.isnan(logits).any(-1) | ~torch.isfinite(logits).any(-1) | ~torch.isfinite(value).all(-1) | ~torch.isfinite(h_new).all(-1)
+                legal_m = o["legal"].bool()
+                legal_m[~valid, 0] = True
+                logits = torch.where(bad[:, None], torch.where(legal_m, 0.0, float("-inf")), logits)
+                value = torch.where(bad[:, None], torch.zeros_like(value), value)
+                h_new = torch.where(bad[:, None], torch.zeros_like(h_new), h_new)
+                self.bad_rows = self.bad_rows + (bad & valid).sum()
+                logp = torch.log_softmax(logits, -1)
+                action = torch.multinomial(logp.exp(), 1, generator=generator).squeeze(-1)
+                act_host = action.to(torch.uint8).cpu()  # (waits for this lane's forward; the other lanes' steps run meanwhile)
+                pending[i] = _Stepper(env, act_host)
+                b["ids"][t, r0:r1] = o["ids"]
+                b["floats"][t, r0:r1] = o["floats"].half()
+                b["events"][t, r0:r1] = o["events"]
+                b["n_events"][t, r0:r1] = o["n_events"]
+                b["legal"][t, r0:r1] = o["legal"]
+                b["valid"][t, r0:r1] = valid
+                b["forced"][t, r0:r1] = o["forced"].bool()
+                b["first"][t, r0:r1] = first
+                b["h"][t, r0:r1] = h_prev.half()
+                b["action"][t, r0:r1] = action
+                b["logp"][t, r0:r1] = logp.clamp_min(NEG)
+                b["probs"][t, r0:r1] = torch.softmax(value, -1).half()
+                self.h[r0:r1] = torch.where(valid[:, None], h_new, h_prev)
+        for i in range(len(self.envs)):
+            g0, g1 = self.gm[i]
+            pending[i].wait()
+            self._ended[self.turns - 1, g0:g1] = self.obs[i]["ended"].bool()
+            self._outcome[self.turns - 1, g0:g1] = self.obs[i]["outcome"]
+        b["ended"].copy_(self._ended)
+        b["outcome"].copy_(self._outcome)
         # the next decisions' predictions, to bootstrap the games still running
-        o, valid, first, _, _, value, _ = self._forward(model, self.obs, amp)
-        self.boot = {"valid": valid, "first": first, "probs": torch.softmax(value, -1)}
+        vs, fs, ps = [], [], []
+        for i in range(len(self.envs)):
+            r0, r1 = self.rows[i]
+            o, valid, first, _, _, value, _ = self._forward(model, self.obs[i], self.h[r0:r1], amp)
+            value = torch.where(torch.isfinite(value).all(-1, keepdim=True), value, torch.zeros_like(value))
+            vs.append(valid); fs.append(first); ps.append(torch.softmax(value, -1))
+        self.boot = {"valid": torch.cat(vs), "first": torch.cat(fs), "probs": torch.cat(ps)}
         return b
+
+
+def act_step(model, ids, floats, events, n_events, legal, h_prev, amp: bool):
+    """The acting forward (compiled by FastStep in the trainer)."""
+    with torch.autocast(h_prev.device.type, dtype=torch.bfloat16, enabled=amp):
+        logits, value, h_new = model.step(ids, floats, events, n_events, legal, h_prev)
+    return logits.float(), value.float(), h_new.float()
 
 
 # ---------------------------------------------------------------- targets
@@ -144,14 +241,13 @@ def targets(b: dict, boot: dict, lam_adv: float, lam_val: float) -> tuple[torch.
     next_a = torch.zeros(R, device=dev)
     for t in range(T - 1, -1, -1):
         ended = b["ended"][t][game]
-        if ended.any():
-            o = b["outcome"][t][game].long()  # P1's side: 1, -1, 0
-            mine = torch.where(player == 0, o, -o)
-            onehot = torch.stack([(mine == 1), (mine == -1), (mine == 0)], -1).float()
-            next_v = torch.where(ended, mine.float(), next_v)
-            next_p = torch.where(ended[:, None], onehot, next_p)
-            next_g = torch.where(ended[:, None], onehot, next_g)
-            next_a = torch.where(ended, torch.zeros_like(next_a), next_a)
+        o = b["outcome"][t][game].long()  # P1's side: 1, -1, 0
+        mine = torch.where(player == 0, o, -o)
+        onehot = torch.stack([(mine == 1), (mine == -1), (mine == 0)], -1).float()
+        next_v = torch.where(ended, mine.float(), next_v)
+        next_p = torch.where(ended[:, None], onehot, next_p)
+        next_g = torch.where(ended[:, None], onehot, next_g)
+        next_a = torch.where(ended, torch.zeros_like(next_a), next_a)
         valid = b["valid"][t]
         vt = v[t]
         nv = torch.where(torch.isnan(next_v), vt, next_v)
@@ -166,6 +262,27 @@ def targets(b: dict, boot: dict, lam_adv: float, lam_val: float) -> tuple[torch.
         next_g = torch.where(valid[:, None], g_t, next_g)
         next_a = torch.where(valid, a_t, next_a)
     return adv, tgt
+
+
+def make_chunks_gpu(valid: torch.Tensor, first: torch.Tensor, length: int) -> torch.Tensor:
+    """make_chunks on the device, without a loop: [N, length, 2] (t, r), the same chunks in the same order."""
+    vr = valid.t()  # [R, T]: row-major order is make_chunks' (row by row, then time)
+    r_idx, t_idx = torch.nonzero(vr, as_tuple=True)
+    n = r_idx.numel()
+    if n == 0:
+        return torch.zeros((0, length, 2), dtype=torch.long, device=valid.device)
+    f = first.t()[r_idx, t_idx]
+    new_seg = torch.ones(n, dtype=torch.bool, device=valid.device)
+    new_seg[1:] = (r_idx[1:] != r_idx[:-1]) | f[1:]
+    seg = torch.cumsum(new_seg.long(), 0) - 1
+    seg_start = torch.nonzero(new_seg).squeeze(1)
+    pos = torch.arange(n, device=valid.device) - seg_start[seg]
+    k = pos % length
+    chunk = torch.cumsum((k == 0).long(), 0) - 1
+    out = torch.full((int(chunk[-1]) + 1, length, 2), -1, dtype=torch.long, device=valid.device)
+    out[chunk, k, 0] = t_idx
+    out[chunk, k, 1] = r_idx
+    return out
 
 
 def make_chunks(valid: np.ndarray, first: np.ndarray, length: int) -> np.ndarray:
@@ -192,59 +309,196 @@ def make_chunks(valid: np.ndarray, first: np.ndarray, length: int) -> np.ndarray
 # ---------------------------------------------------------------- the update
 
 
+def decision_terms(model, h, ids, floats, events, n_events, legal_u8, m, first, sel, vmask, a, lp_old, A, tgt_k, magnet,
+                   amp: bool, clip: float, kl_coef: float):
+    """One decision step of a batch of chunks: the network's step and that step's loss terms (sums over the batch).
+    A pure function of tensors (magnet a 0-d tensor), so torch.compile turns it into a few fused kernels (FastStep)."""
+    h = torch.where(first[:, None], torch.zeros_like(h), h)
+    with torch.autocast(h.device.type, dtype=torch.bfloat16, enabled=amp):
+        logits, value, h_new = model.step(ids, floats.float(), events, n_events, legal_u8, h)
+    h = torch.where(m[:, None], h_new.float(), h)
+    legal = legal_u8 > 0
+    logp = torch.log_softmax(logits.float().masked_fill(~legal, NEG), -1)
+    p = logp.exp()
+    # (rows outside the selection get a ratio of 1 and no advantage: finite values, so a zero gradient stays zero)
+    lp_a = logp.gather(-1, a[:, None]).squeeze(-1)
+    lpb_a = torch.where(sel, lp_old.gather(-1, a[:, None]).squeeze(-1), lp_a.detach())
+    ratio = torch.exp(lp_a - lpb_a)
+    A = torch.where(sel, A, torch.zeros_like(lp_a))
+    surr = -torch.minimum(ratio * A, ratio.clamp(1 - clip, 1 + clip) * A)
+    logp_b = torch.where(sel[:, None], lp_old, logp.detach())
+    kl_b = (p * (logp - logp_b)).masked_fill(~legal, 0).sum(-1)
+    n_legal = legal.sum(-1).clamp_min(1).float()
+    neg_ent = (p * logp).masked_fill(~legal, 0).sum(-1)
+    kl_u = neg_ent + torch.log(n_legal)
+    term = surr + kl_coef * kl_b + magnet * kl_u
+    fsel = sel.float()
+    fv = vmask.float()
+    vt = -(tgt_k * torch.log_softmax(value.float(), -1)).sum(-1)
+    clip_c = (((ratio.detach() - 1).abs() > clip).float() * fsel).sum()
+    return (h, (term * fsel).sum(), fsel.sum(), (vt * fv).sum(), fv.sum(), clip_c, (kl_b.detach() * fsel).sum(),
+            (-neg_ent.detach() * fsel).sum())
+
+
+class FastStep:
+    """decision_terms compiled (torch.compile, static shapes), checked against the eager version on a real batch before use;
+    any failure (no compiler on the machine, a compile error, a mismatch, an error at a later shape) falls back to eager
+    for the rest of the run, logged. The trainer pads every batch to one size, so it compiles a handful of shapes."""
+
+    def __init__(self, enabled: bool, say, fn=None):
+        self.say = say
+        self.eager = fn or decision_terms
+        self.fn = None
+        if enabled:
+            try:
+                self.fn = torch.compile(self.eager, dynamic=False)
+            except Exception as e:  # noqa: BLE001
+                say(f"torch.compile unavailable ({type(e).__name__}: {str(e)[:200]}): eager")
+
+    def __call__(self, *a, **kw):
+        if self.fn is not None:
+            try:
+                return self.fn(*a, **kw)
+            except Exception as e:  # noqa: BLE001
+                self.say(f"compiled step failed ({type(e).__name__}: {str(e)[:300]}): eager from now on")
+                self.fn = None
+        return self.eager(*a, **kw)
+
+
 def chunk_loss(model, b: dict, idx: torch.Tensor, adv: torch.Tensor, tgt: torch.Tensor, keep: torch.Tensor, args, magnet: float, amp: bool,
-               policy_weight: float = 1.0, value_all: bool | None = None):
-    """idx [B, L, 2]; returns (loss, stats). The recurrence starts from the recorded state at each chunk's first decision."""
+               policy_weight: float = 1.0, value_all: bool | None = None, step=None):
+    """idx [B, L, 2] (rows of -1: padding); returns (loss, stats, n_pol), all tensors on the device (no host synchronisation
+    inside: the caller reads them once). The recurrence starts from the recorded state at each chunk's first decision. The
+    policy terms are averaged over the kept decisions, the value term over the kept ones (or every decision with value_all).
+    `step`: a FastStep (default: eager decision_terms)."""
+    step = step or decision_terms
     B, L, _ = idx.shape
     t, r = idx[..., 0], idx[..., 1]
     real = t >= 0
     tt, rr = t.clamp_min(0), r.clamp_min(0)
     h = b["h"][tt[:, 0], rr[:, 0]].float()
-    pol_terms, val_terms, n_pol, n_val = [], [], 0, 0
     value_all = args.value_all if value_all is None else value_all
-    stats = {"clip_frac": 0.0, "kl_behavior": 0.0, "entropy": 0.0}
+    # every row of the batch gathered once ([B, L, ...]), then sliced per step
+    g = {key: b[key][tt, rr] for key in ("ids", "floats", "events", "n_events", "legal", "first", "action", "logp")}
+    g_adv, g_tgt, g_keep = adv[tt, rr].float(), tgt[tt, rr].float(), keep[tt, rr] & real
+    g_first = g["first"] & real
+    mag = torch.as_tensor(magnet, dtype=torch.float32, device=h.device)
+    zero = torch.zeros((), device=h.device)
+    sums = [zero] * 7
     for k in range(L):
-        tk, rk, m = tt[:, k], rr[:, k], real[:, k]
-        first = b["first"][tk, rk] & m
-        h = torch.where(first[:, None], torch.zeros_like(h), h)
-        with torch.autocast(h.device.type, dtype=torch.bfloat16, enabled=amp):
-            logits, value, h_new = model.step(b["ids"][tk, rk], b["floats"][tk, rk].float(), b["events"][tk, rk], b["n_events"][tk, rk],
-                                              b["legal"][tk, rk], h)
-        h = torch.where(m[:, None], h_new.float(), h)
-        logits = logits.float()
-        legal = b["legal"][tk, rk] > 0
-        logp = torch.log_softmax(logits.masked_fill(~legal, NEG), -1)
-        p = logp.exp()
-        sel = keep[tk, rk] & m
-        if sel.any():
-            a = b["action"][tk, rk]
-            logp_b = b["logp"][tk, rk].float()
-            ratio = torch.exp(logp.gather(-1, a[:, None]).squeeze(-1) - logp_b.gather(-1, a[:, None]).squeeze(-1))
-            A = adv[tk, rk]
-            surr = -torch.minimum(ratio * A, ratio.clamp(1 - args.clip, 1 + args.clip) * A)
-            kl_b = (p * (logp - logp_b)).masked_fill(~legal, 0).sum(-1)
-            n_legal = legal.sum(-1).clamp_min(1).float()
-            kl_u = (p * logp).masked_fill(~legal, 0).sum(-1) + torch.log(n_legal)
-            term = surr + args.kl_behavior * kl_b + magnet * kl_u
-            pol_terms.append(policy_weight * term[sel].sum())
-            n_pol += int(sel.sum())
-            vt = -(tgt[tk, rk] * torch.log_softmax(value.float(), -1)).sum(-1)
-            val_terms.append(vt[sel if not value_all else m].sum())
-            n_val += int((sel if not value_all else m).sum())
-            stats["clip_frac"] += float(((ratio - 1).abs() > args.clip)[sel].float().sum().detach())
-            stats["kl_behavior"] += float(kl_b[sel].sum().detach())
-            stats["entropy"] += float(-(p * logp).masked_fill(~legal, 0).sum(-1)[sel].sum().detach())
-        elif value_all and m.any():
-            vt = -(tgt[tk, rk] * torch.log_softmax(value.float(), -1)).sum(-1)
-            val_terms.append(vt[m].sum())
-            n_val += int(m.sum())
-    if n_pol == 0 and n_val == 0:
-        return None, stats, 0
-    loss = (torch.stack(pol_terms).sum() / max(n_pol, 1) if pol_terms else 0.0)
-    loss = loss + args.value_weight * (torch.stack(val_terms).sum() / max(n_val, 1) if val_terms else 0.0)
-    for k in stats:
-        stats[k] /= max(n_pol, 1)
+        m, sel = real[:, k], g_keep[:, k]
+        out = step(model, h, g["ids"][:, k], g["floats"][:, k], g["events"][:, k], g["n_events"][:, k], g["legal"][:, k], m, g_first[:, k],
+                   sel, m.clone() if value_all else sel, g["action"][:, k], g["logp"][:, k].float(), g_adv[:, k], g_tgt[:, k], mag,
+                   amp=amp, clip=float(args.clip), kl_coef=float(args.kl_behavior))
+        h = out[0]
+        sums = [s_ + o for s_, o in zip(sums, out[1:])]
+    pol_sum, n_pol, val_sum, n_val, clip_sum, kl_sum, ent_sum = sums
+    loss = policy_weight * pol_sum / n_pol.clamp_min(1) + args.value_weight * val_sum / n_val.clamp_min(1)
+    d = n_pol.clamp_min(1)
+    stats = {"clip_frac": clip_sum.detach() / d, "kl_behavior": kl_sum.detach() / d, "entropy": ent_sum.detach() / d, "n": n_pol + n_val}
     return loss, stats, n_pol
+
+
+def check_compiled(model, collector, b: dict, args, amp: bool, train_step: FastStep, act: FastStep, chunks_per_step: int, say) -> None:
+    """Runs the compiled steps once on the first iteration's data (this also compiles them at the run's shapes) and compares
+    them with eager: the loss, the gradient, the acting outputs. A failure or a mismatch turns compilation off."""
+    if train_step.fn is None and act.fn is None:
+        say("compiled steps: off (eager)")
+        return
+    t0 = time.time()
+    dev = collector.device
+    T, R = b["valid"].shape
+    idx = make_chunks_gpu(b["valid"], b["first"], args.chunk)[:chunks_per_step]
+    pad = torch.full((chunks_per_step, args.chunk, 2), -1, dtype=torch.long, device=dev)
+    pad[: len(idx)] = idx
+    g = torch.Generator(device=dev).manual_seed(0)
+    adv = torch.randn(T, R, device=dev, generator=g) * 0.1
+    tgt = torch.softmax(torch.randn(T, R, 3, device=dev, generator=g), -1)
+    keep = b["valid"] & ~b["forced"]
+    model.train()
+
+    def run(step):
+        model.zero_grad(set_to_none=True)
+        loss, _, _ = chunk_loss(model, b, pad, adv, tgt, keep, args, 0.03, amp, step=step)
+        loss.backward()
+        grad = torch.cat([p.grad.flatten().float() for p in model.parameters() if p.grad is not None])
+        model.zero_grad(set_to_none=True)
+        return loss.detach().float(), grad
+
+    try:
+        msg = []
+        if train_step.fn is not None:
+            le, ge = run(None)
+            if not (bool(torch.isfinite(le)) and bool(torch.isfinite(ge).all())):
+                raise RuntimeError("the eager reference is not finite (the weights?): nothing to compare against")
+            lc, gc = run(train_step)
+            dl = float((lc - le).abs() / (1 + le.abs()))
+            dg = float((gc - ge).norm() / ge.norm().clamp_min(1e-12))
+            if not (dl < 1e-2 and dg < 5e-2):
+                raise RuntimeError(f"mismatch: loss {dl:.2e}, gradient {dg:.2e} (relative)")
+            msg.append(f"training step loss {dl:.1e}, gradient {dg:.1e}")
+        if act.fn is not None:
+            model.eval()
+            r0, r1 = collector.rows[0]
+            with torch.no_grad():
+                outs = []
+                for step in (None, act):
+                    collector.step = step
+                    o, valid, _, _, logits, value, h_new = collector._forward(model, collector.obs[0], collector.h[r0:r1], amp)
+                    outs.append((torch.softmax(logits, -1)[valid], torch.softmax(value, -1)[valid], h_new[valid]))
+                collector.step = act
+            d = [float((c - e).abs().max()) if e.numel() else 0.0 for e, c in zip(*outs)]
+            scale = float(outs[0][2].abs().max()) if outs[0][2].numel() else 1.0
+            if not (d[0] < 2e-2 and d[1] < 2e-2 and d[2] < 5e-2 * max(1.0, scale)):
+                raise RuntimeError(f"mismatch: acting policy {d[0]:.2e}, value {d[1]:.2e}, state {d[2]:.2e}")
+            msg.append(f"acting policy {d[0]:.1e}, value {d[1]:.1e}")
+        say(f"compiled steps: on (vs eager: {'; '.join(msg)}; {time.time() - t0:.0f} s to compile and check)")
+    except Exception as e:  # noqa: BLE001
+        train_step.fn = act.fn = None
+        collector.step = act
+        model.zero_grad(set_to_none=True)
+        say(f"compiled steps: off, eager from now on ({type(e).__name__}: {str(e)[:300]})")
+    model.train()
+
+
+class GpuMonitor:
+    """The GPU's busy share (nvidia-smi's utilization, sampled every 0.2 s in the background), averaged over time windows."""
+
+    def __init__(self, device: torch.device):
+        self.samples = collections.deque(maxlen=200_000)
+        self.proc = None
+        if device.type != "cuda" or shutil.which("nvidia-smi") is None:
+            return
+        sel = None
+        try:  # (nvidia-smi's numbering can differ from CUDA's: the GPU's UUID names it either way)
+            u = str(torch.cuda.get_device_properties(device).uuid)
+            sel = u if u.startswith("GPU-") else "GPU-" + u
+        except Exception:  # noqa: BLE001
+            if not os.environ.get("CUDA_VISIBLE_DEVICES"):
+                sel = str(device.index or 0)
+        cmd = ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits", "-lms", "200"] + (["-i", sel] if sel else [])
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            return
+        atexit.register(self.proc.terminate)
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.proc.stdout:
+            try:
+                self.samples.append((time.time(), float(line.strip().split(",")[0])))
+            except ValueError:
+                pass
+
+    def report(self, windows) -> str:
+        parts = []
+        snap = list(self.samples)
+        for a, b, name in windows:
+            v = [u for t, u in snap if a <= t <= b]
+            if v:
+                parts.append(f"{name} {sum(v) / len(v):.0f}%")
+        return (" | GPU busy " + " ".join(parts)) if parts else ""
 
 
 def lr_schedule(seen: float, decisions_per_step: int, start_iteration: float = 1.0) -> tuple[float, float]:
@@ -298,6 +552,11 @@ def main() -> None:
     ap.add_argument("--games", type=int, default=4096)
     ap.add_argument("--turns", type=int, default=64, help="turns per game per iteration")
     ap.add_argument("--threads", type=int, default=0, help="environment threads (0: the CPUs)")
+    ap.add_argument("--lanes", type=int, default=2, help="environments the games are split into: one steps on the CPU while the GPU "
+                                                         "runs another's forward")
+    ap.add_argument("--compile", choices=("auto", "on", "off"), default="auto", help="torch.compile the network's steps, checked against "
+                                                                                    "eager on the first iteration (auto: on CUDA)")
+    ap.add_argument("--fused-adam", choices=("auto", "on", "off"), default="auto", help="auto: on CUDA")
     ap.add_argument("--chunk", type=int, default=8)
     ap.add_argument("--batch-chunks", type=int, default=0, help="chunks per gradient step (0: as many as fit; CPU default 64)")
     ap.add_argument("--iterations", type=int, default=1_000_000)
@@ -327,7 +586,10 @@ def main() -> None:
     ap.add_argument("--eval-opponent", action="append", default=[], help="NAME=sp:PATH or NAME=pv:PATH (evaluate.py); repeatable "
                                                                           "(default: w10000, the 1.3M reference model in selfplay/models; "
                                                                           "'none': no opponent). With --init, init=sp:INIT is added")
-    ap.add_argument("--eval-every", type=int, default=25, help="iterations between evaluations (0: none)")
+    ap.add_argument("--eval-every", type=int, default=0, help="iterations between evaluations (0: every --eval-minutes instead)")
+    ap.add_argument("--eval-minutes", type=float, default=30.0, help="minutes of training between evaluations (with --eval-every 0; "
+                                                                     "0 and --eval-every 0: none)")
+    ap.add_argument("--save-minutes", type=float, default=5.0, help="minutes between checkpoints (latest.pt); also after the last iteration")
     ap.add_argument("--eval-games", type=int, default=1000)
     ap.add_argument("--eval-temperature", type=float, default=1.0, help="0: argmax")
     ap.add_argument("--eval-seed", type=int, default=12345, help="the same seed plays the same team pairs every time")
@@ -343,7 +605,11 @@ def main() -> None:
     amp = device.type == "cuda"
     torch.manual_seed(args.seed)
     threads = args.threads or available_cpus()  # (a container's quota, not the host's cores)
-    env = Env(args.games, threads, args.seed, args.tables, (args.teams_a, args.teams_b), share_a=args.share_a, max_turns=args.max_turns)
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    envs = make_envs(args.games, threads, args.seed, args.tables, (args.teams_a, args.teams_b), lanes=args.lanes, share_a=args.share_a,
+                     max_turns=args.max_turns)
     if args.init:
         model = evalmod.load_selfplay(args.init, device).train()
         args.width, args.layers, args.ff = model.cfg.d, model.cfg.layers, model.cfg.ff
@@ -352,7 +618,12 @@ def main() -> None:
     ema = SelfPlayModel(model.cfg).to(device)
     ema.load_state_dict(model.state_dict())
     ema.requires_grad_(False)
-    opt = torch.optim.Adam(model.parameters(), lr=1e-4)
+    # (fused: one kernel for every parameter, and it skips a step whose gradient is not finite on the GPU, without a host read)
+    fused = args.fused_adam == "on" or (args.fused_adam == "auto" and device.type == "cuda")
+    opt = torch.optim.Adam(model.parameters(), lr=1e-4, fused=fused)
+    found_inf = torch.zeros((), device=device)
+    if fused:
+        opt.found_inf = found_inf
     state = {"iteration": 0, "seen": 0, "lr_mult": 1.0}
     latest = out / "latest.pt"
     if latest.exists():
@@ -363,7 +634,7 @@ def main() -> None:
         state = ck["state"]
         log(out, f"resumed at iteration {state['iteration']} ({state['seen']:,} decisions)")
     log(out, f"model {count_parameters(model):,} parameters{' from ' + args.init if args.init else ''}; {args.games} games x {args.turns} turns "
-             f"per iteration on {threads} threads; teams {env.pool_sizes()}; device {device}; schedules from iteration {args.start_iteration:g}, "
+             f"per iteration in {len(envs)} lanes on {threads} threads; teams {envs[0].pool_sizes()}; device {device}; schedules from iteration {args.start_iteration:g}, "
              f"value warm-up {args.value_warmup} iterations")
     # evaluation opponents (built once) and the log they write to
     opponents = []
@@ -391,88 +662,147 @@ def main() -> None:
 
     # (the value head only: the value token is an input of every attention layer, so moving it would move the policy too)
     value_params = {id(p) for p in model.value_head.parameters()}
-    if args.eval_every and state["iteration"] == 0:
+    evaluating = bool(args.eval_every or args.eval_minutes)
+    if evaluating and state["iteration"] == 0:
         run_eval(0)
-    collector = Collector(env, device, model.cfg.d, args.turns)
-    gen = torch.Generator(device=device).manual_seed(args.seed)
-    chunks_per_step = args.batch_chunks or (64 if device.type != "cuda" else 0)
-    while state["iteration"] < args.iterations:
-        it = state["iteration"] + 1
-        t0 = time.time()
-        stats0 = env.stats()
-        b = collector.run(model, amp, gen)
-        t_act = time.time() - t0
-        if not chunks_per_step:
-            chunks_per_step = probe_chunks(model, collector, args, device, amp)
-            log(out, f"batch: {chunks_per_step} chunks of {args.chunk} decisions per step (measured)")
-        adv, tgt = targets(b, collector.boot, args.lambda_adv, args.lambda_value)
-        eligible = b["valid"] & ~b["forced"]
-        absadv = adv.abs()[eligible]
-        thr = max(float(torch.quantile(absadv.float()[torch.randperm(absadv.numel(), device=device)[:1_000_000]], args.filter_quantile)) if absadv.numel() else 0.0, args.filter_min)
-        keep = eligible & (adv.abs() >= thr)
-        chunks = torch.from_numpy(make_chunks(b["valid"].cpu().numpy(), b["first"].cpu().numpy(), args.chunk)).to(device)
-        chunks = chunks[torch.randperm(len(chunks), device=device)]
-        n_dec = int(b["valid"].sum())
-        lr, magnet = lr_schedule(state["seen"], chunks_per_step * args.chunk, args.start_iteration)
-        warm = it <= args.value_warmup
-        lr *= state["lr_mult"]
-        for g in opt.param_groups:
-            g["lr"] = lr
-        model.train()
-        t1 = time.time()
-        sums = {"loss": 0.0, "clip_frac": 0.0, "kl_behavior": 0.0, "entropy": 0.0}
-        steps = 0
-        for s in range(0, len(chunks), chunks_per_step):
-            idx = chunks[s:s + chunks_per_step]
-            loss, st, n_pol = chunk_loss(model, b, idx, adv, tgt, keep, args, magnet, amp,
-                                         policy_weight=0.0 if warm else 1.0, value_all=True if warm else None)
-            if loss is None:
-                continue
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            if warm:  # (value warm-up: only the value head and its token move)
-                for p in model.parameters():
-                    if id(p) not in value_params:
-                        p.grad = None
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            opt.step()
-            with torch.no_grad():
-                for pe, pm in zip(ema.parameters(), model.parameters()):
-                    pe.mul_(args.ema).add_(pm.detach(), alpha=1 - args.ema)
-            sums["loss"] += float(loss.detach())
-            for k in st:
-                sums[k] += st[k]
-            steps += 1
-        t_train = time.time() - t1
-        # the policy's change this iteration, on a sample of its decisions: drives the adaptive learning rate
-        with torch.no_grad():
-            sample = chunks[: min(len(chunks), max(64, chunks_per_step // 4))]
-            _, st_after, _ = chunk_loss(model, b, sample, adv, tgt, eligible, args, 0.0, amp)
-        kl_iter = st_after["kl_behavior"]
-        if warm:
-            pass
-        elif kl_iter > 2 * args.target_kl:
-            state["lr_mult"] = max(0.05, state["lr_mult"] / 1.5)
-        elif kl_iter < 0.5 * args.target_kl:
-            state["lr_mult"] = min(1.0, state["lr_mult"] * 1.5)
-        state["iteration"] = it
-        state["seen"] += n_dec
-        s1 = env.stats()
-        games = s1["games"] - stats0["games"]
-        p1 = (s1["p1_wins"] - stats0["p1_wins"] + 0.5 * (s1["ties"] - stats0["ties"])) / max(games, 1)
-        mem = torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0.0
-        log(out, f"iter {it}{' (value warm-up)' if warm else ''} decisions {n_dec:,} (kept {int(keep.sum()):,}, |A| >= {thr:.4f}) games {games} P1 {p1:.3f} | "
-                 f"loss {sums['loss'] / max(steps, 1):.4f} entropy {sums['entropy'] / max(steps, 1):.3f} clip {sums['clip_frac'] / max(steps, 1):.3f} "
-                 f"KL(step) {sums['kl_behavior'] / max(steps, 1):.4f} KL(iter) {kl_iter:.4f} | lr {lr:.2e} (x{state['lr_mult']:.2f}) magnet {magnet:.4f} "
-                 f"steps {steps} | act {t_act:.1f}s train {t_train:.1f}s ({n_dec / (t_act + t_train):,.0f} decisions/s) mem {mem:.1f} GiB")
+    last_eval = last_save = time.time()
+    dead = 0  # (iterations in a row whose every update was skipped)
+    checked = False  # (the compiled steps checked against eager, on the first iteration's data)
+
+    def save_latest() -> None:
+        if not all(bool(torch.isfinite(p).all()) for p in model.parameters()):
+            log(out, "not saving: the weights are not finite (latest.pt keeps the last good state)")
+            return
         torch.save({"cfg": asdict(model.cfg), "model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(), "state": state,
                     "args": vars(args)}, latest.with_suffix(".tmp"))
         os.replace(latest.with_suffix(".tmp"), latest)
-        if it % 100 == 0:
-            torch.save({"cfg": asdict(model.cfg), "model": ema.state_dict()}, out / f"ema_{it}.pt")
-        if args.eval_every and it % args.eval_every == 0:
-            run_eval(it)
+    say = lambda text: log(out, text)  # noqa: E731
+    compiling = args.compile == "on" or (args.compile == "auto" and device.type == "cuda")
+    train_step = FastStep(compiling, say)
+    act = FastStep(compiling, say, fn=act_step)
+    collector = Collector(envs, device, model.cfg.d, args.turns, step=act)
+    gpu = GpuMonitor(device)
+    m_params, e_params = list(model.parameters()), list(ema.parameters())
+    gen = torch.Generator(device=device).manual_seed(args.seed)
+    chunks_per_step = args.batch_chunks or (64 if device.type != "cuda" else 0)
+    # a stop (SIGTERM from the host, or Ctrl-C) saves the latest state first: checkpoints are otherwise minutes apart
+    import signal
 
+    def _stop(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _stop)
+    try:
+        while state["iteration"] < args.iterations:
+            it = state["iteration"] + 1
+            t0 = time.time()
+            stats0 = collector.stats()
+            b = collector.run(model, amp, gen)
+            t_act = time.time() - t0
+            if not chunks_per_step:
+                chunks_per_step = probe_chunks(model, collector, args, device, amp)
+                log(out, f"batch: {chunks_per_step} chunks of {args.chunk} decisions per step (measured)")
+            if not checked:
+                check_compiled(model, collector, b, args, amp, train_step, act, chunks_per_step, say)
+                checked = True
+            adv, tgt = targets(b, collector.boot, args.lambda_adv, args.lambda_value)
+            eligible = b["valid"] & ~b["forced"]
+            absadv = adv.abs()[eligible]
+            thr = max(float(torch.quantile(absadv.float()[torch.randperm(absadv.numel(), device=device)[:1_000_000]], args.filter_quantile)) if absadv.numel() else 0.0, args.filter_min)
+            keep = eligible & (adv.abs() >= thr)
+            chunks = make_chunks_gpu(b["valid"], b["first"], args.chunk)
+            chunks = chunks[torch.randperm(len(chunks), device=device)]
+            n_steps = -(-len(chunks) // chunks_per_step)
+            # (the last batch padded with empty chunks: every step has one shape, so the compiled step is reused)
+            padded = torch.full((n_steps * chunks_per_step, args.chunk, 2), -1, dtype=torch.long, device=device)
+            padded[: len(chunks)] = chunks
+            n_dec = int(b["valid"].sum())
+            lr, magnet = lr_schedule(state["seen"], chunks_per_step * args.chunk, args.start_iteration)
+            warm = it <= args.value_warmup
+            lr *= state["lr_mult"]
+            for g in opt.param_groups:
+                g["lr"] = lr
+            model.train()
+            t1 = time.time()
+            zero = torch.zeros((), device=device)
+            sums = {"loss": zero, "clip_frac": zero, "kl_behavior": zero, "entropy": zero, "skipped": zero}
+            for s in range(n_steps):
+                idx = padded[s * chunks_per_step:(s + 1) * chunks_per_step]
+                loss, st, n_pol = chunk_loss(model, b, idx, adv, tgt, keep, args, magnet, amp,
+                                             policy_weight=0.0 if warm else 1.0, value_all=True if warm else None, step=train_step)
+                opt.zero_grad(set_to_none=True)
+                loss.backward()  # (a non-finite loss gives a non-finite gradient norm: the step is skipped below)
+                if warm:  # (value warm-up: only the value head moves)
+                    for p in m_params:
+                        if id(p) not in value_params:
+                            p.grad = None
+                gnorm = torch.nn.utils.clip_grad_norm_(m_params, args.grad_clip, foreach=True if fused else None)
+                bad = ~torch.isfinite(gnorm) | ~torch.isfinite(loss.detach())
+                if fused:  # (no host read: the fused kernel leaves the weights and moments untouched when found_inf is 1)
+                    found_inf.copy_(bad.float())
+                    opt.step()
+                elif not bool(bad):
+                    opt.step()
+                with torch.no_grad():  # (EMA; after a skipped step the weights did not move)
+                    torch._foreach_lerp_(e_params, m_params, 1 - args.ema)
+                ok = ~bad
+                sums["loss"] = sums["loss"] + torch.where(ok, loss.detach(), zero)
+                for k in ("clip_frac", "kl_behavior", "entropy"):
+                    sums[k] = sums[k] + torch.where(ok, st[k], zero)
+                sums["skipped"] = sums["skipped"] + bad.float()
+            sums = {k: float(v) for k, v in sums.items()}  # (one read of the iteration's statistics)
+            skipped = int(sums["skipped"])
+            steps = n_steps - skipped
+            t_train = time.time() - t1
+            dead = dead + 1 if (steps == 0 and skipped > 0) else 0
+            if dead >= 3:
+                log(out, f"stopping: 3 iterations in a row without a finite update (the weights or the data are not finite); "
+                         f"latest.pt holds the last good state")
+                raise SystemExit(1)
+            # the policy's change this iteration, on a sample of its decisions: drives the adaptive learning rate
+            with torch.no_grad():
+                sample = chunks[: min(len(chunks), max(64, chunks_per_step // 4))]
+                _, st_after, _ = chunk_loss(model, b, sample, adv, tgt, eligible, args, 0.0, amp, step=train_step)
+            kl_iter = float(st_after["kl_behavior"])
+            if warm:
+                pass
+            elif kl_iter > 2 * args.target_kl:
+                state["lr_mult"] = max(0.05, state["lr_mult"] / 1.5)
+            elif kl_iter < 0.5 * args.target_kl:
+                state["lr_mult"] = min(1.0, state["lr_mult"] * 1.5)
+            state["iteration"] = it
+            state["seen"] += n_dec
+            s1 = collector.stats()
+            t_end = time.time()
+            games = s1["games"] - stats0["games"]
+            p1 = (s1["p1_wins"] - stats0["p1_wins"] + 0.5 * (s1["ties"] - stats0["ties"])) / max(games, 1)
+            mem = torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0.0
+            log(out, f"iter {it}{' (value warm-up)' if warm else ''} decisions {n_dec:,} (kept {int(keep.sum()):,}, |A| >= {thr:.4f}) games {games} P1 {p1:.3f} | "
+                     f"loss {sums['loss'] / max(steps, 1):.4f} entropy {sums['entropy'] / max(steps, 1):.3f} clip {sums['clip_frac'] / max(steps, 1):.3f} "
+                     f"KL(step) {sums['kl_behavior'] / max(steps, 1):.4f} KL(iter) {kl_iter:.4f} | lr {lr:.2e} (x{state['lr_mult']:.2f}) magnet {magnet:.4f} "
+                     f"steps {steps}{f' (skipped {skipped}: not finite)' if skipped else ''} | act {t_act:.1f}s train {t_train:.1f}s "
+                     f"other {t_end - t0 - t_act - t_train:.1f}s ({n_dec / (t_end - t0):,.0f} decisions/s) mem {mem:.1f} GiB"
+                     + gpu.report(((t0, t0 + t_act, "act"), (t1, t1 + t_train, "train"), (t0, t_end, "iteration")))
+                         + (f" | rows with non-finite outputs so far {int(collector.bad_rows)}" if int(collector.bad_rows) else "")
+                         + (f" | decisions over {EVENT_CAP} events so far {int(collector.truncated)} (the latest {EVENT_CAP} read)"
+                            if int(collector.truncated) else "")
+                         + (f" | engine errors so far {s1['engine_errors']}" if s1["engine_errors"] else ""))
+            # (a full checkpoint is ~16 bytes a parameter: written every --save-minutes, not every iteration)
+            if time.time() - last_save >= 60 * args.save_minutes or state["iteration"] >= args.iterations:
+                save_latest()
+                last_save = time.time()
+            if it % 100 == 0:
+                torch.save({"cfg": asdict(model.cfg), "model": ema.state_dict()}, out / f"ema_{it}.pt")
+            due = (it % args.eval_every == 0) if args.eval_every else (args.eval_minutes > 0 and time.time() - last_eval >= 60 * args.eval_minutes)
+            if evaluating and due:
+                run_eval(it)
+                last_eval = time.time()
+
+    except KeyboardInterrupt:
+        log(out, f"stopped at iteration {state['iteration']}: saving latest.pt")
+    finally:
+        if state["iteration"] > 0:
+            save_latest()
 
 if __name__ == "__main__":
     main()

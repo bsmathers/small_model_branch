@@ -183,5 +183,22 @@ class SelfPlayModel(nn.Module):
         return logits, value.float(), h
 
 
+EVENT_CAP = 16  # the event slots the model reads: a decision never had more than 14 events in 134k replay decisions
+
+
+def trim_events(events: torch.Tensor, n_events: torch.Tensor, cap: int = EVENT_CAP) -> tuple[torch.Tensor, torch.Tensor]:
+    """The latest `cap` of a row's events (the environment keeps up to 32; the oldest are dropped first when a row has more,
+    as the environment does at 32): [..., E, 12] -> [..., cap, 12]. The model's output is the same as on all the slots
+    whenever a row has at most `cap` events (the padding is masked), at a fraction of the log encoder's cost."""
+    E = events.shape[-2]
+    if E <= cap:
+        return events, n_events
+    n = n_events.long()
+    start = (n - cap).clamp_min(0)
+    idx = (start.unsqueeze(-1) + torch.arange(cap, device=events.device)).clamp_max(E - 1)
+    idx = idx.unsqueeze(-1).expand(*idx.shape, events.shape[-1])
+    return torch.gather(events, -2, idx), n.clamp_max(cap).to(n_events.dtype)
+
+
 def count_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())

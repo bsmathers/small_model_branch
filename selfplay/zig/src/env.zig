@@ -269,9 +269,14 @@ fn run(env: *Env, actions: ?[*]const u8, bufs: *const Buffers) i32 {
 
 fn work(job: *Job) void {
     for (job.lo..job.hi) |g| {
-        stepGame(job, g) catch |e| {
-            job.err = e;
-            return;
+        // (an error inside one game ends that game, counted, as a tie: it starts again with new teams; the call fails only
+        // when even that fails, so that a rare state cannot stop a run of billions of decisions)
+        stepGame(job, g) catch {
+            job.stats.engine_errors += 1;
+            finish(job, &job.env.games[g], g, 0, true) catch |e| {
+                job.err = e;
+                return;
+            };
         };
     }
 }

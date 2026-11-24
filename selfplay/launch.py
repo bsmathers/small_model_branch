@@ -99,8 +99,46 @@ def fetch_teams(root: Path) -> Path:
 
 def bytes_per_game_turn(env, d: int) -> int:
     """GPU bytes of the iteration buffers (train_selfplay.Collector) per game and turn: two rows."""
-    row = env.IDS * 2 + env.FLOATS * 2 + env.MAX_EVENTS * env.FIELDS + 1 + env.SLOTS + 3 + d * 2 + 8 + env.SLOTS * 2 + 3 * 2
+    from model import EVENT_CAP
+
+    row = env.IDS * 2 + env.FLOATS * 2 + min(EVENT_CAP, env.MAX_EVENTS) * env.FIELDS + 1 + env.SLOTS + 3 + d * 2 + 8 + env.SLOTS * 4 + 3 * 2
     return 2 * row + 2
+
+
+def check_gpu(torch, dev) -> None:
+    """This PyTorch runs on this GPU: its architecture is in the build (a new card, e.g. an RTX 50, needs a build for CUDA
+    12.8 or later), and a bf16 matrix product, attention and sampling run. Stops with an explanation otherwise."""
+    major, minor = torch.cuda.get_device_capability(dev)
+    archs = torch.cuda.get_arch_list()
+    name = torch.cuda.get_device_name(dev)
+    built = f"sm_{major}{minor}" in archs or any(a.startswith("compute_") and int(a.split("_")[1]) <= major * 10 + minor for a in archs)
+    try:
+        x = torch.randn(256, 256, device=dev, dtype=torch.bfloat16)
+        y = (x @ x).float().sum()
+        q = torch.randn(4, 9, 16, 32, device=dev, dtype=torch.bfloat16)
+        torch.nn.functional.scaled_dot_product_attention(q, q, q).float().sum()
+        torch.multinomial(torch.softmax(torch.randn(64, 9, device=dev), -1), 1)
+        torch.cuda.synchronize()
+        assert torch.isfinite(y)
+    except Exception as e:
+        raise SystemExit(f"this PyTorch ({torch.__version__}, CUDA {torch.version.cuda}, architectures {archs}) cannot run on the {name} "
+                         f"(sm_{major}{minor}): {type(e).__name__}: {str(e)[:200]}\n  install a build that has it, e.g. "
+                         f"pip install --upgrade torch --index-url https://download.pytorch.org/whl/cu128")
+    say(f"GPU check: {name} (sm_{major}{minor}) runs bf16 products, attention and sampling with PyTorch {torch.__version__} "
+        f"(CUDA {torch.version.cuda}){'' if built else '; its architecture is not in the build list, but the kernels ran'}")
+    # torch.compile (the trainer's fused steps; it falls back to eager by itself, slower, when this fails)
+    try:
+        def f(a, b):
+            return torch.nn.functional.gelu(a @ b).sum(-1) * 2 + 1
+
+        a = torch.randn(64, 64, device=dev, requires_grad=True)
+        out = torch.compile(f, dynamic=False)(a, a.detach())
+        out.sum().backward()
+        assert torch.allclose(out, f(a, a.detach()), atol=1e-3, rtol=1e-3)
+        say("torch.compile: works")
+    except Exception as e:  # noqa: BLE001
+        say(f"torch.compile does not work here ({type(e).__name__}: {str(e)[:200]}): the trainer runs eager, slower; the usual fix is "
+            f"a C compiler and the Python headers: apt-get install -y build-essential python3-dev")
 
 
 def smoke(paths: dict, work: Path, args) -> dict:
@@ -108,7 +146,7 @@ def smoke(paths: dict, work: Path, args) -> dict:
 
     from model import Config, SelfPlayModel, count_parameters
     from pkrl import Env, random_actions
-    from train_selfplay import Collector, probe_chunks
+    from train_selfplay import Collector, make_envs, probe_chunks
 
     dev = torch.device(args.device)
     cuda = dev.type == "cuda"
@@ -126,6 +164,8 @@ def smoke(paths: dict, work: Path, args) -> dict:
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats(dev)
 
+    if cuda:
+        check_gpu(torch, dev)
     prop = torch.cuda.get_device_properties(dev) if cuda else None
     total = prop.total_memory if cuda else 64 * 2**30
     from cpus import available_cpus
@@ -164,8 +204,7 @@ def smoke(paths: dict, work: Path, args) -> dict:
         best, best_rate = None, 0.0
         for n in (1024, 2048, 4096, 8192, 16384):
             try:
-                env = Env(n, threads, 1, paths["tables"], teams, lib=paths["lib"])
-                col = Collector(env, dev, model.cfg.d, 4)
+                col = Collector(make_envs(n, threads, 1, paths["tables"], teams, lib=paths["lib"]), dev, model.cfg.d, 4)
                 gen = torch.Generator(device=dev).manual_seed(0)
                 col.run(model, True, gen)  # (warm-up)
                 sync()
@@ -173,7 +212,7 @@ def smoke(paths: dict, work: Path, args) -> dict:
                 b = col.run(model, True, gen)
                 sync()
                 rate = int(b["valid"].sum()) / (time.time() - t0)
-                env.close()
+                col.close()
                 del col
                 peak_reset()
             except torch.OutOfMemoryError:
@@ -188,8 +227,8 @@ def smoke(paths: dict, work: Path, args) -> dict:
     say(f"games: {games}")
 
     # training: chunks per step, and a step's time
-    env = Env(games, threads, 2, paths["tables"], teams, lib=paths["lib"])
-    col = Collector(env, dev, model.cfg.d, 8)
+    col = Collector(make_envs(games, threads, 2, paths["tables"], teams, lib=paths["lib"]), dev, model.cfg.d, 8)
+    env = col.env
     gen = torch.Generator(device=dev).manual_seed(0)
     col.run(model, cuda, gen)
     targs = argparse.Namespace(chunk=8, batch_chunks=0, clip=0.2, kl_behavior=0.1, value_weight=1.0, value_all=False)
@@ -214,8 +253,9 @@ def smoke(paths: dict, work: Path, args) -> dict:
         times.append(time.time() - t0)
     step_s = min(times)
     train_peak = torch.cuda.max_memory_allocated(dev) if cuda else 0
-    say(f"training: {chunks} chunks of 8 decisions per step, {step_s * 1000:.0f} ms per step, peak {train_peak / 2**30:.1f} GiB")
-    env.close()
+    say(f"training: {chunks} chunks of 8 decisions per step, {step_s * 1000:.0f} ms per step (eager; the run compiles it), "
+        f"peak {train_peak / 2**30:.1f} GiB")
+    col.close()
     del col
     peak_reset()
 
@@ -236,7 +276,7 @@ def smoke(paths: dict, work: Path, args) -> dict:
     if smoke_dir.exists():
         for f in smoke_dir.glob("*"):
             f.unlink()
-    cmd = train_cmd(paths, smoke_dir, games, turns, chunks, threads) + ["--iterations", "2", "--device", str(dev), "--eval-every", "0"]
+    cmd = train_cmd(paths, smoke_dir, games, turns, chunks, threads) + ["--iterations", "2", "--device", str(dev), "--eval-every", "0", "--eval-minutes", "0"]
     if args.init:
         cmd += ["--init", os.path.abspath(args.init)]
     say("2 iterations: " + " ".join(cmd))
@@ -270,7 +310,9 @@ def main() -> None:
     ap.add_argument("--eval-opponent", action="append", default=[], help="NAME=pv:PATH or NAME=sp:PATH (train_selfplay.py; default: "
                                                                           "the reference selfplay/models/weights_10000.pt; 'none': no games); "
                                                                           "with --init the start is added")
-    ap.add_argument("--eval-every", type=int, default=25)
+    ap.add_argument("--eval-every", type=int, default=0, help="iterations between evaluations (0: every --eval-minutes)")
+    ap.add_argument("--eval-minutes", type=float, default=30.0)
+    ap.add_argument("--price-per-hour", type=float, default=0.0, help="the machine's $/hour: the plan then shows the cost per million decisions")
     args = ap.parse_args()
     work = Path(args.work)
     paths = setup(work)
@@ -283,12 +325,25 @@ def main() -> None:
             print(f"  {k:<24} {report[k]}")
     for line in report.get("smoke_iterations", []):
         print("  smoke:", line)
+    import re
+
+    rates = [float(m.group(1).replace(",", "")) for line in report.get("smoke_iterations", [])
+             for m in [re.search(r"\(([\d,]+) decisions/s\)", line)] if m]
+    if rates:
+        rate = rates[-1]  # (the second iteration: warmed up)
+        report["decisions_per_s"] = rate
+        print(f"  {'decisions_per_s':<24} {rate:,.0f}  (an Ataraxos iteration, 5M decisions, every {5e6 / max(rate, 1) / 60:.1f} min)")
+        if args.price_per_hour:
+            per_m = args.price_per_hour / (rate * 3600 / 1e6)
+            report["usd_per_million_decisions"] = round(per_m, 4)
+            print(f"  {'cost':<24} ${per_m:.4f} per million decisions (${args.price_per_hour}/h); 1B decisions ${1000 * per_m:,.0f}")
+        (work / "plan.json").write_text(json.dumps(report, indent=1))
     cmd = train_cmd(paths, work / "run", report["games"], report["turns"], report["batch_chunks"], report["threads"])
     if args.init:
         cmd += ["--init", os.path.abspath(args.init)]
     for spec in args.eval_opponent:
         cmd += ["--eval-opponent", spec]
-    cmd += ["--eval-every", str(args.eval_every)]
+    cmd += ["--eval-every", str(args.eval_every), "--eval-minutes", str(args.eval_minutes)]
     print("\ntraining command:\n  " + " ".join(cmd))
     if args.smoke_only:
         return
