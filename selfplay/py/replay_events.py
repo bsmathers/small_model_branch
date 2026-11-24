@@ -72,15 +72,36 @@ def _install_stamps() -> None:
     Turn._stamped = True
 
 
+def trajectory_stems(only_dir: str | None) -> dict[str, list[str]]:
+    """The trajectories' file stems by game id (both points of view)."""
+    stems: dict[str, list[str]] = {}
+    if only_dir:
+        for n in os.listdir(only_dir):
+            if n.endswith(".json.lz4"):
+                stems.setdefault(n.split("_")[0], []).append(n[: -len(".json.lz4")])
+    return stems
+
+
+def match_stem(stem: str, candidates: list[str]) -> str:
+    """The trajectory stem of the same game and point of view: the same id, players (observer first) and result. The date in
+    a stem is the game's timestamp in the local time zone of the machine that parsed it, so it is not compared (a UTC
+    machine names a quarter of the games a day later than the published trajectories)."""
+    parts = stem.split("_")
+    key = (parts[0], "_".join(parts[2:-2]), parts[-1])  # (id, "player_vs_opponent", result; rating and date left out)
+    hits = [c for c in candidates if (c.split("_")[0], "_".join(c.split("_")[2:-2]), c.split("_")[-1]) == key]
+    return hits[0] if len(hits) == 1 else stem
+
+
 def _parser_class():
     from metamon.recurrent.parse import RecurrentReplayParser
 
     class EventsParser(RecurrentReplayParser):
         """parse.py's parser; instead of the trajectory, it writes each state's log rows."""
 
-        def __init__(self, out_dir: str):
+        def __init__(self, out_dir: str, stems: dict[str, list[str]] | None = None):
             super().__init__(replay_output_dir=None)
             self.events_dir = out_dir
+            self.stems = stems or {}
             self.lines: list[str] = []
             self.written = 0
 
@@ -94,6 +115,7 @@ def _parser_class():
                 return
             # parse.py's file name (the trajectory's stem)
             stem = f"{replay.gameid}_{replay.rating}_{player_username}_vs_{opponenent_username}_{time_played.strftime('%m-%d-%Y')}_{replay.result}"
+            stem = match_stem(stem, self.stems.get(replay.gameid, []))  # (the trajectory's own name, whatever its date)
             viewer = "p1" if replay.from_p1_pov else "p2"
             turns = list(replay.povturnlist)
             log = ShowdownLog()
@@ -123,11 +145,19 @@ def _parser_class():
     return EventsParser
 
 
+_STEMS: dict[str, list[str]] = {}
+
+
+def _init_worker(only_dir):
+    global _STEMS
+    _STEMS = trajectory_stems(only_dir)
+
+
 def _work(job):
     path, out_dir = job
     _install_stamps()
     warnings.simplefilter("ignore")
-    parser = _parser_class()(out_dir)
+    parser = _parser_class()(out_dir, _STEMS)
     try:
         ok = parser.parse_replay(path)
     except Exception as e:  # (one odd game must not stop the rest)
@@ -152,13 +182,22 @@ def main() -> None:
     os.makedirs(args.out_dir, exist_ok=True)
     files = sorted(os.path.join(args.raw_dir, f) for f in os.listdir(args.raw_dir) if f.endswith((".log", ".json")))
     gid = lambda f: os.path.basename(f).rsplit(".", 1)[0].replace("_", "-")
+    _init_worker(args.only)
+    stems = _STEMS
     written = {n[: -len(".npz")] for n in os.listdir(args.out_dir) if n.endswith(".npz")}
     if args.only:
+        # files written under another date (an earlier run's names: the parsing machine's time zone) take their
+        # trajectory's name, so that nothing is parsed again
+        renamed = 0
+        for w in sorted(written):
+            target = match_stem(w, stems.get(w.split("_")[0], []))
+            if target != w and target not in written:
+                os.replace(os.path.join(args.out_dir, w + ".npz"), os.path.join(args.out_dir, target + ".npz"))
+                renamed += 1
+        if renamed:
+            print(f"renamed {renamed} files to their trajectory's name", flush=True)
+            written = {n[: -len(".npz")] for n in os.listdir(args.out_dir) if n.endswith(".npz")}
         # a game is done when every one of its trajectories (its points of view) has its rows
-        stems: dict[str, list[str]] = {}
-        for n in os.listdir(args.only):
-            if n.endswith(".json.lz4"):
-                stems.setdefault(n.split("_")[0], []).append(n[: -len(".json.lz4")])
         done = {g for g, ss in stems.items() if all(s in written for s in ss)}
         files = [f for f in files if gid(f) in stems and gid(f) not in done]
     else:
@@ -176,7 +215,7 @@ def main() -> None:
         else:
             retry.append(path)
         files = files[1:]
-    with Pool(args.workers) as pool:
+    with Pool(args.workers, initializer=_init_worker, initargs=(args.only,)) as pool:
         for path, r in pool.imap_unordered(_work, [(f, args.out_dir) for f in files], chunksize=8):
             if isinstance(r, int):
                 ok += r

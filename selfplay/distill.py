@@ -199,17 +199,24 @@ def main() -> None:
             raise SystemExit(f"unknown source {name} (known: {', '.join(SOURCES)})")
         src = fetch_source(name, args, work)
         events, built = src / "events", src / "built_ev"
-        if not (src / ".events_done").exists():
-            n_traj = sum(1 for n in os.listdir(src / "trajectories") if n.endswith(".json.lz4"))
-            for attempt in range(3):  # (each run only redoes the games still missing rows)
+        def coverage() -> tuple[int, int]:
+            """(points of view whose rows are there under the trajectory's own name, points of view)"""
+            t = {n[: -len(".json.lz4")] for n in os.listdir(src / "trajectories") if n.endswith(".json.lz4")}
+            e = {n[: -len(".npz")] for n in os.listdir(events) if n.endswith(".npz")} if events.exists() else set()
+            return len(t & e), len(t)
+
+        have, total = coverage()
+        if not (src / ".events_done").exists() or have < 0.98 * total:  # (an earlier run's marker counted files, not names)
+            for attempt in range(3):  # (each run only redoes the games still missing rows, and renames misnamed files)
                 run([py, SP / "py" / "replay_events.py", src / "raw", events, "--workers", args.workers, "--only", src / "trajectories"], offline)
-                n_ev = sum(1 for n in os.listdir(events) if n.endswith(".npz"))
-                say(f"{name}: rows for {n_ev} of {n_traj} points of view ({100 * n_ev / max(n_traj, 1):.1f}%)")
-                if n_ev >= 0.98 * n_traj:
+                have, total = coverage()
+                say(f"{name}: rows for {have} of {total} points of view ({100 * have / max(total, 1):.1f}%)")
+                if have >= 0.98 * total:
                     break
             else:
-                raise SystemExit(f"{name}: rows for only {n_ev} of {n_traj} points of view after 3 tries: see the failure reasons above")
-            (src / ".events_done").write_text(f"{n_ev} of {n_traj}\n")
+                raise SystemExit(f"{name}: rows for only {have} of {total} points of view after 3 tries: see the failure reasons above")
+            (src / ".events_done").write_text(f"{have} of {total}\n")
+            (src / ".built_done").unlink(missing_ok=True)  # (the build then adds the games that had no rows before)
         if not (src / ".built_done").exists():
             run([py, "-m", "metamon.recurrent.build", src / "trajectories", src / "labels", built, tables, "--workers", args.workers,
                  "--events", events], offline)
