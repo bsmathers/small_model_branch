@@ -558,6 +558,9 @@ def main() -> None:
                                                                                     "eager on the first iteration (auto: on CUDA)")
     ap.add_argument("--fused-adam", choices=("auto", "on", "off"), default="auto", help="auto: on CUDA")
     ap.add_argument("--chunk", type=int, default=8)
+    ap.add_argument("--lr-scale", type=float, default=1.0, help="a multiplier on the scheduled learning rate")
+    ap.add_argument("--accum", type=int, default=1, help="batches per gradient step (gradient accumulation: a larger batch in the "
+                                                         "memory of one; the learning rate scales with sqrt(batch) as before)")
     ap.add_argument("--batch-chunks", type=int, default=0, help="chunks per gradient step (0: as many as fit; CPU default 64)")
     ap.add_argument("--iterations", type=int, default=1_000_000)
     ap.add_argument("--lambda-adv", type=float, default=0.5)
@@ -677,6 +680,8 @@ def main() -> None:
                     "args": vars(args)}, latest.with_suffix(".tmp"))
         os.replace(latest.with_suffix(".tmp"), latest)
     say = lambda text: log(out, text)  # noqa: E731
+    if args.accum > 1 or args.lr_scale != 1.0:
+        say(f"gradient step: {args.accum} batch(es) per step (gradient accumulation); learning rate x{args.lr_scale:g} the schedule")
     compiling = args.compile == "on" or (args.compile == "auto" and device.type == "cuda")
     train_step = FastStep(compiling, say)
     act = FastStep(compiling, say, fn=act_step)
@@ -712,14 +717,17 @@ def main() -> None:
             keep = eligible & (adv.abs() >= thr)
             chunks = make_chunks_gpu(b["valid"], b["first"], args.chunk)
             chunks = chunks[torch.randperm(len(chunks), device=device)]
-            n_steps = -(-len(chunks) // chunks_per_step)
-            # (the last batch padded with empty chunks: every step has one shape, so the compiled step is reused)
-            padded = torch.full((n_steps * chunks_per_step, args.chunk, 2), -1, dtype=torch.long, device=device)
+            # a gradient step: --accum batches of chunks_per_step chunks (their gradients added; memory of one batch)
+            group = chunks_per_step * args.accum
+            n_steps = -(-len(chunks) // group)
+            # (the last batch padded with empty chunks: every batch has one shape, so the compiled step is reused)
+            n_batches = -(-len(chunks) // chunks_per_step)
+            padded = torch.full((n_batches * chunks_per_step, args.chunk, 2), -1, dtype=torch.long, device=device)
             padded[: len(chunks)] = chunks
             n_dec = int(b["valid"].sum())
-            lr, magnet = lr_schedule(state["seen"], chunks_per_step * args.chunk, args.start_iteration)
+            lr, magnet = lr_schedule(state["seen"], group * args.chunk, args.start_iteration)
             warm = it <= args.value_warmup
-            lr *= state["lr_mult"]
+            lr *= state["lr_mult"] * args.lr_scale
             for g in opt.param_groups:
                 g["lr"] = lr
             model.train()
@@ -727,11 +735,18 @@ def main() -> None:
             zero = torch.zeros((), device=device)
             sums = {"loss": zero, "clip_frac": zero, "kl_behavior": zero, "entropy": zero, "skipped": zero}
             for s in range(n_steps):
-                idx = padded[s * chunks_per_step:(s + 1) * chunks_per_step]
-                loss, st, n_pol = chunk_loss(model, b, idx, adv, tgt, keep, args, magnet, amp,
-                                             policy_weight=0.0 if warm else 1.0, value_all=True if warm else None, step=train_step)
                 opt.zero_grad(set_to_none=True)
-                loss.backward()  # (a non-finite loss gives a non-finite gradient norm: the step is skipped below)
+                first_b = s * args.accum
+                parts = min(args.accum, n_batches - first_b)  # (the last step: only the batches that hold chunks)
+                loss = zero
+                st = {k: zero for k in ("clip_frac", "kl_behavior", "entropy")}
+                for j in range(parts):
+                    idx = padded[(first_b + j) * chunks_per_step:(first_b + j + 1) * chunks_per_step]
+                    part, pst, n_pol = chunk_loss(model, b, idx, adv, tgt, keep, args, magnet, amp,
+                                                  policy_weight=0.0 if warm else 1.0, value_all=True if warm else None, step=train_step)
+                    (part / parts).backward()  # (a non-finite loss gives a non-finite gradient norm: the step is skipped below)
+                    loss = loss + part.detach() / parts
+                    st = {k: st[k] + pst[k] / parts for k in st}
                 if warm:  # (value warm-up: only the value head moves)
                     for p in m_params:
                         if id(p) not in value_params:

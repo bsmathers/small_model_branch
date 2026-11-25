@@ -76,7 +76,7 @@ def diagnose(path: str, args, device) -> dict:
             n2 = float(g[term].pow(2).sum())
             a_["sq"] += n2
             a_["norm"] += math.sqrt(n2)
-            a_["loss"] += float(loss)
+            a_["loss"] += float(loss.detach())
         cos += float(torch.nn.functional.cosine_similarity(g["policy"], g["value"], 0))
     model.zero_grad(set_to_none=True)
     col.close()
