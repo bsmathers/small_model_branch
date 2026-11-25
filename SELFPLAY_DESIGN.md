@@ -152,28 +152,33 @@ iteration ≈ 70k decisions/s ≈ 250M decisions per hour (Ataraxos: about 1.9B 
    2k and 2k+1 the same teams, sides swapped; the same pairs at every evaluation) of the EMA weights against fixed players:
    the 1.3M models (`pv:`, from the environment's native features, their exact training input) and the starting weights.
 
-## The self-play machine (vast.ai prices, 2026-11-23)
+## The self-play machine (vast.ai prices, 2026-11-24)
 
-The run is GPU-bound (the environment does ~3M decisions/s on 8 cores, far more than any GPU consumes), so the price that
-matters is the cost per decision: vast's DL performance per dollar, on-demand, 1 GPU, >= 8 GB:
+The run is GPU-bound (the environment does ~3M decisions/s on 8 cores; the games step in two lanes, overlapping the GPU), so
+what matters is the cost per decision. Estimated from the distillation's measured speed on an RTX 3060, scaled by vast's DL
+performance; the price includes 40 GB of disk. On-demand, 1 GPU, >= 12 GB, >= 8 cores, >= 16 GB RAM, reliability >= 98%:
 
-| GPU | $/hour (min-median) | DL perf | perf / $ | VRAM | note |
-|---|---|---|---|---|---|
-| RTX 5070 Ti | 0.20 | 76 | 376 | 16 GB | Blackwell: needs a CUDA 12.8 PyTorch (the launcher checks) |
-| RTX 5070 | 0.14-0.15 | 50 | 336 | 12 GB | Blackwell |
-| **RTX 4070 SUPER** | **0.11** | 35 | **322** | 12 GB | **Ada: no PyTorch build risk; the recommended pick** |
-| RTX 5060 Ti | 0.11-0.13 | 38 | 301 | 16 GB | Blackwell |
-| RTX 3090 | 0.12-0.18 | 44 | 250 | 24 GB | Ampere |
-| RTX 4090 | 0.50 | 97 | 196 | 24 GB | (the original target: about 1.6x the cost per decision) |
+| GPU | $/hour (with disk) | DL perf | est. decisions/s | $ per 1M decisions | VRAM | note |
+|---|---|---|---|---|---|---|
+| **RTX 5070 Ti** | **0.19-0.21** | 76 | ~38k | **~0.0015** | 16 GB | **the pick**; Blackwell: a CUDA 12.8+ PyTorch (the launcher checks) |
+| RTX 5070 | 0.15-0.16 | 50 | ~25k | ~0.0017 | 12 GB | Blackwell |
+| RTX 3090 | 0.13-0.21 | 44 | ~22k | ~0.0017-0.0027 | 24 GB | Ampere |
+| RTX 5060 Ti | 0.13-0.15 | 38 | ~19k | ~0.0020 | 16 GB | Blackwell |
+| RTX 4080 SUPER | 0.24 | 56-71 | ~28-35k | ~0.0019-0.0024 | 16-32 GB | Ada |
+| RTX 4090 | ~0.50 | 97 | ~48k | ~0.0029 | 24 GB | (the original target: about twice the cost per decision) |
 
-Spec: one RTX 4070 SUPER (or any 12 GB+ Ada / Blackwell card at <= $0.15/h), 8+ CPU cores, 16 GB RAM, 30 GB disk, reliability
->= 98%, on-demand (not interruptible). The launcher measures games, batch and turns on the card itself, checks that PyTorch runs
-on it, and with `--price-per-hour` prints the cost per million decisions, so two offers can be compared by a smoke test.
+Spec: one RTX 5070 Ti, 8+ CPU cores, 16+ GB RAM, 40 GB disk, reliability >= 98%, on-demand. The estimates are rough: the
+smoke test measures the real decisions/s and, with `--price-per-hour`, the cost per million decisions, so two offers can be
+compared directly.
 
 ## Running it (GPU machine)
 
+    python selfplay/launch.py --work /root/work/selfplay --smoke-only --price-per-hour 0.10   # setup + smoke test only
     python selfplay/launch.py --work /root/work/selfplay      # setup, smoke test, the proposed plan; asks before training
     python selfplay/launch.py --work /root/work/selfplay --yes
+
+The run starts from the stage-1 model in the repo, selfplay/models/distill_7.5m_10k.pt (Exeggcute distilled for 10k steps;
+EMA weights; 45.2% against weights_10000 over 1000 games); `--init none` starts from scratch, `--init PATH` from other weights.
 
 Setup: Zig 0.16, the pkmn engine at 78dc891 (selfplay/zig/engine), libpkrl, the hl_05_26 teams (Hugging Face
 jakegrigsby/metamon-teams), the feature tables. The smoke test measures the environment's speed, the number of games with

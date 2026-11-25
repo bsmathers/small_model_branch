@@ -1,6 +1,7 @@
 """One command for self-play training on a GPU machine (SELFPLAY_DESIGN.md).
 
     python selfplay/launch.py                    # setup, GPU smoke test, proposed settings, asks before training
+                                                 # (starts from selfplay/models/distill_7.5m_10k.pt; --init none: from scratch)
     python selfplay/launch.py --yes              # the same, starting the training without asking
     python selfplay/launch.py --smoke-only       # stop after the smoke test
     python selfplay/launch.py --games 4096 --turns 64 --batch-chunks 1024    # fixed settings (skips their measurement)
@@ -31,6 +32,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 SP = REPO / "selfplay"
+# the stage-1 model (selfplay/distill.py, step 10000, EMA weights): 45.2% against weights_10000 over 1000 games
+DISTILLED = SP / "models" / "distill_7.5m_10k.pt"
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(SP / "py"))
 
@@ -305,8 +308,9 @@ def main() -> None:
     ap.add_argument("--batch-chunks", type=int, default=0, help="8-decision chunks per gradient step (0: measured)")
     ap.add_argument("--threads", type=int, default=0, help="environment threads (0: the CPUs)")
     ap.add_argument("--device", default="cuda", help="cpu: only checks that the smoke test runs (needs --games and --batch-chunks)")
-    ap.add_argument("--init", default=None, help="start from these weights (selfplay/distill.py's WORK/run/weights_best.pt): "
-                                                 "train_selfplay.py --init (its schedules start later, a value warm-up first)")
+    ap.add_argument("--init", default=str(DISTILLED), help="start from these weights: train_selfplay.py --init (its schedules start "
+                                                         "later, a value warm-up first). Default: the stage-1 distillation in "
+                                                         "selfplay/models; 'none': from scratch")
     ap.add_argument("--eval-opponent", action="append", default=[], help="NAME=pv:PATH or NAME=sp:PATH (train_selfplay.py; default: "
                                                                           "the reference selfplay/models/weights_10000.pt; 'none': no games); "
                                                                           "with --init the start is added")
@@ -314,6 +318,10 @@ def main() -> None:
     ap.add_argument("--eval-minutes", type=float, default=30.0)
     ap.add_argument("--price-per-hour", type=float, default=0.0, help="the machine's $/hour: the plan then shows the cost per million decisions")
     args = ap.parse_args()
+    if args.init in ("none", ""):
+        args.init = None
+    elif not Path(args.init).exists():
+        raise SystemExit(f"--init {args.init}: no such file")
     work = Path(args.work)
     paths = setup(work)
     report = smoke(paths, work, args)
