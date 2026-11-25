@@ -10,7 +10,15 @@
 //!                 species (the order of the board's own Pokemon), the pointer head's options
 //!   forced        one legal option (no policy decision; the model still steps its state)
 //!   first         the player's first decision of a new game (the model starts from a zero state)
+//!   priv_ids, priv_floats  training labels the player must NOT see (targets and the privileged critic's input only): the
+//!                 opponent's true team in its battle order, per Pokemon [species, 4 moves, status category] (model ids) and
+//!                 [exact HP fraction, seen by this player, active]
 //! Per game: ended (the game finished this step; its outcome, from P1's side: 1 won, -1 lost, 0 tie or cut off) and turn.
+//!
+//! pkrl_branch: counterfactual steps. For each job (game, player, the player's slot, the opponent's slot, a dice seed), a copy
+//! of the game is stepped with those choices and the player's next observation (or the game's end) is written to a scratch
+//! set of buffers, one row per job; the real games are unchanged. Seed 0 keeps the game's own dice (it then reproduces the
+//! real step exactly).
 //! A finished game starts again at once with new teams, its new rows written in the same call.
 //!
 //! Actions: one byte per row, the chosen slot (ignored for invalid and forced rows). An illegal slot plays the first legal
@@ -34,6 +42,8 @@ const Battle = pkmn.gen1.Battle(pkmn.gen1.PRNG);
 
 pub const MAX_EVENTS = 32;
 pub const SLOTS = 9;
+pub const PRIV_IDS = 6 * 6; // per opponent Pokemon: species, 4 moves, status category
+pub const PRIV_FLOATS = 6 * 3; // per opponent Pokemon: exact HP fraction, seen, active
 const NONE: u8 = 255;
 const LOG_BYTES = 4096;
 
@@ -85,6 +95,8 @@ pub const Layout = extern struct {
     max_events: u32 = MAX_EVENTS,
     fields: u32 = events.FIELDS,
     slots: u32 = SLOTS,
+    priv_ids: u32 = PRIV_IDS,
+    priv_floats: u32 = PRIV_FLOATS,
 };
 
 /// Caller-owned arrays, R = 2 x games rows.
@@ -100,6 +112,8 @@ pub const Buffers = extern struct {
     ended: [*]u8, // [G]
     outcome: [*]i8, // [G]
     turn: [*]u16, // [G]
+    priv_ids: [*]i16, // [R, PRIV_IDS]
+    priv_floats: [*]f32, // [R, PRIV_FLOATS]
 };
 
 pub const Stats = extern struct {
@@ -411,63 +425,178 @@ fn readLog(job: *Job, game: *Game, log: []const u8) void {
 
 /// Each player's observation after an update (or a game's start): its native feature node and, at a decision, its row.
 fn observeBoth(job: *Job, game: *Game, g: usize, last: [2]rnative.Act, sent: [2]rnative.Option) !void {
+    for (0..2) |p| try observePlayer(job, game, p, last, sent, 2 * g + p);
+    job.bufs.turn[g] = @intCast(@min(game.battle.turn, 65535));
+}
+
+/// Player p's observation: its node, and at a decision its row r of job.bufs (with the privileged labels).
+fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [2]rnative.Option, r: usize) !void {
     const env = job.env;
     const bufs = job.bufs;
-    for (0..2) |p| {
-        const pl = &game.players[p];
-        pl.row = false;
-        pl.forced = false;
-        pl.slot_choice = @splat(NONE);
-        const request = if (p == 0) game.result.p1 else game.result.p2;
-        pl.n_choices = game.battle.choices(if (p == 0) .P1 else .P2, request, &pl.choices);
-        // a free node slot: neither the latest node nor the last decision node (the next node reads both)
-        var slot: u8 = 0;
-        while (slot == pl.current or slot == pl.anchor) slot += 1;
-        const node = &pl.nodes[slot];
-        rnative.snapInto(&node.snap, env.tables, &game.battle, game.result, game.knowledge, p, last);
-        const parent: ?*const rnative.Node = if (pl.current == NONE) null else &pl.nodes[pl.current];
-        pl.parent = pl.current;
-        pl.sent = sent[p];
-        pl.last = last;
-        var slots: [pkmn.CHOICES_SIZE]f32 = undefined;
-        var input: rmodel.Input = .{};
-        const decision = try rnative.observe(env.tables, parent, sent[p], &node.snap, node, &slots, &input);
-        pl.current = slot;
-        if (!decision) continue;
-        pl.anchor = slot;
-        const r = 2 * g + p;
-        var mapped: usize = 0;
-        const legal = bufs.legal[r * SLOTS ..][0..SLOTS];
-        @memset(legal, 0);
-        for (0..node.snap.n_legal) |i| {
-            if (slots[i] < 0) continue;
-            const s: usize = @intFromFloat(slots[i]);
-            if (s >= SLOTS or pl.slot_choice[s] != NONE) continue;
-            pl.slot_choice[s] = @intCast(i);
-            legal[s] = 1;
-            mapped += 1;
-        }
-        pl.choices = node.snap.choices; // (the snapshot's legal options, in the order its slots refer to)
-        pl.n_choices = node.snap.n_legal;
-        pl.forced = mapped <= 1 or node.snap.n_legal == 1;
-        if (mapped == 0) {
-            pl.slot_choice[0] = 0;
-            legal[0] = 1;
-        }
-        pl.row = true;
-        bufs.valid[r] = 1;
-        bufs.forced[r] = @intFromBool(pl.forced);
-        bufs.first[r] = @intFromBool(pl.first);
-        pl.first = false;
-        flatten(&input, bufs.ids[r * IDS ..][0..IDS], bufs.floats[r * FLOATS ..][0..FLOATS]);
-        const ev = bufs.events[r * MAX_EVENTS * events.FIELDS ..][0 .. MAX_EVENTS * events.FIELDS];
-        @memset(ev, 0);
-        for (pl.pending[0..pl.n_pending], 0..) |row, k| @memcpy(ev[k * events.FIELDS ..][0..events.FIELDS], &row);
-        bufs.n_events[r] = @intCast(pl.n_pending);
-        pl.n_pending = 0;
-        job.stats.decisions += 1;
+    const pl = &game.players[p];
+    pl.row = false;
+    pl.forced = false;
+    pl.slot_choice = @splat(NONE);
+    const request = if (p == 0) game.result.p1 else game.result.p2;
+    pl.n_choices = game.battle.choices(if (p == 0) .P1 else .P2, request, &pl.choices);
+    // a free node slot: neither the latest node nor the last decision node (the next node reads both)
+    var slot: u8 = 0;
+    while (slot == pl.current or slot == pl.anchor) slot += 1;
+    const node = &pl.nodes[slot];
+    rnative.snapInto(&node.snap, env.tables, &game.battle, game.result, game.knowledge, p, last);
+    const parent: ?*const rnative.Node = if (pl.current == NONE) null else &pl.nodes[pl.current];
+    pl.parent = pl.current;
+    pl.sent = sent[p];
+    pl.last = last;
+    var slots: [pkmn.CHOICES_SIZE]f32 = undefined;
+    var input: rmodel.Input = .{};
+    const decision = try rnative.observe(env.tables, parent, sent[p], &node.snap, node, &slots, &input);
+    pl.current = slot;
+    if (!decision) return;
+    pl.anchor = slot;
+    var mapped: usize = 0;
+    const legal = bufs.legal[r * SLOTS ..][0..SLOTS];
+    @memset(legal, 0);
+    for (0..node.snap.n_legal) |i| {
+        if (slots[i] < 0) continue;
+        const s: usize = @intFromFloat(slots[i]);
+        if (s >= SLOTS or pl.slot_choice[s] != NONE) continue;
+        pl.slot_choice[s] = @intCast(i);
+        legal[s] = 1;
+        mapped += 1;
     }
-    bufs.turn[g] = @intCast(@min(game.battle.turn, 65535));
+    pl.choices = node.snap.choices; // (the snapshot's legal options, in the order its slots refer to)
+    pl.n_choices = node.snap.n_legal;
+    pl.forced = mapped <= 1 or node.snap.n_legal == 1;
+    if (mapped == 0) {
+        pl.slot_choice[0] = 0;
+        legal[0] = 1;
+    }
+    pl.row = true;
+    bufs.valid[r] = 1;
+    bufs.forced[r] = @intFromBool(pl.forced);
+    bufs.first[r] = @intFromBool(pl.first);
+    pl.first = false;
+    flatten(&input, bufs.ids[r * IDS ..][0..IDS], bufs.floats[r * FLOATS ..][0..FLOATS]);
+    const ev = bufs.events[r * MAX_EVENTS * events.FIELDS ..][0 .. MAX_EVENTS * events.FIELDS];
+    @memset(ev, 0);
+    for (pl.pending[0..pl.n_pending], 0..) |row, k| @memcpy(ev[k * events.FIELDS ..][0..events.FIELDS], &row);
+    bufs.n_events[r] = @intCast(pl.n_pending);
+    pl.n_pending = 0;
+    writePrivate(env, game, p, bufs.priv_ids[r * PRIV_IDS ..][0..PRIV_IDS], bufs.priv_floats[r * PRIV_FLOATS ..][0..PRIV_FLOATS]);
+    job.stats.decisions += 1;
+}
+
+/// The opponent's true team for player p (labels and the privileged critic's input; never the policy's input).
+fn writePrivate(env: *Env, game: *const Game, p: usize, ids: []i16, floats: []f32) void {
+    const q = 1 - p;
+    const foe = &game.battle.sides[q];
+    const active: usize = if (foe.order[0] > 0) foe.order[0] - 1 else 6;
+    @memset(ids, 0);
+    @memset(floats, 0);
+    for (0..6) |k| {
+        const mon = &foe.pokemon[k];
+        if (mon.species == .None) continue;
+        ids[k * 6] = @intCast(env.tables.species_id[@intFromEnum(mon.species)]);
+        for (mon.moves, 0..) |m, j| {
+            if (m.id != .None) ids[k * 6 + 1 + j] = @intCast(env.tables.move_id[@intFromEnum(m.id)]);
+        }
+        ids[k * 6 + 5] = events.statusCategory(mon.status);
+        floats[k * 3] = if (mon.stats.hp > 0) @as(f32, @floatFromInt(mon.hp)) / @as(f32, @floatFromInt(mon.stats.hp)) else 0;
+        floats[k * 3 + 1] = if (game.knowledge.seen[q][k]) 1 else 0;
+        floats[k * 3 + 2] = if (k == active) 1 else 0;
+    }
+}
+
+// ---------------------------------------------------------------- counterfactual steps
+
+/// Steps a copy of each job's game with the given choices (and dice seed; 0: the game's own) and writes the player's next
+/// observation to row i of `bufs` (a scratch set: R = G = n), or ended[i] / outcome[i] (P1's side) when the step ends the
+/// game (engine errors and the turn cap: a tie). The real games are not changed. Threads: the environment's.
+pub export fn pkrl_branch(env: *Env, n: u32, games: [*]const u32, players: [*]const u8, own: [*]const u8, opp: [*]const u8, seeds: [*]const u64, bufs: *const Buffers) i32 {
+    const t = @max(1, @min(env.threads, n));
+    var jobs: [64]BranchJob = undefined;
+    const used = @min(t, jobs.len);
+    for (0..used) |k| jobs[k] = .{ .job = .{ .env = env, .actions = null, .bufs = bufs, .lo = n * k / used, .hi = n * (k + 1) / used }, .games = games, .players = players, .own = own, .opp = opp, .seeds = seeds };
+    var spawned: [64]?std.Thread = @splat(null);
+    for (1..used) |k| spawned[k] = std.Thread.spawn(.{}, branchWork, .{&jobs[k]}) catch null;
+    for (1..used) |k| if (spawned[k] == null) branchWork(&jobs[k]);
+    branchWork(&jobs[0]);
+    for (1..used) |k| if (spawned[k]) |th| th.join();
+    var code: i32 = 0;
+    for (jobs[0..used]) |*j| if (j.job.err) |e| {
+        fail("pkrl_branch: {s}", .{@errorName(e)});
+        code = -1;
+    };
+    return code;
+}
+
+const BranchJob = struct { job: Job, games: [*]const u32, players: [*]const u8, own: [*]const u8, opp: [*]const u8, seeds: [*]const u64 };
+
+fn branchWork(bj: *BranchJob) void {
+    for (bj.job.lo..bj.job.hi) |i| {
+        if (bj.games[i] >= bj.job.env.games.len or bj.players[i] > 1) {
+            bj.job.err = error.BadBranchJob;
+            return;
+        }
+        branchOne(&bj.job, i, bj.games[i], bj.players[i], bj.own[i], bj.opp[i], bj.seeds[i]) catch |e| {
+            bj.job.err = e;
+            return;
+        };
+    }
+}
+
+fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8, seed: u64) !void {
+    const env = job.env;
+    const bufs = job.bufs;
+    bufs.ended[i] = 0;
+    bufs.outcome[i] = 0;
+    bufs.valid[i] = 0;
+    bufs.first[i] = 0;
+    bufs.forced[i] = 0;
+    bufs.n_events[i] = 0;
+    var game = env.games[g]; // (a copy: the real game is not touched)
+    var c: [2]pkmn.Choice = undefined;
+    for (0..2) |q| {
+        const pl = &game.players[q];
+        c[q] = if (pl.n_choices > 0) pl.choices[0] else .{};
+        if (pl.row and !pl.forced) {
+            const a = if (q == p) own_slot else opp_slot;
+            const idx = if (a < SLOTS) pl.slot_choice[a] else NONE;
+            if (idx != NONE) c[q] = pl.choices[idx] else for (pl.slot_choice) |sc| if (sc != NONE) {
+                c[q] = pl.choices[sc];
+                break;
+            };
+        }
+    }
+    if (seed != 0) game.battle.rng = @TypeOf(game.battle.rng).init(seed);
+    const before = game.battle;
+    var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
+    var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
+    const result = game.battle.update(c[0], c[1], &options) catch {
+        bufs.ended[i] = 1;
+        return;
+    };
+    game.result = result;
+    game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
+    readLog(job, &game, writer.buffer[0..writer.pos]);
+    bufs.turn[i] = @intCast(@min(game.battle.turn, 65535));
+    if (result.type != .None) {
+        bufs.ended[i] = 1;
+        bufs.outcome[i] = switch (result.type) {
+            .Win => 1,
+            .Lose => -1,
+            else => 0,
+        };
+        return;
+    }
+    if (game.battle.turn > env.max_turns) {
+        bufs.ended[i] = 1;
+        return;
+    }
+    const last = [2]rnative.Act{ rnative.actOf(&before, &game.battle, 0, c[0]), rnative.actOf(&before, &game.battle, 1, c[1]) };
+    const sent = [2]rnative.Option{ rnative.optionOf(&before, 0, c[0]), rnative.optionOf(&before, 1, c[1]) };
+    try observePlayer(job, &game, p, last, sent, i);
 }
 
 // ---------------------------------------------------------------- checks

@@ -1,0 +1,202 @@
+"""Fork tests: does a change break the model, or help it? Each variant continues the same run state (v1's latest.pt) for N
+iterations with one change, then is checked and played:
+  - the run itself: finished, no stop, no skipped (non-finite) steps beyond 2%, entropy within ±40% of its start;
+  - its EMA against the base state (4,000 paired games, ±0.8) and against the 1.3M reference (1,000 games);
+  - against the control fork (the unchanged continuation, run first), when that exists: the effect of the change.
+Verdicts: BROKEN (the run failed, or it lost more than 5 points against the base, or entropy moved more than 40%), WARN (lost
+more than 1.5 points against the base), OK. Results: WORK/forks.jsonl and WORK/forks.md (a table), updated after each
+variant. Resumable: a variant already finished is not rerun; one interrupted continues from its own latest.pt.
+
+    python selfplay/py/fork_tests.py --base /root/work/selfplay/run/latest.pt --work /root/work/forks              # all
+    python selfplay/py/fork_tests.py --base ... --work ... --variants control G B --iterations 500
+
+The base flags are v1's final settings (--base-flags to change them); a variant's flags come after them, so they override.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+import evaluate as evalmod  # noqa: E402
+
+BASE_FLAGS = ("--games 4096 --turns 16 --batch-chunks 1024 --accum 3 --lr-scale 0.5 --adv-cap-quantile 0.95 --adv-rescale rms "
+              "--start-iteration 50")
+VARIANTS = {
+    "control": "",
+    # v2 (V2_PLAN.md)
+    "H_oppact": "--oppact-weight 0.1 --aux-warmup 30",
+    "C_belief": "--belief-weight 1.0 --aux-warmup 30",
+    "A_critic": "--critic --critic-warmup 50",
+    "B_dice": "--dice-k 4",
+    "G_lookahead": "--look-frac 0.1 --look-seeds 2 --look-eta 0.2 --look-weight 0.5",
+    "D_burnin": "--burn-in 8",
+    "D_chunk16": "--chunk 16 --batch-chunks 512",
+    # E: flags
+    "E_lr1": "--lr-scale 1",
+    "E_filter75": "--filter-quantile 0.75",
+    "E_valueall": "--value-all",
+    "E_lam65": "--lambda-value 0.65",
+}
+
+
+def run_log(path: Path) -> dict:
+    """Facts from a fork's log.txt: iterations, entropy at the start and the end, skipped steps, stops, speed, v2 notes."""
+    it = re.compile(r"iter (\d+).*? entropy ([\d.]+).*? steps (\d+)(?: \(skipped (\d+))?.*?\(([\d,]+) decisions/s\)")
+    rows = []
+    stopped = False
+    for line in path.read_text().splitlines() if path.exists() else []:
+        if "stopping:" in line:
+            stopped = True
+        m = it.search(line)
+        if m:
+            rows.append((int(m.group(1)), float(m.group(2)), int(m.group(3)), int(m.group(4) or 0), int(m.group(5).replace(",", "")),
+                         line.split("| v2: ")[1] if "| v2: " in line else ""))
+    if not rows:
+        return {"iterations": 0, "stopped": stopped}
+    k = max(1, min(20, len(rows) // 5))
+    ent0 = sum(r[1] for r in rows[:k]) / k
+    ent1 = sum(r[1] for r in rows[-k:]) / k
+    steps = sum(r[2] + r[3] for r in rows)
+    return {"iterations": len(rows), "last_iteration": rows[-1][0], "entropy_start": ent0, "entropy_end": ent1,
+            "skipped_share": sum(r[3] for r in rows) / max(steps, 1), "decisions_per_s": sum(r[4] for r in rows[-k:]) / k,
+            "v2_last": rows[-1][5], "stopped": stopped}
+
+
+def score(cand: str, opp: str, games: int, args, device) -> dict:
+    r = evalmod.play(evalmod.make_player(cand, device), evalmod.make_player(opp, device), games=games, tables=args.tables,
+                     teams=(args.teams_a, args.teams_b), threads=args.threads, seed=args.eval_seed, device=device)
+    return {"score": r["score"], "se": r["se"], "games": r["games"]}
+
+
+def verdict(rec: dict) -> str:
+    run = rec["run"]
+    if run.get("stopped") or run["iterations"] == 0 or rec.get("error"):
+        return "BROKEN (the run failed)"
+    if run["skipped_share"] > 0.02:
+        return f"BROKEN ({100 * run['skipped_share']:.0f}% of steps not finite)"
+    e0, e1 = run["entropy_start"], run["entropy_end"]
+    if e0 > 0 and abs(e1 / e0 - 1) > 0.4:
+        return f"BROKEN (entropy {e0:.3f} -> {e1:.3f})"
+    s = rec["vs_base"]["score"]
+    if s < 0.45:
+        return f"BROKEN ({100 * s:.1f}% vs the base)"
+    if s < 0.485:
+        return f"WARN ({100 * s:.1f}% vs the base)"
+    return "OK"
+
+
+def write_table(work: Path, records: list) -> None:
+    lines = ["| variant | flags | verdict | vs base | vs control | vs w10000 | entropy start -> end | decisions/s | v2 (last iteration) |",
+             "|---|---|---|---|---|---|---|---|---|"]
+    for r in records:
+        vc = r.get("vs_control")
+        vb, vw, run = r["vs_base"], r["vs_ref"], r["run"]
+        ctrl = f"{100 * vc['score']:.1f}% ± {100 * vc['se']:.1f}" if vc else "-"
+        lines.append(f"| {r['variant']} | `{r['flags'] or '(none)'}` | {r['verdict']} | {100 * vb['score']:.1f}% ± {100 * vb['se']:.1f} | "
+                     f"{ctrl} | "
+                     f"{100 * vw['score']:.1f}% | {run.get('entropy_start', 0):.3f} -> {run.get('entropy_end', 0):.3f} | "
+                     f"{run.get('decisions_per_s', 0):,.0f} | {run.get('v2_last', '')[:120]} |")
+    (work / "forks.md").write_text("\n".join(lines) + "\n")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base", required=True, help="the run state to fork from (v1's latest.pt)")
+    ap.add_argument("--work", required=True)
+    ap.add_argument("--variants", nargs="*", default=list(VARIANTS), help=f"names from: {', '.join(VARIANTS)} (default: all, control first)")
+    ap.add_argument("--iterations", type=int, default=1000, help="iterations per fork")
+    ap.add_argument("--base-flags", default=BASE_FLAGS)
+    ap.add_argument("--extra", action="append", default=[], help="NAME=FLAGS: an extra variant (repeatable)")
+    ap.add_argument("--eval-games", type=int, default=4000)
+    ap.add_argument("--ref-games", type=int, default=1000)
+    ap.add_argument("--reference", default=f"pv:{evalmod.REFERENCE}")
+    ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--eval-seed", type=int, default=12345)
+    ap.add_argument("--tables", default=str(REPO / "selfplay" / "data" / "tables"))
+    ap.add_argument("--teams-a", default=str(REPO / "duel" / "teamset"))
+    ap.add_argument("--teams-b", default=str(REPO / "selfplay" / "data" / "teams" / "hl_05_26" / "gen1ou"))
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    args = ap.parse_args()
+    variants = dict(VARIANTS)
+    for spec in args.extra:
+        name, _, flags = spec.partition("=")
+        variants[name] = flags
+    names = list(args.variants)
+    for spec in args.extra:
+        if spec.partition("=")[0] not in names:
+            names.append(spec.partition("=")[0])
+    if "control" in names:  # (the control first: the others are compared with it)
+        names.remove("control")
+        names.insert(0, "control")
+    unknown = [n for n in names if n not in variants]
+    if unknown:
+        raise SystemExit(f"unknown variants {unknown}; known: {', '.join(variants)}")
+    work = Path(args.work)
+    work.mkdir(parents=True, exist_ok=True)
+    base = Path(args.base)
+    base_it = torch.load(base, map_location="cpu", weights_only=False)["state"]["iteration"]
+    target = base_it + args.iterations
+    device = torch.device(args.device)
+    done = {}
+    results = work / "forks.jsonl"
+    if results.exists():
+        for line in results.read_text().splitlines():
+            r = json.loads(line)
+            done[r["variant"]] = r
+    print(f"forks of {base} (iteration {base_it}) for {args.iterations} iterations each: {', '.join(names)}", flush=True)
+    for name in names:
+        if name in done:
+            print(f"{name}: done ({done[name]['verdict']})", flush=True)
+            continue
+        d = work / f"fork_{name}"
+        d.mkdir(exist_ok=True)
+        if not (d / "latest.pt").exists():
+            shutil.copy2(base, d / "latest.pt")
+        flags = variants[name]
+        cmd = ([sys.executable, str(HERE / "train_selfplay.py"), str(d)] + args.base_flags.split() + flags.split()
+               + ["--iterations", str(target), "--eval-opponent", "none", "--eval-every", "0", "--eval-minutes", "0",
+                  "--tables", args.tables, "--teams-a", args.teams_a, "--teams-b", args.teams_b]
+               + (["--threads", str(args.threads)] if args.threads else []))
+        t0 = time.time()
+        print(f"{name}: training ({' '.join(flags.split()) or 'no change'}) -> {d}/train.log", flush=True)
+        with open(d / "train.log", "a") as f:
+            code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT).returncode
+        rec = {"variant": name, "flags": flags, "hours": round((time.time() - t0) / 3600, 2), "run": run_log(d / "log.txt")}
+        if code != 0:
+            rec["error"] = f"exit code {code} (see {d}/train.log)"
+        cand = f"sp:{d / 'latest.pt'}"
+        try:
+            rec["vs_base"] = score(cand, f"sp:{base}", args.eval_games, args, device)
+            rec["vs_ref"] = score(cand, args.reference, args.ref_games, args, device)
+            ctrl = work / "fork_control" / "latest.pt"
+            if name != "control" and "control" in done and ctrl.exists():
+                rec["vs_control"] = score(cand, f"sp:{ctrl}", args.eval_games, args, device)
+        except Exception as e:  # noqa: BLE001
+            rec["error"] = (rec.get("error", "") + f"; evaluation failed: {type(e).__name__}: {e}").strip("; ")
+            rec.setdefault("vs_base", {"score": 0.0, "se": 0.0, "games": 0})
+            rec.setdefault("vs_ref", {"score": 0.0, "se": 0.0, "games": 0})
+        rec["verdict"] = verdict(rec)
+        done[name] = rec
+        with open(results, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        write_table(work, [done[n] for n in names if n in done])
+        vc = rec.get("vs_control")
+        print(f"{name}: {rec['verdict']}; vs base {100 * rec['vs_base']['score']:.1f}%"
+              + (f", vs control {100 * vc['score']:.1f}% ± {100 * vc['se']:.1f}" if vc else "")
+              + f", vs w10000 {100 * rec['vs_ref']['score']:.1f}%; {rec['hours']} h", flush=True)
+    print(f"summary: {work / 'forks.md'}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

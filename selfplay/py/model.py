@@ -11,6 +11,14 @@ events since the player's previous decision (events [32, 12], n_events) and the 
                   slots, score = query(state) . key(option) / sqrt(d), keys: moves = MLP(move embedding, PP, the active
                   Pokemon's output), switches = a projection of that reserve Pokemon's output; illegal slots masked
 The board's "last turn" fields are not read: the log replaces them.
+
+Optional v2 heads (Config flags; registered after every v1 module, so v1 checkpoints load into the shared part and v1's
+optimizer state lines up with the first parameters):
+    oppact_head   the opponent's action this turn (a move id, or n_moves + the species switched to), from the state token
+    belief_heads  the opponent's unrevealed species (multi-label, state token) and each revealed opponent Pokemon's full
+                  move set (multi-label, that Pokemon's token)
+    critic        a privileged value head for training only: the value token's output (detached) plus the opponent's true
+                  team and its action this turn; its own embeddings. Never used in play
 """
 from __future__ import annotations
 
@@ -44,6 +52,14 @@ class Config:
     n_status: int = 8
     emb: int = 16
     status_emb: int = 4
+    oppact_head: bool = False
+    belief_heads: bool = False
+    critic: bool = False
+
+    @property
+    def n_oppact(self) -> int:
+        """The opponent-action classes: a move id, n_moves + a species id (a switch), and one 'none' class (last)."""
+        return self.n_moves + self.n_species + 1
 
     @property
     def heads(self) -> int:
@@ -116,6 +132,33 @@ class LogEncoder(nn.Module):
         return self.norm(x[:, 0])
 
 
+class PrivCritic(nn.Module):
+    """The privileged critic: its input is the value token's output (detached: the critic does not shape the network), the
+    opponent's true team (env.zig writePrivate: per Pokemon species, 4 moves, status; exact HP, seen, active) and the
+    opponent's action class this turn (Config.n_oppact; the last class: unknown)."""
+
+    def __init__(self, cfg: Config):
+        super().__init__()
+        e = cfg.emb
+        self.n_species, self.n_moves = cfg.n_species, cfg.n_moves
+        self.species = nn.Embedding(cfg.n_species, e, padding_idx=0)
+        self.moves = nn.Embedding(cfg.n_moves, e, padding_idx=0)
+        self.status = nn.Embedding(8, 4)
+        self.mon = nn.Sequential(nn.Linear(e + 4 * e + 4 + 3, 128), nn.GELU(), nn.Linear(128, 128))
+        self.act = nn.Embedding(cfg.n_oppact, 32)
+        self.head = nn.Sequential(nn.LayerNorm(cfg.d + 128 + 32), nn.Linear(cfg.d + 128 + 32, 256), nn.GELU(), nn.Linear(256, 3))
+
+    def forward(self, feat: torch.Tensor, priv_ids: torch.Tensor, priv_floats: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
+        b = feat.shape[0]
+        p = priv_ids.long().view(b, 6, 6)
+        f = priv_floats.float().view(b, 6, 3)
+        m = torch.cat([self.species(p[..., 0].clamp(0, self.n_species - 1)), self.moves(p[..., 1:5].clamp(0, self.n_moves - 1)).flatten(-2),
+                       self.status(p[..., 5].clamp(0, 7)), f], dim=-1)
+        present = (p[..., 0] > 0).float()[..., None]
+        pooled = (self.mon(m) * present).sum(1) / present.sum(1).clamp_min(1.0)
+        return self.head(torch.cat([feat.float(), pooled, self.act(act.long())], dim=-1))
+
+
 class SelfPlayModel(nn.Module):
     N_TOKENS = 16
 
@@ -144,6 +187,22 @@ class SelfPlayModel(nn.Module):
         # the share of the value loss's gradient that reaches the shared trunk through the value token (the value head itself
         # gets all of it): a setting of the run, not of the weights (distillation uses 0.25, as the 1.3M recipe did; self-play 1)
         self.value_trunk_scale = 1.0
+        # v2 heads (after every v1 module: see the module docstring)
+        if cfg.oppact_head:
+            self.oppact = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, cfg.n_oppact))
+        if cfg.belief_heads:
+            self.belief_species = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, cfg.n_species))
+            self.belief_moves = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, cfg.n_moves))
+        if cfg.critic:
+            self.critic = PrivCritic(cfg)
+
+    def new_head_parameters(self) -> list:
+        """The v2 heads' parameters (absent from v1 checkpoints)."""
+        out = []
+        for name in ("oppact", "belief_species", "belief_moves", "critic"):
+            if hasattr(self, name):
+                out += list(getattr(self, name).parameters())
+        return out
 
     def board_tokens(self, ids: dict, floats: dict) -> torch.Tensor:
         sp, mv, st = self.species, self.moves, self.status
@@ -158,9 +217,9 @@ class SelfPlayModel(nn.Module):
         return torch.cat([self.own_in(own), self.opp_in(opp), self.field_in(floats["field"])[..., None, :]], dim=-2)  # [B, 13, d]
 
     def step(self, ids: torch.Tensor, floats: torch.Tensor, events: torch.Tensor, n_events: torch.Tensor, legal: torch.Tensor,
-             h_prev: torch.Tensor):
+             h_prev: torch.Tensor, features: bool = False):
         """One decision for a batch of rows. Returns (policy logits [B, 9] with illegal slots at -inf, value logits [B, 3],
-        next state [B, d])."""
+        next state [B, d]), and with features=True also every token's output [B, 16, d] (the v2 heads read it)."""
         i, f = split_ids(ids), split_floats(floats)
         b = ids.shape[0]
         board = self.board_tokens(i, f)
@@ -180,6 +239,8 @@ class SelfPlayModel(nn.Module):
         keys = torch.cat([self.move_key(move_in), self.switch_key(x[:, 3:8])], dim=1)  # [B, 9, d]
         logits = torch.einsum("bd,bsd->bs", self.query(h), keys) / math.sqrt(self.cfg.d)
         logits = logits.float().masked_fill(legal == 0, float("-inf"))
+        if features:
+            return logits, value.float(), h, x
         return logits, value.float(), h
 
 

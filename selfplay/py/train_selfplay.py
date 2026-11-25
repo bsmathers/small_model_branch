@@ -31,7 +31,7 @@ import atexit
 import collections
 import json
 import math
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import os
 import shutil
 import subprocess
@@ -42,6 +42,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from model import EVENT_CAP, Config, SelfPlayModel, count_parameters, trim_events  # noqa: E402
@@ -95,8 +96,11 @@ class Collector:
     make_envs): each lane's step runs in the background while the next lane's forward runs on the GPU, so the GPU does not
     wait for the environment. `step`: a FastStep for the acting forward (default: eager)."""
 
-    def __init__(self, env, device: torch.device, d: int, turns: int, step=None):
+    def __init__(self, env, device: torch.device, d: int, turns: int, step=None, v2=None, cfg=None):
+        """v2: the v2 options (V2Options) or None; cfg: the model's Config (class counts for the opponent-action labels)."""
         self.envs = list(env) if isinstance(env, (list, tuple)) else [env]
+        self.v2 = v2 or V2Options()
+        self.n_moves, self.n_species = (cfg.n_moves, cfg.n_species) if cfg is not None else (168, 152)
         self.env = self.envs[0]
         self.device, self.turns, self.step = device, turns, step
         e0 = self.env
@@ -123,7 +127,23 @@ class Collector:
             "probs": torch.zeros(T, R, 3, dtype=torch.float16, device=dev),
             "ended": torch.zeros(T, G, dtype=torch.bool, device=dev),
             "outcome": torch.zeros(T, G, dtype=torch.int8, device=dev),
+            # (v2) the opponent's action class this turn (Config.n_oppact; the last class: the opponent had no decision)
+            "oppact": torch.zeros(T, R, dtype=torch.int16, device=dev),
         }
+        v = self.v2
+        if v.belief_weight or v.critic:  # (the opponent's true team: targets and the critic's input, never the policy's)
+            self.buf["priv_ids"] = torch.zeros(T, R, e0.PRIV_IDS, dtype=torch.int16, device=dev)
+            self.buf["priv_floats"] = torch.zeros(T, R, e0.PRIV_FLOATS, dtype=torch.float16, device=dev)
+        if v.critic:
+            self.buf["cprobs"] = torch.zeros(T, R, 3, dtype=torch.float16, device=dev)
+        if v.dice_k:
+            self.buf["dice_v"] = torch.zeros(T, R, dtype=torch.float32, device=dev)
+            self.buf["dice_ok"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
+        if v.look_frac > 0:
+            self.buf["q"] = torch.zeros(T, R, e0.SLOTS, dtype=torch.float16, device=dev)
+            self.buf["q_ok"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
+        self.cpu_gen = torch.Generator().manual_seed(v.seed)
+        self.branch_rows = 0  # (counterfactual steps taken, for the log)
         # (game ends, gathered on the host while playing and sent once per iteration)
         self._ended = torch.zeros(T, G, dtype=torch.bool)
         self._outcome = torch.zeros(T, G, dtype=torch.int8)
@@ -151,13 +171,42 @@ class Collector:
         h_prev = torch.where(first[:, None], torch.zeros_like(h), h)
         legal = o["legal"].clone()
         legal[~valid, 0] = 1  # (invalid rows: a dummy legal slot, so their outputs stay finite)
-        logits, value, h_new = (self.step or act_step)(model, o["ids"], o["floats"], o["events"], o["n_events"], legal, h_prev, amp=amp)
+        out = (self.step or act_step)(model, o["ids"], o["floats"], o["events"], o["n_events"], legal, h_prev, amp=amp,
+                                      features=self.v2.critic)
+        logits, value, h_new = out[:3]
+        self.feat = out[3][:, -1].float() if self.v2.critic else None  # (the value token's output: the critic's input)
         return o, valid, first, h_prev, logits, value, h_new
+
+    def _branch_values(self, model, env, rows: torch.Tensor, own: torch.Tensor, opp: torch.Tensor, seeds: torch.Tensor,
+                       h_after: torch.Tensor, amp: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        """Counterfactual steps of this lane's rows (local indices) with the given slots and dice: the value of each outcome
+        from the row's player's side (P(win) - P(loss) at its next decision, or the game's result), and whether there is one
+        (a decision or a game end)."""
+        out = env.branch(rows // 2, rows % 2, own, opp, seeds)
+        ob = {k: v.to(self.device) for k, v in out.items()}
+        self.branch_rows += int(rows.numel())
+        valid = ob["valid"].bool()
+        ev, nev = trim_events(ob["events"], ob["n_events"])
+        legal = ob["legal"].clone()
+        legal[~valid, 0] = 1
+        dev_rows = rows.to(self.device)
+        _, value, _ = act_step(model, ob["ids"], ob["floats"], ev, nev, legal, h_after[dev_rows], amp=amp)
+        p = torch.softmax(value, -1)
+        v = p[:, 0] - p[:, 1]
+        ended = ob["ended"].bool()
+        o = ob["outcome"].long()
+        mine = torch.where(dev_rows % 2 == 0, o, -o).float()
+        val = torch.where(ended, mine, v)
+        ok = (ended | valid) & torch.isfinite(val)
+        return torch.where(ok, val, torch.zeros_like(val)), ok
 
     @torch.no_grad()
     def run(self, model, amp: bool, generator: torch.Generator) -> dict:
         model.eval()
         b = self.buf
+        for key in ("dice_ok", "q_ok"):
+            if key in b:
+                b[key].zero_()
         pending = [None] * len(self.envs)
         for t in range(self.turns):
             for i, env in enumerate(self.envs):
@@ -179,6 +228,16 @@ class Collector:
                 logp = torch.log_softmax(logits, -1)
                 action = torch.multinomial(logp.exp(), 1, generator=generator).squeeze(-1)
                 act_host = action.to(torch.uint8).cpu()  # (waits for this lane's forward; the other lanes' steps run meanwhile)
+                cls = oppact_classes(o["ids"], valid, action, self.n_moves, self.n_species)
+                b["oppact"][t, r0:r1] = cls.to(torch.int16)
+                if self.v2.critic:
+                    cl = model.critic(self.feat, o["priv_ids"], o["priv_floats"], cls).float()
+                    b["cprobs"][t, r0:r1] = torch.softmax(torch.nan_to_num(cl), -1).half()
+                if "priv_ids" in b:
+                    b["priv_ids"][t, r0:r1] = o["priv_ids"]
+                    b["priv_floats"][t, r0:r1] = o["priv_floats"].half()
+                if self.v2.dice_k or self.v2.look_frac > 0:  # (counterfactual steps of this turn, before the real one)
+                    self._counterfactuals(model, env, t, r0, o, valid, act_host, h_new, amp)
                 pending[i] = _Stepper(env, act_host)
                 b["ids"][t, r0:r1] = o["ids"]
                 b["floats"][t, r0:r1] = o["floats"].half()
@@ -201,33 +260,121 @@ class Collector:
         b["ended"].copy_(self._ended)
         b["outcome"].copy_(self._outcome)
         # the next decisions' predictions, to bootstrap the games still running
-        vs, fs, ps = [], [], []
+        vs, fs, ps, cs = [], [], [], []
         for i in range(len(self.envs)):
             r0, r1 = self.rows[i]
             o, valid, first, _, _, value, _ = self._forward(model, self.obs[i], self.h[r0:r1], amp)
             value = torch.where(torch.isfinite(value).all(-1, keepdim=True), value, torch.zeros_like(value))
             vs.append(valid); fs.append(first); ps.append(torch.softmax(value, -1))
+            if self.v2.critic:  # (the opponent's action at the next decision is not known yet: the 'unknown' class)
+                none = torch.full((r1 - r0,), self.n_moves + self.n_species, dtype=torch.long, device=self.device)
+                cs.append(torch.softmax(torch.nan_to_num(model.critic(self.feat, o["priv_ids"], o["priv_floats"], none).float()), -1))
         self.boot = {"valid": torch.cat(vs), "first": torch.cat(fs), "probs": torch.cat(ps)}
+        if cs:
+            self.boot["cprobs"] = torch.cat(cs)
         return b
 
+    def _counterfactuals(self, model, env, t: int, r0: int, o: dict, valid: torch.Tensor, act_host: torch.Tensor,
+                         h_new: torch.Tensor, amp: bool) -> None:
+        """B (dice-free advantages): every decision's actual joint choice under dice_k other seeds -> the mean value of the
+        outcome. G (lookahead): a dice_frac sample of the unforced decisions, every legal slot against the opponent's actual
+        choice under look_seeds seeds -> Q per slot."""
+        v2, b = self.v2, self.buf
+        acts = act_host.long()
+        vrows = torch.nonzero(valid.cpu()).squeeze(1)
+        if v2.dice_k and vrows.numel():
+            K = v2.dice_k
+            rows = vrows.repeat_interleave(K)
+            seeds = torch.randint(1, 2**62, (rows.numel(),), generator=self.cpu_gen)
+            val, ok = self._branch_values(model, env, rows, acts[rows], acts[rows ^ 1], seeds, h_new, amp)
+            val, ok = val.view(-1, K), ok.view(-1, K)
+            dv = vrows.to(self.device) + r0
+            b["dice_v"][t, dv] = val.mean(1)
+            b["dice_ok"][t, dv] = ok.all(1)
+        if v2.look_frac > 0:
+            cand = (valid & ~o["forced"].bool()).cpu()
+            pick = cand & (torch.rand(cand.shape, generator=self.cpu_gen) < v2.look_frac)
+            prow = torch.nonzero(pick).squeeze(1)
+            if prow.numel():
+                legal = o["legal"].cpu()[prow].bool()  # [n, 9]
+                jr, js = torch.nonzero(legal, as_tuple=True)
+                S = v2.look_seeds
+                jr, js = jr.repeat_interleave(S), js.repeat_interleave(S)
+                rows = prow[jr]
+                seeds = torch.randint(1, 2**62, (rows.numel(),), generator=self.cpu_gen)
+                val, ok = self._branch_values(model, env, rows, js, acts[rows ^ 1], seeds, h_new, amp)
+                n = prow.numel()
+                flat = (jr * 9 + js).to(self.device)
+                tot = torch.zeros(n * 9, device=self.device).index_add_(0, flat, val * ok)
+                cnt = torch.zeros(n * 9, device=self.device).index_add_(0, flat, ok.float())
+                q = (tot / cnt.clamp_min(1)).view(n, 9)
+                have = (cnt.view(n, 9) > 0)
+                q_ok = (have | ~legal.to(self.device)).all(1)  # (every legal slot has a value)
+                dv = prow.to(self.device) + r0
+                b["q"][t, dv] = q.half()
+                b["q_ok"][t, dv] = q_ok
 
-def act_step(model, ids, floats, events, n_events, legal, h_prev, amp: bool):
-    """The acting forward (compiled by FastStep in the trainer)."""
+
+def act_step(model, ids, floats, events, n_events, legal, h_prev, amp: bool, features: bool = False):
+    """The acting forward (compiled by FastStep in the trainer); features=True also returns every token's output."""
     with torch.autocast(h_prev.device.type, dtype=torch.bfloat16, enabled=amp):
-        logits, value, h_new = model.step(ids, floats, events, n_events, legal, h_prev)
-    return logits.float(), value.float(), h_new.float()
+        out = model.step(ids, floats, events, n_events, legal, h_prev, features=features)
+    if features:
+        return out[0].float(), out[1].float(), out[2].float(), out[3]
+    return out[0].float(), out[1].float(), out[2].float()
+
+
+def oppact_classes(ids: torch.Tensor, valid: torch.Tensor, action: torch.Tensor, n_moves: int, n_species: int) -> torch.Tensor:
+    """Each row's opponent's action class this turn (rows 2g+p; the opponent is row ^ 1): its move id for slots 0-3 (its
+    active Pokemon's moves, its own_moves[0]), n_moves + the species switched to for slots 4-8 (its own_species[slot - 3]),
+    and n_moves + n_species when the opponent had no decision. ids [R, IDS] (each row's own view), action [R]."""
+    R = valid.shape[0]
+    opp = torch.arange(R, device=valid.device) ^ 1
+    a = action[opp].long()
+    oid = ids[opp].long()
+    move = oid[:, 12:16].gather(1, a.clamp(0, 3)[:, None]).squeeze(1)
+    species = oid[:, 0:6].gather(1, (a - 3).clamp(1, 5)[:, None]).squeeze(1)
+    cls = torch.where(a < 4, move.clamp(0, n_moves - 1), n_moves + species.clamp(0, n_species - 1))
+    return torch.where(valid[opp], cls, torch.full_like(cls, n_moves + n_species))
+
+
+@dataclass
+class V2Options:
+    """The v2 options (all off: v1). Weights 0 turn a head's loss off."""
+    oppact_weight: float = 0.0  # H: predict the opponent's action
+    belief_weight: float = 0.0  # C: predict the opponent's hidden team
+    critic: bool = False  # A: the privileged critic
+    critic_weight: float = 1.0
+    critic_warmup: int = 50  # iterations (of this process) before the critic's advantages replace the value head's
+    critic_act_dropout: float = 0.1  # (training: the opponent-action input replaced by 'unknown', as at the bootstrap)
+    dice_k: int = 0  # B: dice seeds per decision for dice-free advantages (0: off)
+    look_frac: float = 0.0  # G: share of unforced decisions with lookahead targets (0: off)
+    look_seeds: int = 2
+    look_eta: float = 0.2  # the target pi_b * exp(Q / eta)
+    look_weight: float = 0.5
+    burn_in: int = 0  # D: decisions replayed without gradient before each chunk
+    aux_warmup: int = 0  # iterations (of this process) training only the new heads
+    seed: int = 0
+
+    def heads(self) -> tuple:
+        return tuple(n for n, on in (("oppact", self.oppact_weight > 0), ("belief", self.belief_weight > 0), ("critic", self.critic),
+                                     ("look", self.look_frac > 0)) if on)
 
 
 # ---------------------------------------------------------------- targets
 
 
 @torch.no_grad()
-def targets(b: dict, boot: dict, lam_adv: float, lam_val: float) -> tuple[torch.Tensor, torch.Tensor]:
+def targets(b: dict, boot: dict, lam_adv: float, lam_val: float, probs_key: str = "probs", dice: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     """Advantages [T, R] and outcome targets [T, R, 3] (from each row's player's side: win, loss, tie), going backward
-    through each row's decisions; an `ended` game's outcome is the next step for its players' last decisions."""
+    through each row's decisions; an `ended` game's outcome is the next step for its players' last decisions.
+    probs_key: the predictions to use ("probs": the value head; "cprobs": the privileged critic, with boot[probs_key]).
+    dice (B): where a decision's successor is the very next step (a decision or the game's end) and all its dice-seed
+    branches have a value, the advantage's one-step term uses their mean (b["dice_v"]) instead of the outcome that happened:
+    the same expectation, without that turn's dice. The outcome targets are unchanged."""
     T, R = b["valid"].shape
     dev = b["valid"].device
-    probs = b["probs"].float()
+    probs = b[probs_key].float()
     v = probs[..., 0] - probs[..., 1]
     player = torch.arange(R, device=dev) % 2
     game = torch.arange(R, device=dev) // 2
@@ -235,8 +382,9 @@ def targets(b: dict, boot: dict, lam_adv: float, lam_val: float) -> tuple[torch.
     tgt = torch.zeros(T, R, 3, device=dev)
     # the successor of each row's latest decision: the bootstrap (a running game), or nothing (own value: no signal)
     has = boot["valid"] & ~boot["first"]
-    next_v = torch.where(has, boot["probs"][:, 0] - boot["probs"][:, 1], torch.full((R,), float("nan"), device=dev))
-    next_p = torch.where(has[:, None], boot["probs"], torch.full((R, 3), float("nan"), device=dev))
+    bp = boot[probs_key].float()
+    next_v = torch.where(has, bp[:, 0] - bp[:, 1], torch.full((R,), float("nan"), device=dev))
+    next_p = torch.where(has[:, None], bp, torch.full((R, 3), float("nan"), device=dev))
     next_g = next_p.clone()
     next_a = torch.zeros(R, device=dev)
     for t in range(T - 1, -1, -1):
@@ -251,6 +399,10 @@ def targets(b: dict, boot: dict, lam_adv: float, lam_val: float) -> tuple[torch.
         valid = b["valid"][t]
         vt = v[t]
         nv = torch.where(torch.isnan(next_v), vt, next_v)
+        if dice:
+            immediate = ended | (b["valid"][t + 1] if t + 1 < T else has)
+            use = b["dice_ok"][t] & immediate
+            nv = torch.where(use, b["dice_v"][t], nv)
         a_t = (nv - vt) + lam_adv * next_a
         np_ = torch.where(torch.isnan(next_p), probs[t], next_p)
         ng = torch.where(torch.isnan(next_g), probs[t], next_g)
@@ -340,12 +492,15 @@ def make_chunks(valid: np.ndarray, first: np.ndarray, length: int) -> np.ndarray
 
 
 def decision_terms(model, h, ids, floats, events, n_events, legal_u8, m, first, sel, vmask, a, lp_old, A, tgt_k, magnet,
-                   amp: bool, clip: float, kl_coef: float):
+                   amp: bool, clip: float, kl_coef: float, aux: dict | None = None, heads: tuple = (), look_eta: float = 0.2):
     """One decision step of a batch of chunks: the network's step and that step's loss terms (sums over the batch).
-    A pure function of tensors (magnet a 0-d tensor), so torch.compile turns it into a few fused kernels (FastStep)."""
+    A pure function of tensors (magnet a 0-d tensor), so torch.compile turns it into a few fused kernels (FastStep).
+    heads: the v2 terms to compute (V2Options.heads), from aux (this step's labels and inputs); their sums come back as a
+    dict, the last element (empty without heads)."""
     h = torch.where(first[:, None], torch.zeros_like(h), h)
     with torch.autocast(h.device.type, dtype=torch.bfloat16, enabled=amp):
-        logits, value, h_new = model.step(ids, floats.float(), events, n_events, legal_u8, h)
+        out = model.step(ids, floats.float(), events, n_events, legal_u8, h, features=bool(heads))
+    logits, value, h_new = out[0], out[1], out[2]
     h = torch.where(m[:, None], h_new.float(), h)
     legal = legal_u8 > 0
     logp = torch.log_softmax(logits.float().masked_fill(~legal, NEG), -1)
@@ -366,8 +521,120 @@ def decision_terms(model, h, ids, floats, events, n_events, legal_u8, m, first, 
     fv = vmask.float()
     vt = -(tgt_k * torch.log_softmax(value.float(), -1)).sum(-1)
     clip_c = (((ratio.detach() - 1).abs() > clip).float() * fsel).sum()
+    extra = {}
+    if heads:
+        x = out[3].float()
+        fm = m.float()
+        if "oppact" in heads:  # H: the opponent's action this turn (no label when the opponent had no decision)
+            lab = aux["oppact"]
+            ok = (lab < aux["oppact_none"]) & m
+            lg = model.oppact(x[:, 0]).float()
+            ce = F.cross_entropy(lg, lab, reduction="none")
+            extra["oppact"] = (ce * ok).sum()
+            extra["oppact_n"] = ok.float().sum()
+            extra["oppact_hit"] = ((lg.argmax(-1) == lab) & ok).float().sum()
+        if "belief" in heads:  # C: the opponent's unrevealed species; each revealed opponent Pokemon's full move set
+            ls = model.belief_species(x[:, 0]).float()
+            lm = model.belief_moves(x[:, 8:14]).float()
+            # (means over the outputs, so the term starts near 2 ln 2 whatever the class counts, not in the hundreds)
+            bs = F.binary_cross_entropy_with_logits(ls, aux["bel_sp"], reduction="none").mean(-1) * fm
+            slot = aux["bel_slot"].float()
+            bm = (F.binary_cross_entropy_with_logits(lm, aux["bel_mv"], reduction="none").mean(-1) * slot).sum(-1) / slot.sum(-1).clamp_min(1) * fm
+            extra["belief"] = (bs + bm).sum()
+            extra["belief_n"] = fm.sum()
+        if "critic" in heads:  # A: the privileged critic (the network's features detached: it does not shape them)
+            cl = model.critic(x[:, -1].detach(), aux["priv_ids"], aux["priv_floats"], aux["act_in"]).float()
+            ce = -(aux["tgt_c"] * torch.log_softmax(cl, -1)).sum(-1)
+            extra["critic"] = (ce * fm).sum()
+            extra["critic_n"] = fm.sum()
+        if "look" in heads:  # G: KL(pi_b * exp(Q / eta) || pi) over the legal slots, on the decisions with lookahead values
+            ok = aux["q_ok"] & m
+            tl = (lp_old + aux["q"] / look_eta).masked_fill(~legal, NEG)
+            tp = torch.softmax(tl, -1)
+            kl = (tp * (torch.log_softmax(tl, -1) - logp)).masked_fill(~legal, 0).sum(-1)
+            extra["look"] = (kl * ok.float()).sum()
+            extra["look_n"] = ok.float().sum()
     return (h, (term * fsel).sum(), fsel.sum(), (vt * fv).sum(), fv.sum(), clip_c, (kl_b.detach() * fsel).sum(),
-            (-neg_ent.detach() * fsel).sum())
+            (-neg_ent.detach() * fsel).sum(), extra)
+
+
+def prev_decisions(valid: torch.Tensor, first: torch.Tensor) -> torch.Tensor:
+    """[T, R]: each decision's previous decision of the same row in the same game (its t), or -1."""
+    T, R = valid.shape
+    prev = torch.full((T, R), -1, dtype=torch.long, device=valid.device)
+    last = torch.full((R,), -1, dtype=torch.long, device=valid.device)
+    for t in range(T):
+        prev[t] = torch.where(valid[t] & ~first[t], last, torch.full_like(last, -1))
+        last = torch.where(valid[t], torch.full_like(last, t), last)
+    return prev
+
+
+@torch.no_grad()
+def burn_in_state(model, b: dict, t0: torch.Tensor, r0: torch.Tensor, real0: torch.Tensor, n: int, amp: bool) -> torch.Tensor:
+    """D: each chunk's starting state recomputed with the current weights from up to n earlier decisions of its row (in this
+    iteration's data, without gradient), from the recorded state before the earliest of them; chunks with none keep their
+    recorded state."""
+    prev = b["prev"]
+    chain = []
+    cur = torch.where(real0, t0, torch.full_like(t0, -1))
+    for _ in range(n):
+        cur = torch.where(cur >= 0, prev[cur.clamp_min(0), r0], torch.full_like(cur, -1))
+        chain.append(cur)
+    chain = chain[::-1]  # (the earliest first)
+    start = t0.clone()
+    found = torch.zeros_like(real0)
+    for c in chain:
+        start = torch.where(~found & (c >= 0), c, start)
+        found = found | (c >= 0)
+    h = b["h"][start, r0].float()
+    for c in chain:
+        ok = c >= 0
+        cc = c.clamp_min(0)
+        hp = torch.where(b["first"][cc, r0][:, None], torch.zeros_like(h), h)
+        legal = b["legal"][cc, r0].clone()
+        legal[:, 0] = torch.where(legal.sum(-1) == 0, torch.ones_like(legal[:, 0]), legal[:, 0])
+        _, _, hn = act_step(model, b["ids"][cc, r0], b["floats"][cc, r0].float(), b["events"][cc, r0], b["n_events"][cc, r0], legal, hp, amp=amp)
+        h = torch.where(ok[:, None], hn, h)
+    return h
+
+
+def aux_inputs(b: dict, tt: torch.Tensor, rr: torch.Tensor, real: torch.Tensor, heads: tuple, cfg, v2, tgt_c) -> dict:
+    """The v2 heads' labels and inputs for a batch of chunks ([B, L, ...]; sliced per step by chunk_loss)."""
+    aux = {}
+    none = cfg.n_moves + cfg.n_species
+    lab = b["oppact"][tt, rr].long()
+    if "oppact" in heads:
+        aux["oppact"] = lab
+        aux["oppact_none"] = torch.full_like(lab, none)
+    if "belief" in heads:
+        B, L = tt.shape
+        pid = b["priv_ids"][tt, rr].long().view(B, L, 6, 6)
+        pf = b["priv_floats"][tt, rr].float().view(B, L, 6, 3)
+        team = pid[..., 0]
+        hidden = (pf[..., 1] < 0.5) & (team > 0)
+        sp = torch.zeros(B, L, cfg.n_species, device=tt.device).scatter_add_(-1, team.clamp(0, cfg.n_species - 1), hidden.float())
+        sp[..., 0] = 0
+        aux["bel_sp"] = sp.clamp_max(1)
+        rev = b["ids"][tt, rr][..., 36:42].long()  # (the revealed opponent Pokemon, in the model's slot order)
+        match = (rev[..., :, None] == team[..., None, :]) & (rev[..., :, None] > 0)
+        k = match.float().argmax(-1)
+        moves = pid[..., 1:5].gather(2, k[..., None].expand(*k.shape, 4))  # [B, L, 6, 4]
+        mv = torch.zeros(B, L, 6, cfg.n_moves, device=tt.device).scatter_add_(-1, moves.clamp(0, cfg.n_moves - 1), torch.ones_like(moves, dtype=torch.float))
+        mv[..., 0] = 0
+        aux["bel_mv"] = mv.clamp_max(1)
+        aux["bel_slot"] = match.any(-1)
+    if "critic" in heads:
+        aux["priv_ids"] = b["priv_ids"][tt, rr]
+        aux["priv_floats"] = b["priv_floats"][tt, rr].float()
+        # (the opponent's action replaced by 'unknown' on a fixed share of decisions, as at the bootstrap: deterministic in the
+        # indices, so the compiled and eager steps see the same inputs)
+        drop = ((tt * 7919 + rr * 104729) % 1000) < int(1000 * v2.critic_act_dropout)
+        aux["act_in"] = torch.where(drop, torch.full_like(lab, none), lab)
+        aux["tgt_c"] = tgt_c[tt, rr].float()
+    if "look" in heads:
+        aux["q"] = b["q"][tt, rr].float()
+        aux["q_ok"] = b["q_ok"][tt, rr] & real
+    return aux
 
 
 class FastStep:
@@ -396,40 +663,63 @@ class FastStep:
 
 
 def chunk_loss(model, b: dict, idx: torch.Tensor, adv: torch.Tensor, tgt: torch.Tensor, keep: torch.Tensor, args, magnet: float, amp: bool,
-               policy_weight: float = 1.0, value_all: bool | None = None, step=None):
+               policy_weight: float = 1.0, value_all: bool | None = None, step=None, v2=None, tgt_c=None):
     """idx [B, L, 2] (rows of -1: padding); returns (loss, stats, n_pol), all tensors on the device (no host synchronisation
-    inside: the caller reads them once). The recurrence starts from the recorded state at each chunk's first decision. The
-    policy terms are averaged over the kept decisions, the value term over the kept ones (or every decision with value_all).
-    `step`: a FastStep (default: eager decision_terms)."""
+    inside: the caller reads them once). The recurrence starts from the recorded state at each chunk's first decision (with
+    v2.burn_in: recomputed from earlier decisions). The policy terms are averaged over the kept decisions, the value term over
+    the kept ones (or every decision with value_all); the v2 terms over the decisions they have labels for.
+    `step`: a FastStep (default: eager decision_terms); v2: V2Options (default: none of the v2 terms); tgt_c: the critic's
+    outcome targets [T, R, 3]."""
     step = step or decision_terms
+    v2 = v2 or V2Options()
+    heads = tuple(hd for hd in v2.heads() if (hd != "critic" or hasattr(model, "critic")) and (hd != "look" or "q" in b)
+                  and (hd != "oppact" or hasattr(model, "oppact")) and (hd != "belief" or hasattr(model, "belief_species")))
     B, L, _ = idx.shape
     t, r = idx[..., 0], idx[..., 1]
     real = t >= 0
     tt, rr = t.clamp_min(0), r.clamp_min(0)
-    h = b["h"][tt[:, 0], rr[:, 0]].float()
+    if v2.burn_in > 0 and "prev" in b:
+        h = burn_in_state(model, b, tt[:, 0], rr[:, 0], real[:, 0], v2.burn_in, amp)
+    else:
+        h = b["h"][tt[:, 0], rr[:, 0]].float()
     value_all = args.value_all if value_all is None else value_all
     # every row of the batch gathered once ([B, L, ...]), then sliced per step
     g = {key: b[key][tt, rr] for key in ("ids", "floats", "events", "n_events", "legal", "first", "action", "logp")}
     g_adv, g_tgt, g_keep = adv[tt, rr].float(), tgt[tt, rr].float(), keep[tt, rr] & real
     g_first = g["first"] & real
+    aux = aux_inputs(b, tt, rr, real, heads, model.cfg, v2, tgt_c) if heads else None
     mag = torch.as_tensor(magnet, dtype=torch.float32, device=h.device)
     zero = torch.zeros((), device=h.device)
     sums = [zero] * 7
+    extra: dict = {}
     for k in range(L):
         m, sel = real[:, k], g_keep[:, k]
+        ak = {key: v[:, k] for key, v in aux.items()} if aux else None
         out = step(model, h, g["ids"][:, k], g["floats"][:, k], g["events"][:, k], g["n_events"][:, k], g["legal"][:, k], m, g_first[:, k],
                    sel, m.clone() if value_all else sel, g["action"][:, k], g["logp"][:, k].float(), g_adv[:, k], g_tgt[:, k], mag,
-                   amp=amp, clip=float(args.clip), kl_coef=float(args.kl_behavior))
+                   amp=amp, clip=float(args.clip), kl_coef=float(args.kl_behavior), aux=ak, heads=heads, look_eta=float(v2.look_eta))
         h = out[0]
-        sums = [s_ + o for s_, o in zip(sums, out[1:])]
+        sums = [s_ + o for s_, o in zip(sums, out[1:8])]
+        for key, v in out[8].items():
+            extra[key] = extra.get(key, zero) + v
     pol_sum, n_pol, val_sum, n_val, clip_sum, kl_sum, ent_sum = sums
     loss = policy_weight * pol_sum / n_pol.clamp_min(1) + args.value_weight * val_sum / n_val.clamp_min(1)
     d = n_pol.clamp_min(1)
     stats = {"clip_frac": clip_sum.detach() / d, "kl_behavior": kl_sum.detach() / d, "entropy": ent_sum.detach() / d, "n": n_pol + n_val}
+    weights = {"oppact": v2.oppact_weight, "belief": v2.belief_weight, "critic": v2.critic_weight, "look": v2.look_weight}
+    for key in ("oppact", "belief", "critic", "look"):
+        if key in extra:
+            mean = extra[key] / extra[key + "_n"].clamp_min(1)
+            loss = loss + weights[key] * mean
+            stats[key] = mean.detach()
+    if "oppact" in extra:
+        stats["oppact_acc"] = extra["oppact_hit"].detach() / extra["oppact_n"].clamp_min(1)
+    if "look" in extra:
+        stats["look_n"] = extra["look_n"].detach()
     return loss, stats, n_pol
 
 
-def check_compiled(model, collector, b: dict, args, amp: bool, train_step: FastStep, act: FastStep, chunks_per_step: int, say) -> None:
+def check_compiled(model, collector, b: dict, args, amp: bool, train_step: FastStep, act: FastStep, chunks_per_step: int, say, v2=None) -> None:
     """Runs the compiled steps once on the first iteration's data (this also compiles them at the run's shapes) and compares
     them with eager: the loss, the gradient, the acting outputs. A failure or a mismatch turns compilation off."""
     if train_step.fn is None and act.fn is None:
@@ -449,7 +739,7 @@ def check_compiled(model, collector, b: dict, args, amp: bool, train_step: FastS
 
     def run(step):
         model.zero_grad(set_to_none=True)
-        loss, _, _ = chunk_loss(model, b, pad, adv, tgt, keep, args, 0.03, amp, step=step)
+        loss, _, _ = chunk_loss(model, b, pad, adv, tgt, keep, args, 0.03, amp, step=step, v2=v2, tgt_c=tgt)
         loss.backward()
         grad = torch.cat([p.grad.flatten().float() for p in model.parameters() if p.grad is not None])
         model.zero_grad(set_to_none=True)
@@ -546,6 +836,27 @@ class GpuMonitor:
         return (" | GPU busy " + " ".join(parts)) if parts else ""
 
 
+def load_optimizer(opt, saved: dict, params: list) -> None:
+    """The optimizer state of a checkpoint. This optimizer keeps its own implementation settings (fused, foreach...: the
+    checkpoint may come from a run with others); when the model has gained the v2 heads (registered after every v1 module),
+    the saved state covers its first parameters, which keep their moments, and the new heads start fresh."""
+    n_saved = sum(len(g["params"]) for g in saved["param_groups"])
+    if n_saved > len(params):
+        raise SystemExit(f"the checkpoint's optimizer covers {n_saved} parameters, this model has {len(params)}")
+    own = opt.state_dict()
+    for i, st in saved["state"].items():
+        i = int(i)
+        if "exp_avg" in st and st["exp_avg"].shape != params[i].shape:
+            raise SystemExit(f"the checkpoint's optimizer state does not line up with parameter {i}")
+        own["state"][i] = st
+    keep = ("params", "fused", "foreach", "capturable", "differentiable", "maximize")
+    for g_own, g_saved in zip(own["param_groups"], saved["param_groups"]):
+        for k, v in g_saved.items():
+            if k not in keep:
+                g_own[k] = v
+    opt.load_state_dict(own)
+
+
 def lr_schedule(seen: float, decisions_per_step: int, start_iteration: float = 1.0) -> tuple[float, float]:
     """Ataraxos's schedules at its equivalent iteration i (5M decisions each, from `start_iteration`)."""
     i = start_iteration + seen / 5e6
@@ -555,7 +866,7 @@ def lr_schedule(seen: float, decisions_per_step: int, start_iteration: float = 1
     return lr, magnet
 
 
-def probe_chunks(model, collector, args, device, amp: bool) -> int:
+def probe_chunks(model, collector, args, device, amp: bool, v2=None) -> int:
     """The largest number of chunks per step whose forward + backward fits in ~85% of GPU memory (CPU: --batch-chunks)."""
     if device.type != "cuda":
         return args.batch_chunks
@@ -571,7 +882,7 @@ def probe_chunks(model, collector, args, device, amp: bool) -> int:
         torch.cuda.reset_peak_memory_stats(device)
         try:
             model.train()
-            loss, _, _ = chunk_loss(model, b, idx, adv, tgt, keep, args, 0.01, amp)
+            loss, _, _ = chunk_loss(model, b, idx, adv, tgt, keep, args, 0.01, amp, v2=v2, tgt_c=tgt)
             loss.backward()
             model.zero_grad(set_to_none=True)
             peak = torch.cuda.max_memory_allocated(device)
@@ -602,6 +913,20 @@ def main() -> None:
     ap.add_argument("--compile", choices=("auto", "on", "off"), default="auto", help="torch.compile the network's steps, checked against "
                                                                                     "eager on the first iteration (auto: on CUDA)")
     ap.add_argument("--fused-adam", choices=("auto", "on", "off"), default="auto", help="auto: on CUDA")
+    # v2 (V2_PLAN.md; all off by default: v1)
+    ap.add_argument("--oppact-weight", type=float, default=0.0, help="H: predict the opponent's action this turn (loss weight; 0: off)")
+    ap.add_argument("--belief-weight", type=float, default=0.0, help="C: predict the opponent's hidden team (loss weight; 0: off)")
+    ap.add_argument("--critic", action="store_true", help="A: the privileged critic; its advantages replace the value head's after --critic-warmup")
+    ap.add_argument("--critic-weight", type=float, default=1.0)
+    ap.add_argument("--critic-warmup", type=int, default=50, help="iterations of this process before the critic's advantages are used")
+    ap.add_argument("--critic-act-dropout", type=float, default=0.1)
+    ap.add_argument("--dice-k", type=int, default=0, help="B: dice seeds per decision for dice-free advantages (0: off)")
+    ap.add_argument("--look-frac", type=float, default=0.0, help="G: share of unforced decisions with one-turn lookahead targets (0: off)")
+    ap.add_argument("--look-seeds", type=int, default=2)
+    ap.add_argument("--look-eta", type=float, default=0.2, help="G: the target pi_b * exp(Q / eta)")
+    ap.add_argument("--look-weight", type=float, default=0.5)
+    ap.add_argument("--burn-in", type=int, default=0, help="D: decisions replayed without gradient before each chunk")
+    ap.add_argument("--aux-warmup", type=int, default=0, help="iterations of this process that train only the new heads")
     ap.add_argument("--chunk", type=int, default=8)
     ap.add_argument("--lr-scale", type=float, default=1.0, help="a multiplier on the scheduled learning rate")
     ap.add_argument("--accum", type=int, default=1, help="batches per gradient step (gradient accumulation: a larger batch in the "
@@ -662,11 +987,29 @@ def main() -> None:
         torch.backends.cudnn.allow_tf32 = True
     envs = make_envs(args.games, threads, args.seed, args.tables, (args.teams_a, args.teams_b), lanes=args.lanes, share_a=args.share_a,
                      max_turns=args.max_turns)
-    if args.init:
-        model = evalmod.load_selfplay(args.init, device).train()
-        args.width, args.layers, args.ff = model.cfg.d, model.cfg.layers, model.cfg.ff
-    else:
-        model = SelfPlayModel(Config(d=args.width, layers=args.layers, ff=args.ff)).to(device)
+    v2 = V2Options(oppact_weight=args.oppact_weight, belief_weight=args.belief_weight, critic=args.critic, critic_weight=args.critic_weight,
+                   critic_warmup=args.critic_warmup, critic_act_dropout=args.critic_act_dropout, dice_k=args.dice_k, look_frac=args.look_frac,
+                   look_seeds=args.look_seeds, look_eta=args.look_eta, look_weight=args.look_weight, burn_in=args.burn_in,
+                   aux_warmup=args.aux_warmup, seed=args.seed)
+    latest = out / "latest.pt"
+    ck = torch.load(latest, map_location=device, weights_only=False) if latest.exists() else None
+    init_ck = torch.load(os.path.expanduser(args.init), map_location="cpu", weights_only=False) if (args.init and ck is None) else None
+    base = (ck or init_ck or {}).get("cfg") or {"d": args.width, "layers": args.layers, "ff": args.ff}
+    # (a checkpoint's own heads are kept, whatever the flags, so its weights load; the flags add heads)
+    cfg = Config(**{**base, "oppact_head": base.get("oppact_head", False) or v2.oppact_weight > 0,
+                    "belief_heads": base.get("belief_heads", False) or v2.belief_weight > 0, "critic": base.get("critic", False) or v2.critic})
+    args.width, args.layers, args.ff = cfg.d, cfg.layers, cfg.ff
+    model = SelfPlayModel(cfg).to(device)
+    head_names = ("oppact.", "belief_species.", "belief_moves.", "critic.")
+
+    def load_weights(mod, weights, what):
+        missing, unexpected = mod.load_state_dict(weights, strict=False)
+        if unexpected or any(not k.startswith(head_names) for k in missing):
+            raise SystemExit(f"{what}: the weights do not fit this model (missing {missing[:5]}, unexpected {unexpected[:5]})")
+        return missing
+
+    if init_ck is not None:
+        added = load_weights(model, init_ck.get("ema") or init_ck["model"], args.init)
     ema = SelfPlayModel(model.cfg).to(device)
     ema.load_state_dict(model.state_dict())
     ema.requires_grad_(False)
@@ -677,14 +1020,16 @@ def main() -> None:
     if fused:
         opt.found_inf = found_inf
     state = {"iteration": 0, "seen": 0, "lr_mult": 1.0}
-    latest = out / "latest.pt"
-    if latest.exists():
-        ck = torch.load(latest, map_location=device)
-        model.load_state_dict(ck["model"])
-        ema.load_state_dict(ck["ema"])
-        opt.load_state_dict(ck["opt"])
+    if ck is not None:
+        added = load_weights(model, ck["model"], latest)
+        load_weights(ema, ck["ema"], latest)
+        load_optimizer(opt, ck["opt"], list(model.parameters()))
         state = ck["state"]
-        log(out, f"resumed at iteration {state['iteration']} ({state['seen']:,} decisions)")
+        log(out, f"resumed at iteration {state['iteration']} ({state['seen']:,} decisions)"
+                 + (f"; new heads added: {sorted({k.split('.')[0] for k in added})}" if added else ""))
+    it0 = state["iteration"]  # (the v2 warm-ups count from this process's start)
+    if v2.heads() or v2.dice_k or v2.burn_in:
+        log(out, f"v2: {v2}")
     log(out, f"model {count_parameters(model):,} parameters{' from ' + args.init if args.init else ''}; {args.games} games x {args.turns} turns "
              f"per iteration in {len(envs)} lanes on {threads} threads; teams {envs[0].pool_sizes()}; device {device}; schedules from iteration {args.start_iteration:g}, "
              f"value warm-up {args.value_warmup} iterations")
@@ -714,6 +1059,8 @@ def main() -> None:
 
     # (the value head only: the value token is an input of every attention layer, so moving it would move the policy too)
     value_params = {id(p) for p in model.value_head.parameters()}
+    head_params = {id(p) for p in model.new_head_parameters()}
+    value_params |= head_params  # (the value warm-up trains the new heads too)
     evaluating = bool(args.eval_every or args.eval_minutes)
     if evaluating and state["iteration"] == 0:
         run_eval(0)
@@ -734,9 +1081,11 @@ def main() -> None:
     compiling = args.compile == "on" or (args.compile == "auto" and device.type == "cuda")
     train_step = FastStep(compiling, say)
     act = FastStep(compiling, say, fn=act_step)
-    collector = Collector(envs, device, model.cfg.d, args.turns, step=act)
+    collector = Collector(envs, device, model.cfg.d, args.turns, step=act, v2=v2, cfg=model.cfg)
     gpu = GpuMonitor(device)
     m_params, e_params = list(model.parameters()), list(ema.parameters())
+    base_params = [p for p in m_params if id(p) not in head_params]
+    new_params = [p for p in m_params if id(p) in head_params]
     gen = torch.Generator(device=device).manual_seed(args.seed)
     chunks_per_step = args.batch_chunks or (64 if device.type != "cuda" else 0)
     # a stop (SIGTERM from the host, or Ctrl-C) saves the latest state first: checkpoints are otherwise minutes apart
@@ -751,15 +1100,24 @@ def main() -> None:
             it = state["iteration"] + 1
             t0 = time.time()
             stats0 = collector.stats()
+            branch0 = collector.branch_rows
             b = collector.run(model, amp, gen)
             t_act = time.time() - t0
             if not chunks_per_step:
-                chunks_per_step = probe_chunks(model, collector, args, device, amp)
+                chunks_per_step = probe_chunks(model, collector, args, device, amp, v2=v2)
                 log(out, f"batch: {chunks_per_step} chunks of {args.chunk} decisions per step (measured)")
             if not checked:
-                check_compiled(model, collector, b, args, amp, train_step, act, chunks_per_step, say)
+                check_compiled(model, collector, b, args, amp, train_step, act, chunks_per_step, say, v2=v2)
                 checked = True
-            adv, tgt = targets(b, collector.boot, args.lambda_adv, args.lambda_value)
+            adv, tgt = targets(b, collector.boot, args.lambda_adv, args.lambda_value, dice=bool(v2.dice_k))
+            tgt_c, adv_from = None, "value"
+            if v2.critic:
+                adv_c, tgt_c = targets(b, collector.boot, args.lambda_adv, args.lambda_value, probs_key="cprobs", dice=bool(v2.dice_k))
+                if it - it0 > v2.critic_warmup:
+                    adv, adv_from = adv_c, "critic"
+            if v2.burn_in:
+                b["prev"] = prev_decisions(b["valid"], b["first"])
+            aux_warm = it - it0 <= v2.aux_warmup
             eligible = b["valid"] & ~b["forced"]
             adv, keep, thr, cap, adv_scale = cap_and_filter(adv, eligible, args.adv_cap_quantile, args.filter_quantile, args.filter_min,
                                                             args.adv_rescale)
@@ -782,6 +1140,7 @@ def main() -> None:
             t1 = time.time()
             zero = torch.zeros((), device=device)
             sums = {"loss": zero, "clip_frac": zero, "kl_behavior": zero, "entropy": zero, "skipped": zero}
+            aux_sums: dict = {}
             for s in range(n_steps):
                 opt.zero_grad(set_to_none=True)
                 first_b = s * args.accum
@@ -791,15 +1150,23 @@ def main() -> None:
                 for j in range(parts):
                     idx = padded[(first_b + j) * chunks_per_step:(first_b + j + 1) * chunks_per_step]
                     part, pst, n_pol = chunk_loss(model, b, idx, adv, tgt, keep, args, magnet, amp,
-                                                  policy_weight=0.0 if warm else 1.0, value_all=True if warm else None, step=train_step)
+                                                  policy_weight=0.0 if (warm or aux_warm) else 1.0, value_all=True if warm else None,
+                                                  step=train_step, v2=v2, tgt_c=tgt_c)
                     (part / parts).backward()  # (a non-finite loss gives a non-finite gradient norm: the step is skipped below)
                     loss = loss + part.detach() / parts
                     st = {k: st[k] + pst[k] / parts for k in st}
-                if warm:  # (value warm-up: only the value head moves)
+                    for k in pst:
+                        if k not in ("clip_frac", "kl_behavior", "entropy", "n"):
+                            aux_sums[k] = aux_sums.get(k, zero) + pst[k] / parts
+                if warm or aux_warm:  # (warm-ups: the value warm-up trains the value head and the new heads, the aux warm-up only the new heads)
+                    allowed = value_params if warm else head_params
                     for p in m_params:
-                        if id(p) not in value_params:
+                        if id(p) not in allowed:
                             p.grad = None
-                gnorm = torch.nn.utils.clip_grad_norm_(m_params, args.grad_clip, foreach=True if fused else None)
+                # (the new heads are clipped on their own, so their gradients do not shrink the network's own update)
+                gnorm = torch.nn.utils.clip_grad_norm_(base_params, args.grad_clip, foreach=True if fused else None)
+                if new_params:
+                    gnorm = gnorm + torch.nn.utils.clip_grad_norm_(new_params, args.grad_clip, foreach=True if fused else None)
                 bad = ~torch.isfinite(gnorm) | ~torch.isfinite(loss.detach())
                 if fused:  # (no host read: the fused kernel leaves the weights and moments untouched when found_inf is 1)
                     found_inf.copy_(bad.float())
@@ -814,6 +1181,7 @@ def main() -> None:
                     sums[k] = sums[k] + torch.where(ok, st[k], zero)
                 sums["skipped"] = sums["skipped"] + bad.float()
             sums = {k: float(v) for k, v in sums.items()}  # (one read of the iteration's statistics)
+            aux_sums = {k: float(v) / max(n_steps, 1) for k, v in aux_sums.items()}
             skipped = int(sums["skipped"])
             steps = n_steps - skipped
             t_train = time.time() - t1
@@ -840,6 +1208,20 @@ def main() -> None:
             games = s1["games"] - stats0["games"]
             p1 = (s1["p1_wins"] - stats0["p1_wins"] + 0.5 * (s1["ties"] - stats0["ties"])) / max(games, 1)
             mem = torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0.0
+            v2_note = ""
+            if aux_sums or v2.dice_k or v2.look_frac:
+                parts_ = [f"{k} {aux_sums[k]:.4f}" for k in ("oppact", "oppact_acc", "belief", "critic", "look") if k in aux_sums]
+                if "look_n" in aux_sums:
+                    parts_.append(f"lookahead decisions per step {aux_sums['look_n']:,.0f}")
+                if v2.critic:
+                    parts_.append(f"advantages from {adv_from}")
+                if v2.dice_k:
+                    parts_.append(f"dice-free {float((b['dice_ok'] & b['valid']).float().sum() / b['valid'].float().sum().clamp_min(1)):.0%}")
+                if v2.dice_k or v2.look_frac:
+                    parts_.append(f"branches {collector.branch_rows - branch0:,}")
+                if aux_warm:
+                    parts_.append("aux warm-up")
+                v2_note = " | v2: " + ", ".join(parts_)
             log(out, f"iter {it}{' (value warm-up)' if warm else ''} decisions {n_dec:,} (kept {int(keep.sum()):,}, |A| >= {thr:.4f}{f', capped at {cap:.4f}' if cap < float('inf') else ''}{f' x{adv_scale:.3f}' if adv_scale != 1.0 else ''}) games {games} P1 {p1:.3f} | "
                      f"loss {sums['loss'] / max(steps, 1):.4f} entropy {sums['entropy'] / max(steps, 1):.3f} clip {sums['clip_frac'] / max(steps, 1):.3f} "
                      f"KL(step) {sums['kl_behavior'] / max(steps, 1):.4f} KL(iter) {kl_iter:.4f} | lr {lr:.2e} (x{state['lr_mult']:.2f}) magnet {magnet:.4f} "
@@ -849,7 +1231,7 @@ def main() -> None:
                          + (f" | rows with non-finite outputs so far {int(collector.bad_rows)}" if int(collector.bad_rows) else "")
                          + (f" | decisions over {EVENT_CAP} events so far {int(collector.truncated)} (the latest {EVENT_CAP} read)"
                             if int(collector.truncated) else "")
-                         + (f" | engine errors so far {s1['engine_errors']}" if s1["engine_errors"] else ""))
+                         + (f" | engine errors so far {s1['engine_errors']}" if s1["engine_errors"] else "") + v2_note)
             # (a full checkpoint is ~16 bytes a parameter: written every --save-minutes, not every iteration)
             if time.time() - last_save >= 60 * args.save_minutes or state["iteration"] >= args.iterations:
                 save_latest()

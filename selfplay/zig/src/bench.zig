@@ -19,6 +19,8 @@ const Bufs = struct {
     ended: []u8,
     outcome: []i8,
     turn: []u16,
+    priv_ids: []i16,
+    priv_floats: []f32,
 
     fn init(a: std.mem.Allocator, games: usize) !Bufs {
         const r = 2 * games;
@@ -34,11 +36,13 @@ const Bufs = struct {
             .ended = try a.alloc(u8, games),
             .outcome = try a.alloc(i8, games),
             .turn = try a.alloc(u16, games),
+            .priv_ids = try a.alloc(i16, r * env.PRIV_IDS),
+            .priv_floats = try a.alloc(f32, r * env.PRIV_FLOATS),
         };
     }
 
     fn c(self: *Bufs) env.Buffers {
-        return .{ .valid = self.valid.ptr, .forced = self.forced.ptr, .first = self.first.ptr, .ids = self.ids.ptr, .floats = self.floats.ptr, .events = self.events.ptr, .n_events = self.n_events.ptr, .legal = self.legal.ptr, .ended = self.ended.ptr, .outcome = self.outcome.ptr, .turn = self.turn.ptr };
+        return .{ .valid = self.valid.ptr, .forced = self.forced.ptr, .first = self.first.ptr, .ids = self.ids.ptr, .floats = self.floats.ptr, .events = self.events.ptr, .n_events = self.n_events.ptr, .legal = self.legal.ptr, .ended = self.ended.ptr, .outcome = self.outcome.ptr, .turn = self.turn.ptr, .priv_ids = self.priv_ids.ptr, .priv_floats = self.priv_floats.ptr };
     }
 
     fn same(a: *const Bufs, b: *const Bufs) bool {

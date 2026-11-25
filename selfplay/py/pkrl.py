@@ -24,12 +24,12 @@ DEFAULT_LIB = HERE.parent / "zig" / "zig-out" / "lib" / ("libpkrl.dylib" if os.u
 
 
 class _Layout(ctypes.Structure):
-    _fields_ = [(n, ctypes.c_uint32) for n in ("ids", "floats", "max_events", "fields", "slots")]
+    _fields_ = [(n, ctypes.c_uint32) for n in ("ids", "floats", "max_events", "fields", "slots", "priv_ids", "priv_floats")]
 
 
 class _Buffers(ctypes.Structure):
     _fields_ = [(n, ctypes.c_void_p) for n in ("valid", "forced", "first", "ids", "floats", "events", "n_events", "legal",
-                                                 "ended", "outcome", "turn")]
+                                                 "ended", "outcome", "turn", "priv_ids", "priv_floats")]
 
 
 STAT_FIELDS = ("decisions", "games", "p1_wins", "ties", "cut_off", "invalid_actions", "dropped_events", "decode_errors",
@@ -55,6 +55,8 @@ def _load(path: Path) -> ctypes.CDLL:
     lib.pkrl_error.restype = ctypes.c_char_p
     lib.pkrl_pool_sizes.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32 * 2)]
     lib.pkrl_set_paired.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    lib.pkrl_branch.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 5 + [ctypes.POINTER(_Buffers)]
+    lib.pkrl_branch.restype = ctypes.c_int32
     return lib
 
 
@@ -66,27 +68,31 @@ class Env:
         self.lib.pkrl_layout(ctypes.byref(layout))
         self.IDS, self.FLOATS, self.MAX_EVENTS, self.FIELDS, self.SLOTS = (layout.ids, layout.floats, layout.max_events,
                                                                             layout.fields, layout.slots)
+        self.PRIV_IDS, self.PRIV_FLOATS = layout.priv_ids, layout.priv_floats
         teams_a = str(teams[0]).encode()
         teams_b = str(teams[1]).encode() if len(teams) > 1 and teams[1] else b""
         self.handle = self.lib.pkrl_create(n_games, threads, seed, str(tables).encode(), teams_a, teams_b, share_a, max_turns)
         if not self.handle:
             raise RuntimeError(self.lib.pkrl_error().decode())
         self.n_games, self.rows = n_games, 2 * n_games
-        pin = torch.cuda.is_available() if pin is None else pin
-        R, G = self.rows, n_games
+        self.pin = torch.cuda.is_available() if pin is None else pin
+        self.obs = self._make_obs(self.rows, n_games)
+        self._bufs = _Buffers(*(ctypes.c_void_p(self.obs[n].data_ptr()) for n, _ in _Buffers._fields_))
+        self._actions = torch.zeros((self.rows,), dtype=torch.uint8, pin_memory=self.pin)
+        self._branch = None  # (scratch buffers for branch(), grown on demand)
 
+    def _make_obs(self, R: int, G: int) -> dict:
         def t(shape, dtype):
-            return torch.zeros(shape, dtype=dtype, pin_memory=pin)
+            return torch.zeros(shape, dtype=dtype, pin_memory=self.pin)
 
-        self.obs = {
+        return {
             "valid": t((R,), torch.uint8), "forced": t((R,), torch.uint8), "first": t((R,), torch.uint8),
             "ids": t((R, self.IDS), torch.int16), "floats": t((R, self.FLOATS), torch.float32),
             "events": t((R, self.MAX_EVENTS, self.FIELDS), torch.uint8), "n_events": t((R,), torch.uint8),
             "legal": t((R, self.SLOTS), torch.uint8),
             "ended": t((G,), torch.uint8), "outcome": t((G,), torch.int8), "turn": t((G,), torch.int16),
+            "priv_ids": t((R, self.PRIV_IDS), torch.int16), "priv_floats": t((R, self.PRIV_FLOATS), torch.float32),
         }
-        self._bufs = _Buffers(*(ctypes.c_void_p(self.obs[n].data_ptr()) for n, _ in _Buffers._fields_))
-        self._actions = t((R,), torch.uint8)
 
     def reset(self) -> dict:
         if self.lib.pkrl_reset(self.handle, ctypes.byref(self._bufs)) != 0:
@@ -103,6 +109,31 @@ class Env:
         if self.lib.pkrl_step(self.handle, ctypes.c_void_p(ptr), ctypes.byref(self._bufs)) != 0:
             raise RuntimeError(self.lib.pkrl_error().decode())
         return self.obs
+
+    def branch(self, games: torch.Tensor, players: torch.Tensor, own: torch.Tensor, opp: torch.Tensor, seeds: torch.Tensor) -> dict:
+        """Counterfactual steps (env.zig pkrl_branch): job i steps a copy of game games[i] with player players[i] choosing slot
+        own[i] and its opponent slot opp[i] (ignored for a player without a decision, or forced), under dice seed seeds[i]
+        (0: the game's own dice). Returns the scratch buffers for the first n rows (CPU; valid only until the next call):
+        each job's row is the player's next observation (valid 0 when the player has no decision then), or ended / outcome
+        (P1's side) when the step ends the game. Call between steps, never during one."""
+        n = int(games.numel())
+        if n == 0:
+            return {k: v[:0] for k, v in self._make_obs(0, 0).items()}
+        if self._branch is None or self._branch["n"] < n:
+            cap = max(n, 2 * (self._branch["n"] if self._branch else 1024))
+            obs = self._make_obs(cap, cap)
+            self._branch = {"n": cap, "obs": obs, "bufs": _Buffers(*(ctypes.c_void_p(obs[k].data_ptr()) for k, _ in _Buffers._fields_)),
+                            "g": torch.zeros(cap, dtype=torch.int32), "p": torch.zeros(cap, dtype=torch.uint8),
+                            "own": torch.zeros(cap, dtype=torch.uint8), "opp": torch.zeros(cap, dtype=torch.uint8),
+                            "seed": torch.zeros(cap, dtype=torch.int64)}
+        br = self._branch
+        for key, src, dt in (("g", games, torch.int32), ("p", players, torch.uint8), ("own", own, torch.uint8),
+                             ("opp", opp, torch.uint8), ("seed", seeds, torch.int64)):
+            br[key][:n].copy_(src.to("cpu", dt))
+        ptr = [ctypes.c_void_p(br[k].data_ptr()) for k in ("g", "p", "own", "opp", "seed")]
+        if self.lib.pkrl_branch(self.handle, n, *ptr, ctypes.byref(br["bufs"])) != 0:
+            raise RuntimeError(self.lib.pkrl_error().decode())
+        return {k: v[:n] for k, v in br["obs"].items()}
 
     def set_paired(self, on: bool = True) -> None:
         """Evaluation mode (before reset): games 2k and 2k+1 play the same two teams with the sides swapped."""
