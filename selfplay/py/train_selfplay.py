@@ -425,9 +425,10 @@ def check_compiled(model, collector, b: dict, args, amp: bool, train_step: FastS
         model.zero_grad(set_to_none=True)
         return loss.detach().float(), grad
 
-    try:
-        msg = []
-        if train_step.fn is not None:
+    msg = []
+    # training step: compiled vs eager on one real batch (they agree to ~1e-3 in practice; a real error is far larger)
+    if train_step.fn is not None:
+        try:
             le, ge = run(None)
             if not (bool(torch.isfinite(le)) and bool(torch.isfinite(ge).all())):
                 raise RuntimeError("the eager reference is not finite (the weights?): nothing to compare against")
@@ -436,28 +437,42 @@ def check_compiled(model, collector, b: dict, args, amp: bool, train_step: FastS
             dg = float((gc - ge).norm() / ge.norm().clamp_min(1e-12))
             if not (dl < 1e-2 and dg < 5e-2):
                 raise RuntimeError(f"mismatch: loss {dl:.2e}, gradient {dg:.2e} (relative)")
-            msg.append(f"training step loss {dl:.1e}, gradient {dg:.1e}")
-        if act.fn is not None:
+            msg.append(f"training on (vs eager: loss {dl:.1e}, gradient {dg:.1e})")
+        except Exception as e:  # noqa: BLE001
+            train_step.fn = None
+            model.zero_grad(set_to_none=True)
+            msg.append(f"training OFF, eager ({type(e).__name__}: {str(e)[:200]})")
+    # acting: compiled vs eager, judged against bf16's own rounding (eager bf16 vs eager fp32): the largest difference over
+    # thousands of rows grows with the batch, so a fixed threshold would reject correct compiled code at large batches
+    if act.fn is not None:
+        try:
             model.eval()
             r0, r1 = collector.rows[0]
             with torch.no_grad():
                 outs = []
-                for step in (None, act):
+                for step, use_amp in ((None, amp), (act, amp), (None, False)):
                     collector.step = step
-                    o, valid, _, _, logits, value, h_new = collector._forward(model, collector.obs[0], collector.h[r0:r1], amp)
+                    o, valid, _, _, logits, value, h_new = collector._forward(model, collector.obs[0], collector.h[r0:r1], use_amp)
                     outs.append((torch.softmax(logits, -1)[valid], torch.softmax(value, -1)[valid], h_new[valid]))
                 collector.step = act
-            d = [float((c - e).abs().max()) if e.numel() else 0.0 for e, c in zip(*outs)]
-            scale = float(outs[0][2].abs().max()) if outs[0][2].numel() else 1.0
-            if not (d[0] < 2e-2 and d[1] < 2e-2 and d[2] < 5e-2 * max(1.0, scale)):
-                raise RuntimeError(f"mismatch: acting policy {d[0]:.2e}, value {d[1]:.2e}, state {d[2]:.2e}")
-            msg.append(f"acting policy {d[0]:.1e}, value {d[1]:.1e}")
-        say(f"compiled steps: on (vs eager: {'; '.join(msg)}; {time.time() - t0:.0f} s to compile and check)")
-    except Exception as e:  # noqa: BLE001
-        train_step.fn = act.fn = None
-        collector.step = act
-        model.zero_grad(set_to_none=True)
-        say(f"compiled steps: off, eager from now on ({type(e).__name__}: {str(e)[:300]})")
+            eager, comp, full = outs
+
+            def gap(x, y):
+                return [float((a_ - b_).abs().max()) if a_.numel() else 0.0 for a_, b_ in zip(x, y)]
+
+            d, noise = gap(comp, eager), gap(eager, full)  # (compiled vs eager; eager bf16 vs fp32)
+            names = ("policy", "value", "state")
+            floors = (2e-2, 2e-2, 5e-2)
+            bad = [f"{n} {x:.2e} (bf16 rounding alone {y:.2e})" for n, x, y, f in zip(names, d, noise, floors) if x > max(f, 3 * y)]
+            if bad:
+                raise RuntimeError("mismatch beyond bf16 rounding: " + ", ".join(bad))
+            msg.append(f"acting on (vs eager: policy {d[0]:.1e}, value {d[1]:.1e}; bf16 rounding alone: policy {noise[0]:.1e}, "
+                       f"value {noise[1]:.1e})")
+        except Exception as e:  # noqa: BLE001
+            act.fn = None
+            collector.step = act
+            msg.append(f"acting OFF, eager ({type(e).__name__}: {str(e)[:300]})")
+    say(f"compiled steps: {'; '.join(msg)}; {time.time() - t0:.0f} s to compile and check")
     model.train()
 
 
