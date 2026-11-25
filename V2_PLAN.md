@@ -248,10 +248,11 @@ It does the following, stopping at the first failure:
 2. Pulls the code and rebuilds the environment library.
 3. Runs `test_branch.py`.
 4. Runs a GPU smoke test: every variant for 2 iterations.
-5. Runs the fork tests: H, C, A, B, G, D_burnin, D_chunk16, 956 iterations each, into `/root/work/forks_v2/forks.md`.
+5. Runs the fork tests: H, C, A, B, G, D_burnin, D_chunk16, into `/root/work/forks_v2/forks.md`. Each fork runs exactly as
+   many iterations as the control did (the control's iteration minus the base's, read from the two checkpoints).
 
 **The control is v1's `--value-all` flag fork** (`/root/work/selfplay/fork_valueall/latest.pt`). It was trained from the same
-v1 state with exactly the v2 shared settings, to iteration 11,300, which is why each v2 fork also runs 956 iterations.
+v1 state with exactly the v2 shared settings, to iteration 11,300.
 
 Every v2 fork, the control included, shares v1's final settings plus `--value-all`. That was the one clear win of the v1
 flag forks (about 950 iterations each from v1's final state, 4,000 games vs v1's final model):

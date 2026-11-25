@@ -19,7 +19,8 @@
 #   CONTROL     the control every variant is compared with (default /root/work/selfplay/fork_valueall/latest.pt: v1's
 #               flag fork with --value-all, trained from the same base with exactly these shared settings, to iteration
 #               11,300); CONTROL=none: train a control variant in this run instead
-#   ITERATIONS  per fork (default 956: the control's length, 10,344 -> 11,300, so every comparison is equal-length)
+#   ITERATIONS  per fork (default: the control's own length, its iteration minus the base's, read from the two checkpoints,
+#               so every comparison is equal-length; 1000 when CONTROL=none)
 #   SKIP_PULL=1, SKIP_BUILD=1, SKIP_SMOKE=1   skip those steps
 #   BASE_FLAGS  the forks' shared settings (default: v1's final ones plus --value-all, which won the v1 flag forks: 54.7% vs
 #               v1's final model, against the control's 50.1%; every v2 variant adds its one change to these)
@@ -32,7 +33,7 @@ BASE=${BASE:-/root/work/selfplay/run/latest.pt}
 WORK=${WORK:-/root/work/forks_v2}
 VARIANTS=${VARIANTS:-"H_oppact C_belief A_critic B_dice G_lookahead D_burnin D_chunk16"}
 CONTROL=${CONTROL:-/root/work/selfplay/fork_valueall/latest.pt}
-ITERATIONS=${ITERATIONS:-956}
+ITERATIONS=${ITERATIONS:-}
 BASE_FLAGS=${BASE_FLAGS:-"--games 4096 --turns 16 --batch-chunks 1024 --accum 3 --lr-scale 0.5 --adv-cap-quantile 0.95 --adv-rescale rms --start-iteration 50 --value-all"}
 PY=${PYTHON:-python}
 say() { echo "$(date +%H:%M:%S) run_v2_forks: $*"; }
@@ -57,7 +58,15 @@ if [ "$CONTROL" != "none" ]; then
   [ -f "$CONTROL" ] || { say "no control at $CONTROL (set CONTROL=..., or CONTROL=none to train one)"; exit 1; }
   CTRL=(--control "$CONTROL")
   case " $VARIANTS " in *" control "*) say "VARIANTS includes control but CONTROL is set: drop one"; exit 1;; esac
+  read -r BASE_IT CTRL_IT < <($PY -c 'import sys, torch; print(*(torch.load(p, map_location="cpu", weights_only=False)["state"]["iteration"] for p in sys.argv[1:3]))' "$BASE" "$CONTROL")
+  say "base at iteration $BASE_IT, control at iteration $CTRL_IT"
+  if [ -z "$ITERATIONS" ]; then
+    ITERATIONS=$((CTRL_IT - BASE_IT))
+    [ "$ITERATIONS" -gt 0 ] || { say "the control is not ahead of the base: wrong CONTROL or BASE"; exit 1; }
+    say "each fork runs $ITERATIONS iterations, the control's own length"
+  fi
 fi
+ITERATIONS=${ITERATIONS:-1000}
 
 # 2. the code and the environment library
 if [ -z "${SKIP_PULL:-}" ]; then
