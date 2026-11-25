@@ -19,7 +19,8 @@
 #               add them with VARIANTS="control ... E_lr1 E_filter75 E_valueall E_lam65")
 #   ITERATIONS  per fork (default 1000)
 #   SKIP_PULL=1, SKIP_BUILD=1, SKIP_SMOKE=1   skip those steps
-#   BASE_FLAGS  override the forks' base settings (default: fork_tests.py's, v1's final ones)
+#   BASE_FLAGS  the forks' shared settings (default: v1's final ones plus --value-all, which won the v1 flag forks: 54.7% vs
+#               v1's final model, against the control's 50.1%; every v2 variant adds its one change to these)
 #   EXTRA_ARGS  more fork_tests.py options for the long run (e.g. "--eval-games 2000")
 # Resumable: run it again and finished variants are not rerun.
 set -euo pipefail
@@ -29,6 +30,7 @@ BASE=${BASE:-/root/work/selfplay/run/latest.pt}
 WORK=${WORK:-/root/work/forks_v2}
 VARIANTS=${VARIANTS:-"control H_oppact C_belief A_critic B_dice G_lookahead D_burnin D_chunk16"}
 ITERATIONS=${ITERATIONS:-1000}
+BASE_FLAGS=${BASE_FLAGS:-"--games 4096 --turns 16 --batch-chunks 1024 --accum 3 --lr-scale 0.5 --adv-cap-quantile 0.95 --adv-rescale rms --start-iteration 50 --value-all"}
 PY=${PYTHON:-python}
 say() { echo "$(date +%H:%M:%S) run_v2_forks: $*"; }
 
@@ -64,8 +66,8 @@ fi
 # 3. checks
 $PY selfplay/py/test_branch.py
 say "environment checks passed"
-FLAGS=()
-[ -n "${BASE_FLAGS:-}" ] && FLAGS=(--base-flags "$BASE_FLAGS")
+FLAGS=(--base-flags "$BASE_FLAGS")
+say "shared settings of every fork: $BASE_FLAGS"
 if [ -z "${SKIP_SMOKE:-}" ]; then
   say "GPU smoke test: every variant for 2 iterations ($VARIANTS)"
   # shellcheck disable=SC2086

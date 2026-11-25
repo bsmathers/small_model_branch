@@ -250,3 +250,14 @@ It does the following, stopping at the first failure:
 4. Runs a GPU smoke test: every variant for 2 iterations.
 5. Runs the fork tests: control + H, C, A, B, G, D_burnin, D_chunk16, 1,000 iterations each, into
    `/root/work/forks_v2/forks.md`.
+
+Every v2 fork, the control included, shares v1's final settings plus `--value-all`. That was the one clear win of the v1
+flag forks (about 950 iterations each from v1's final state, 4,000 games vs v1's final model):
+
+| Fork | Score |
+|---|---|
+| control | 50.1% |
+| `--lr-scale 1` | 49.4% |
+| `--filter-quantile 0.75` | 45.5% (the paper's filter hurts here: the largest advantages are mostly luck) |
+| `--value-all` | 54.7% |
+| `--lambda-value 0.65` | 51.6% |
