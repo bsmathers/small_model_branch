@@ -241,3 +241,12 @@ and played. Verdicts:
 - OK: otherwise.
 
 Each variant is also played against the control fork. Results go to `WORK/forks.md` (a table) and `WORK/forks.jsonl`.
+
+**Launching the fork tests on the GPU machine:** `nohup selfplay/run_v2_forks.sh --wait > /root/work/v2_forks.log 2>&1 &`.
+It does the following, stopping at the first failure:
+1. Waits for any running training (the v1 forks).
+2. Pulls the code and rebuilds the environment library.
+3. Runs `test_branch.py`.
+4. Runs a GPU smoke test: every variant for 2 iterations.
+5. Runs the fork tests: control + H, C, A, B, G, D_burnin, D_chunk16, 1,000 iterations each, into
+   `/root/work/forks_v2/forks.md`.
