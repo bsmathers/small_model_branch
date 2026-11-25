@@ -6,6 +6,13 @@ Players:
     pv:PATH   a metamon.recurrent PolicyValueModel (the 1.3M family, e.g. weights_10000.pt), playing from the environment's
               native features: the exact input its training pipeline computes (rnative.zig, checked against Python)
 
+Options, after the path (comma-separated): PLAYER@nomem,nolog,t=0.5
+    nomem     the recurrent state is zeroed at every decision: the player keeps no memory (only the current input)
+    nolog     the battle-log events are emptied: the self-play model then sees only the board (its "last turn" fields are
+              not read either); the 1.3M models never read the log
+    t=X       this player's sampling temperature (0: argmax), instead of --temperature
+e.g. sp:RUN/ema_10300.pt@nomem vs sp:RUN/ema_10300.pt: how much the memory is worth.
+
 Games are paired: games 2k and 2k+1 play the same two teams with the sides swapped, and the candidate plays P1 in even
 pairs and P2 in odd ones. The score is the candidate's (win 1, tie 0.5); its standard error comes from the pairs' means.
 Every evaluation with the same seed plays the same team pairs, so scores at different iterations compare directly.
@@ -97,13 +104,46 @@ class PolicyValuePlayer:
         return logits, h_new.float()
 
 
+class Ablated:
+    """A player with its memory and/or its battle log removed, or its own temperature (make_player's PLAYER@options)."""
+
+    def __init__(self, player, nomem: bool = False, nolog: bool = False, temperature: float | None = None):
+        self.player, self.nomem, self.nolog, self.temperature = player, nomem, nolog, temperature
+        self.d = player.d
+
+    def __call__(self, o: dict, rows: torch.Tensor, h: torch.Tensor, amp: bool):
+        if self.nolog:
+            o = dict(o)
+            o["events"] = torch.zeros_like(o["events"])
+            o["n_events"] = torch.zeros_like(o["n_events"])
+        if self.nomem:
+            h = torch.zeros_like(h)
+        return self.player(o, rows, h, amp)
+
+
 def make_player(spec: str, device):
-    kind, _, path = spec.partition(":")
+    base, _, opts = spec.partition("@")
+    kind, _, path = base.partition(":")
     if kind == "sp":
-        return SelfPlayPlayer(load_selfplay(path, device))
-    if kind == "pv":
-        return PolicyValuePlayer(path, device)
-    raise ValueError(f"player {spec!r}: expected sp:PATH or pv:PATH")
+        player = SelfPlayPlayer(load_selfplay(path, device))
+    elif kind == "pv":
+        player = PolicyValuePlayer(path, device)
+    else:
+        raise ValueError(f"player {spec!r}: expected sp:PATH or pv:PATH (optionally @nomem,nolog,t=X)")
+    if not opts:
+        return player
+    nomem = nolog = False
+    temperature = None
+    for o in opts.split(","):
+        if o == "nomem":
+            nomem = True
+        elif o == "nolog":
+            nolog = True
+        elif o.startswith("t="):
+            temperature = float(o[2:])
+        else:
+            raise ValueError(f"player {spec!r}: unknown option {o!r} (nomem, nolog, t=X)")
+    return Ablated(player, nomem=nomem, nolog=nolog, temperature=temperature)
 
 
 @torch.no_grad()
@@ -141,10 +181,12 @@ def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float 
                 hp = torch.where(first[rows, None], torch.zeros_like(h[key][rows]), h[key][rows])
                 logits, hn = player(o, rows, hp, amp)
                 h[key][rows] = hn
-                if temperature <= 0:
+                temp = getattr(player, "temperature", None)
+                temp = temperature if temp is None else temp
+                if temp <= 0:
                     a = logits.argmax(-1)
                 else:
-                    a = torch.multinomial(torch.softmax(logits / temperature, -1), 1, generator=gen).squeeze(-1)
+                    a = torch.multinomial(torch.softmax(logits / temp, -1), 1, generator=gen).squeeze(-1)
                 actions[rows] = a
             obs = env.step(actions.to(torch.uint8).cpu())
             ended = obs["ended"].to(device).bool() & ~done
@@ -169,10 +211,10 @@ def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("candidate", help="sp:PATH or pv:PATH")
-    ap.add_argument("opponent", help="sp:PATH or pv:PATH")
+    ap.add_argument("candidate", help="sp:PATH or pv:PATH, optionally @nomem,nolog,t=X")
+    ap.add_argument("opponent", help="sp:PATH or pv:PATH, optionally @nomem,nolog,t=X")
     ap.add_argument("--games", type=int, default=1000)
-    ap.add_argument("--temperature", type=float, default=1.0, help="0: argmax")
+    ap.add_argument("--temperature", type=float, default=1.0, help="both players' (unless a player has its own t=X); 0: argmax")
     ap.add_argument("--seed", type=int, default=12345)
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--tables", default=str(REPO / "selfplay" / "data" / "tables"))
