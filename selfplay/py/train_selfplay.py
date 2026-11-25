@@ -264,22 +264,34 @@ def targets(b: dict, boot: dict, lam_adv: float, lam_val: float) -> tuple[torch.
     return adv, tgt
 
 
-def cap_and_filter(adv: torch.Tensor, eligible: torch.Tensor, cap_quantile: float, filter_quantile: float, filter_min: float):
+def cap_and_filter(adv: torch.Tensor, eligible: torch.Tensor, cap_quantile: float, filter_quantile: float, filter_min: float,
+                   rescale: str = "none"):
     """Winsorizes the advantages and selects the decisions to train on. cap_quantile < 1: each |A| is capped at that quantile
     of the eligible decisions' |A| (sign kept; the largest advantages are mostly luck: luck_diagnostics.py). Then keeps the
     eligible decisions whose capped |A| is at least the filter_quantile of the capped values and at least filter_min.
-    Returns (capped advantages, keep mask, threshold, cap; cap is inf when not capping)."""
+    rescale "rms": the capped advantages are multiplied by sqrt(mean A^2 / mean capped A^2) over the kept decisions, so the
+    policy term's gradient keeps its size (the gradient's norm is noise-dominated: it scales with the advantages' RMS) and
+    the magnet and KL terms keep their weight relative to it (at most x2); "none": no rescaling.
+    Returns (advantages to train on, keep mask, threshold, cap, scale; cap is inf when not capping)."""
     absadv = adv.abs()[eligible].float()
     if absadv.numel() == 0:
-        return adv, eligible & False, filter_min, float("inf")
+        return adv, eligible & False, filter_min, float("inf"), 1.0
     sample = absadv[torch.randperm(absadv.numel(), device=adv.device)[:1_000_000]]
     cap = float(torch.quantile(sample, cap_quantile)) if cap_quantile < 1.0 else float("inf")
+    raw = adv
     if cap < float("inf"):
         adv = adv.clamp(-cap, cap)
         sample = sample.clamp_max(cap)
     thr = max(float(torch.quantile(sample, filter_quantile)), filter_min)
     keep = eligible & (adv.abs() >= thr)
-    return adv, keep, thr, cap
+    scale = 1.0
+    if rescale == "rms" and cap < float("inf") and bool(keep.any()):
+        scale = float(((raw[keep].float() ** 2).mean() / (adv[keep].float() ** 2).mean().clamp_min(1e-30)).sqrt())
+        scale = min(scale, 2.0)  # (a safeguard: a small iteration with a few huge game-end advantages could inflate it)
+        adv = adv * scale
+    elif rescale not in ("none", "rms"):
+        raise ValueError(f"rescale: {rescale}")
+    return adv, keep, thr, cap, scale
 
 
 def make_chunks_gpu(valid: torch.Tensor, first: torch.Tensor, length: int) -> torch.Tensor:
@@ -607,6 +619,8 @@ def main() -> None:
     ap.add_argument("--filter-min", type=float, default=0.01)
     ap.add_argument("--adv-cap-quantile", type=float, default=1.0, help="cap each |advantage| at this quantile of the iteration's "
                                                                        "(winsorizing; the largest are mostly luck); 1: no cap")
+    ap.add_argument("--adv-rescale", choices=("none", "rms"), default="none", help="with a cap: rms rescales the capped advantages to "
+                                                                                    "the uncapped RMS (the policy gradient keeps its size)")
     ap.add_argument("--target-kl", type=float, default=0.01, help="the policy's change per iteration the adaptive learning rate aims at")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--max-turns", type=int, default=1000)
@@ -747,7 +761,8 @@ def main() -> None:
                 checked = True
             adv, tgt = targets(b, collector.boot, args.lambda_adv, args.lambda_value)
             eligible = b["valid"] & ~b["forced"]
-            adv, keep, thr, cap = cap_and_filter(adv, eligible, args.adv_cap_quantile, args.filter_quantile, args.filter_min)
+            adv, keep, thr, cap, adv_scale = cap_and_filter(adv, eligible, args.adv_cap_quantile, args.filter_quantile, args.filter_min,
+                                                            args.adv_rescale)
             chunks = make_chunks_gpu(b["valid"], b["first"], args.chunk)
             chunks = chunks[torch.randperm(len(chunks), device=device)]
             # a gradient step: --accum batches of chunks_per_step chunks (their gradients added; memory of one batch)
@@ -825,7 +840,7 @@ def main() -> None:
             games = s1["games"] - stats0["games"]
             p1 = (s1["p1_wins"] - stats0["p1_wins"] + 0.5 * (s1["ties"] - stats0["ties"])) / max(games, 1)
             mem = torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0.0
-            log(out, f"iter {it}{' (value warm-up)' if warm else ''} decisions {n_dec:,} (kept {int(keep.sum()):,}, |A| >= {thr:.4f}{f', capped at {cap:.4f}' if cap < float('inf') else ''}) games {games} P1 {p1:.3f} | "
+            log(out, f"iter {it}{' (value warm-up)' if warm else ''} decisions {n_dec:,} (kept {int(keep.sum()):,}, |A| >= {thr:.4f}{f', capped at {cap:.4f}' if cap < float('inf') else ''}{f' x{adv_scale:.3f}' if adv_scale != 1.0 else ''}) games {games} P1 {p1:.3f} | "
                      f"loss {sums['loss'] / max(steps, 1):.4f} entropy {sums['entropy'] / max(steps, 1):.3f} clip {sums['clip_frac'] / max(steps, 1):.3f} "
                      f"KL(step) {sums['kl_behavior'] / max(steps, 1):.4f} KL(iter) {kl_iter:.4f} | lr {lr:.2e} (x{state['lr_mult']:.2f}) magnet {magnet:.4f} "
                      f"steps {steps}{f' (skipped {skipped}: not finite)' if skipped else ''} | act {t_act:.1f}s train {t_train:.1f}s "
