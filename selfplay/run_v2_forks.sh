@@ -15,9 +15,11 @@
 # Settings (environment variables):
 #   BASE        the run state to fork from (default /root/work/selfplay/run/latest.pt: v1's final state)
 #   WORK        the output folder (default /root/work/forks_v2)
-#   VARIANTS    which fork_tests.py variants (default: control and the v2 ones; the E flag variants ran in v1's forks;
-#               add them with VARIANTS="control ... E_lr1 E_filter75 E_valueall E_lam65")
-#   ITERATIONS  per fork (default 1000)
+#   VARIANTS    which fork_tests.py variants (default: the v2 ones; the E flag variants ran in v1's forks)
+#   CONTROL     the control every variant is compared with (default /root/work/selfplay/fork_valueall/latest.pt: v1's
+#               flag fork with --value-all, trained from the same base with exactly these shared settings, to iteration
+#               11,300); CONTROL=none: train a control variant in this run instead
+#   ITERATIONS  per fork (default 956: the control's length, 10,344 -> 11,300, so every comparison is equal-length)
 #   SKIP_PULL=1, SKIP_BUILD=1, SKIP_SMOKE=1   skip those steps
 #   BASE_FLAGS  the forks' shared settings (default: v1's final ones plus --value-all, which won the v1 flag forks: 54.7% vs
 #               v1's final model, against the control's 50.1%; every v2 variant adds its one change to these)
@@ -28,8 +30,9 @@ cd "$(dirname "$0")/.."
 REPO=$(pwd)
 BASE=${BASE:-/root/work/selfplay/run/latest.pt}
 WORK=${WORK:-/root/work/forks_v2}
-VARIANTS=${VARIANTS:-"control H_oppact C_belief A_critic B_dice G_lookahead D_burnin D_chunk16"}
-ITERATIONS=${ITERATIONS:-1000}
+VARIANTS=${VARIANTS:-"H_oppact C_belief A_critic B_dice G_lookahead D_burnin D_chunk16"}
+CONTROL=${CONTROL:-/root/work/selfplay/fork_valueall/latest.pt}
+ITERATIONS=${ITERATIONS:-956}
 BASE_FLAGS=${BASE_FLAGS:-"--games 4096 --turns 16 --batch-chunks 1024 --accum 3 --lr-scale 0.5 --adv-cap-quantile 0.95 --adv-rescale rms --start-iteration 50 --value-all"}
 PY=${PYTHON:-python}
 say() { echo "$(date +%H:%M:%S) run_v2_forks: $*"; }
@@ -49,6 +52,12 @@ if pgrep -f "train_selfplay.py" > /dev/null; then
   fi
 fi
 [ -f "$BASE" ] || { say "no base state at $BASE (set BASE=...)"; exit 1; }
+CTRL=()
+if [ "$CONTROL" != "none" ]; then
+  [ -f "$CONTROL" ] || { say "no control at $CONTROL (set CONTROL=..., or CONTROL=none to train one)"; exit 1; }
+  CTRL=(--control "$CONTROL")
+  case " $VARIANTS " in *" control "*) say "VARIANTS includes control but CONTROL is set: drop one"; exit 1;; esac
+fi
 
 # 2. the code and the environment library
 if [ -z "${SKIP_PULL:-}" ]; then
@@ -94,5 +103,6 @@ fi
 # 4. the fork tests
 say "fork tests: $ITERATIONS iterations per variant ($VARIANTS) -> $WORK/forks.md"
 # shellcheck disable=SC2086
-$PY selfplay/py/fork_tests.py --base "$BASE" --work "$WORK" --iterations "$ITERATIONS" --variants $VARIANTS ${FLAGS[@]+"${FLAGS[@]}"} ${EXTRA_ARGS:-}
+say "control: ${CONTROL}"
+$PY selfplay/py/fork_tests.py --base "$BASE" --work "$WORK" --iterations "$ITERATIONS" --variants $VARIANTS ${FLAGS[@]+"${FLAGS[@]}"} ${CTRL[@]+"${CTRL[@]}"} ${EXTRA_ARGS:-}
 say "done: $WORK/forks.md"

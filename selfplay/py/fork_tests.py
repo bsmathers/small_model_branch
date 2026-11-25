@@ -118,6 +118,9 @@ def main() -> None:
     ap.add_argument("--iterations", type=int, default=1000, help="iterations per fork")
     ap.add_argument("--base-flags", default=BASE_FLAGS)
     ap.add_argument("--extra", action="append", default=[], help="NAME=FLAGS: an extra variant (repeatable)")
+    ap.add_argument("--control", default=None, help="an existing control fork's latest.pt to compare every variant with (instead of "
+                                                    "the control variant of this run): it must have been trained from the same base with "
+                                                    "the same base flags and number of iterations")
     ap.add_argument("--eval-games", type=int, default=4000)
     ap.add_argument("--ref-games", type=int, default=1000)
     ap.add_argument("--reference", default=f"pv:{evalmod.REFERENCE}")
@@ -136,6 +139,8 @@ def main() -> None:
     for spec in args.extra:
         if spec.partition("=")[0] not in names:
             names.append(spec.partition("=")[0])
+    if args.control and not Path(args.control).exists():
+        raise SystemExit(f"--control {args.control}: no such file")
     if "control" in names:  # (the control first: the others are compared with it)
         names.remove("control")
         names.insert(0, "control")
@@ -179,8 +184,8 @@ def main() -> None:
         try:
             rec["vs_base"] = score(cand, f"sp:{base}", args.eval_games, args, device)
             rec["vs_ref"] = score(cand, args.reference, args.ref_games, args, device)
-            ctrl = work / "fork_control" / "latest.pt"
-            if name != "control" and "control" in done and ctrl.exists():
+            ctrl = Path(args.control) if args.control else work / "fork_control" / "latest.pt"
+            if name != "control" and (args.control or "control" in done) and ctrl.exists():
                 rec["vs_control"] = score(cand, f"sp:{ctrl}", args.eval_games, args, device)
         except Exception as e:  # noqa: BLE001
             rec["error"] = (rec.get("error", "") + f"; evaluation failed: {type(e).__name__}: {e}").strip("; ")
