@@ -1,5 +1,9 @@
-"""Fork tests: does a change break the model, or help it? Each variant continues the same run state (v1's latest.pt) for N
-iterations with one change, then is checked and played:
+"""Fork tests: does a change break the model, or help it? Each variant trains from the same base for N iterations with one
+change, then is checked and played. The base is either
+  - model weights (a {"cfg", "model"} file such as selfplay/models/selfplay_v1.pt): each fork is a fresh run from them, at
+    iteration 0 with a fresh optimizer (train_selfplay.py --init); or
+  - a run state (a latest.pt): each fork continues it, optimizer and iteration count included.
+The checks:
   - the run itself: finished, no stop, no skipped (non-finite) steps beyond 2%, entropy within ±40% of its start;
   - its EMA against the base state (4,000 paired games, ±0.8) and against the 1.3M reference (1,000 games);
   - against the control fork (the unchanged continuation, run first), when that exists: the effect of the change.
@@ -7,7 +11,7 @@ Verdicts: BROKEN (the run failed, or it lost more than 5 points against the base
 more than 1.5 points against the base), OK. Results: WORK/forks.jsonl and WORK/forks.md (a table), updated after each
 variant. Resumable: a variant already finished is not rerun; one interrupted continues from its own latest.pt.
 
-    python selfplay/py/fork_tests.py --base /root/work/selfplay/run/latest.pt --work /root/work/forks              # all
+    python selfplay/py/fork_tests.py --base selfplay/models/selfplay_v1.pt --work /root/work/forks_v2 --iterations 250
     python selfplay/py/fork_tests.py --base ... --work ... --variants control G B --iterations 500
 
 The base flags are v1's final settings (--base-flags to change them); a variant's flags come after them, so they override.
@@ -31,13 +35,13 @@ sys.path.insert(0, str(HERE))
 import evaluate as evalmod  # noqa: E402
 
 BASE_FLAGS = ("--games 4096 --turns 16 --batch-chunks 1024 --accum 3 --lr-scale 0.5 --adv-cap-quantile 0.95 --adv-rescale rms "
-              "--start-iteration 50")
+              "--start-iteration 307 --value-warmup 0")  # (v1's schedules where it ended: magnet 0.009, the lr at its ceiling)
 VARIANTS = {
     "control": "",
     # v2 (V2_PLAN.md)
-    "H_oppact": "--oppact-weight 0.1 --aux-warmup 30",
-    "C_belief": "--belief-weight 1.0 --aux-warmup 30",
-    "A_critic": "--critic --critic-warmup 50",
+    "H_oppact": "--oppact-weight 0.1 --aux-warmup 10",
+    "C_belief": "--belief-weight 1.0 --aux-warmup 10",
+    "A_critic": "--critic --critic-warmup 25",
     "B_dice": "--dice-k 4",
     "G_lookahead": "--look-frac 0.1 --look-seeds 2 --look-eta 0.2 --look-weight 0.5",
     "D_burnin": "--burn-in 8",
@@ -112,7 +116,8 @@ def write_table(work: Path, records: list) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--base", required=True, help="the run state to fork from (v1's latest.pt)")
+    ap.add_argument("--base", required=True, help="model weights to start each fork from at iteration 0 (selfplay/models/"
+                                                  "selfplay_v1.pt), or a run state (latest.pt) to continue")
     ap.add_argument("--work", required=True)
     ap.add_argument("--variants", nargs="*", default=list(VARIANTS), help=f"names from: {', '.join(VARIANTS)} (default: all, control first)")
     ap.add_argument("--iterations", type=int, default=1000, help="iterations per fork")
@@ -150,7 +155,10 @@ def main() -> None:
     work = Path(args.work)
     work.mkdir(parents=True, exist_ok=True)
     base = Path(args.base)
-    base_it = torch.load(base, map_location="cpu", weights_only=False)["state"]["iteration"]
+    base_ck = torch.load(base, map_location="cpu", weights_only=False)
+    fresh = "state" not in base_ck  # (weights: a fresh run from them; a run state: continued)
+    base_it = 0 if fresh else base_ck["state"]["iteration"]
+    del base_ck
     target = base_it + args.iterations
     device = torch.device(args.device)
     done = {}
@@ -159,17 +167,19 @@ def main() -> None:
         for line in results.read_text().splitlines():
             r = json.loads(line)
             done[r["variant"]] = r
-    print(f"forks of {base} (iteration {base_it}) for {args.iterations} iterations each: {', '.join(names)}", flush=True)
+    how = "fresh runs from the weights at iteration 0" if fresh else f"continuing the run state from iteration {base_it}"
+    print(f"forks of {base} ({how}) for {args.iterations} iterations each: {', '.join(names)}", flush=True)
     for name in names:
         if name in done:
             print(f"{name}: done ({done[name]['verdict']})", flush=True)
             continue
         d = work / f"fork_{name}"
         d.mkdir(exist_ok=True)
-        if not (d / "latest.pt").exists():
+        if not fresh and not (d / "latest.pt").exists():
             shutil.copy2(base, d / "latest.pt")
         flags = variants[name]
         cmd = ([sys.executable, str(HERE / "train_selfplay.py"), str(d)] + args.base_flags.split() + flags.split()
+               + (["--init", str(base)] if fresh else [])
                + ["--iterations", str(target), "--eval-opponent", "none", "--eval-every", "0", "--eval-minutes", "0",
                   "--tables", args.tables, "--teams-a", args.teams_a, "--teams-b", args.teams_b]
                + (["--threads", str(args.threads)] if args.threads else []))
