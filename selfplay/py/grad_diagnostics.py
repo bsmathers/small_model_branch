@@ -47,9 +47,7 @@ def diagnose(path: str, args, device) -> dict:
     b = col.run(model, amp, gen)
     adv, tgt = ts.targets(b, col.boot, args.lambda_adv, args.lambda_value)
     eligible = b["valid"] & ~b["forced"]
-    absadv = adv.abs()[eligible].float()
-    thr = max(float(torch.quantile(absadv[torch.randperm(absadv.numel(), device=device)[:1_000_000]], args.filter_quantile)), args.filter_min)
-    keep = eligible & (adv.abs() >= thr)
+    adv, keep, thr, _ = ts.cap_and_filter(adv, eligible, args.adv_cap_quantile, args.filter_quantile, args.filter_min)
     chunks = ts.make_chunks_gpu(b["valid"], b["first"], 8)
     chunks = chunks[torch.randperm(len(chunks), device=device, generator=torch.Generator(device=device).manual_seed(1))]
     B, K = args.batch_chunks, args.minibatches
@@ -121,6 +119,7 @@ def main() -> None:
     ap.add_argument("--lambda-value", type=float, default=0.8)
     ap.add_argument("--filter-quantile", type=float, default=0.5)
     ap.add_argument("--filter-min", type=float, default=0.01)
+    ap.add_argument("--adv-cap-quantile", type=float, default=1.0, help="as train_selfplay.py (1: no cap)")
     ap.add_argument("--clip", type=float, default=0.267, help="the run's gradient-norm clip (for the report)")
     ap.add_argument("--threads", type=int, default=0, help="environment threads (0: half the CPUs, leaving the rest to a running training)")
     ap.add_argument("--seed", type=int, default=7)

@@ -264,6 +264,24 @@ def targets(b: dict, boot: dict, lam_adv: float, lam_val: float) -> tuple[torch.
     return adv, tgt
 
 
+def cap_and_filter(adv: torch.Tensor, eligible: torch.Tensor, cap_quantile: float, filter_quantile: float, filter_min: float):
+    """Winsorizes the advantages and selects the decisions to train on. cap_quantile < 1: each |A| is capped at that quantile
+    of the eligible decisions' |A| (sign kept; the largest advantages are mostly luck: luck_diagnostics.py). Then keeps the
+    eligible decisions whose capped |A| is at least the filter_quantile of the capped values and at least filter_min.
+    Returns (capped advantages, keep mask, threshold, cap; cap is inf when not capping)."""
+    absadv = adv.abs()[eligible].float()
+    if absadv.numel() == 0:
+        return adv, eligible & False, filter_min, float("inf")
+    sample = absadv[torch.randperm(absadv.numel(), device=adv.device)[:1_000_000]]
+    cap = float(torch.quantile(sample, cap_quantile)) if cap_quantile < 1.0 else float("inf")
+    if cap < float("inf"):
+        adv = adv.clamp(-cap, cap)
+        sample = sample.clamp_max(cap)
+    thr = max(float(torch.quantile(sample, filter_quantile)), filter_min)
+    keep = eligible & (adv.abs() >= thr)
+    return adv, keep, thr, cap
+
+
 def make_chunks_gpu(valid: torch.Tensor, first: torch.Tensor, length: int) -> torch.Tensor:
     """make_chunks on the device, without a loop: [N, length, 2] (t, r), the same chunks in the same order."""
     vr = valid.t()  # [R, T]: row-major order is make_chunks' (row by row, then time)
@@ -587,6 +605,8 @@ def main() -> None:
     ap.add_argument("--value-all", action="store_true", help="value loss on every decision (Ataraxos: only on the kept ones)")
     ap.add_argument("--filter-quantile", type=float, default=0.5, help="keep |advantage| >= this quantile (Ataraxos 0.75)")
     ap.add_argument("--filter-min", type=float, default=0.01)
+    ap.add_argument("--adv-cap-quantile", type=float, default=1.0, help="cap each |advantage| at this quantile of the iteration's "
+                                                                       "(winsorizing; the largest are mostly luck); 1: no cap")
     ap.add_argument("--target-kl", type=float, default=0.01, help="the policy's change per iteration the adaptive learning rate aims at")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--max-turns", type=int, default=1000)
@@ -727,9 +747,7 @@ def main() -> None:
                 checked = True
             adv, tgt = targets(b, collector.boot, args.lambda_adv, args.lambda_value)
             eligible = b["valid"] & ~b["forced"]
-            absadv = adv.abs()[eligible]
-            thr = max(float(torch.quantile(absadv.float()[torch.randperm(absadv.numel(), device=device)[:1_000_000]], args.filter_quantile)) if absadv.numel() else 0.0, args.filter_min)
-            keep = eligible & (adv.abs() >= thr)
+            adv, keep, thr, cap = cap_and_filter(adv, eligible, args.adv_cap_quantile, args.filter_quantile, args.filter_min)
             chunks = make_chunks_gpu(b["valid"], b["first"], args.chunk)
             chunks = chunks[torch.randperm(len(chunks), device=device)]
             # a gradient step: --accum batches of chunks_per_step chunks (their gradients added; memory of one batch)
@@ -807,7 +825,7 @@ def main() -> None:
             games = s1["games"] - stats0["games"]
             p1 = (s1["p1_wins"] - stats0["p1_wins"] + 0.5 * (s1["ties"] - stats0["ties"])) / max(games, 1)
             mem = torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0.0
-            log(out, f"iter {it}{' (value warm-up)' if warm else ''} decisions {n_dec:,} (kept {int(keep.sum()):,}, |A| >= {thr:.4f}) games {games} P1 {p1:.3f} | "
+            log(out, f"iter {it}{' (value warm-up)' if warm else ''} decisions {n_dec:,} (kept {int(keep.sum()):,}, |A| >= {thr:.4f}{f', capped at {cap:.4f}' if cap < float('inf') else ''}) games {games} P1 {p1:.3f} | "
                      f"loss {sums['loss'] / max(steps, 1):.4f} entropy {sums['entropy'] / max(steps, 1):.3f} clip {sums['clip_frac'] / max(steps, 1):.3f} "
                      f"KL(step) {sums['kl_behavior'] / max(steps, 1):.4f} KL(iter) {kl_iter:.4f} | lr {lr:.2e} (x{state['lr_mult']:.2f}) magnet {magnet:.4f} "
                      f"steps {steps}{f' (skipped {skipped}: not finite)' if skipped else ''} | act {t_act:.1f}s train {t_train:.1f}s "
