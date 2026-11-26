@@ -50,8 +50,15 @@ def outcome_labels(b: dict) -> torch.Tensor:
     return ok
 
 
+def on(entry, device):
+    """A collected stretch (kept in host memory: the GPU holds one at a time) on `device`."""
+    b, tgt, ok = entry
+    return {k: v.to(device, non_blocking=True) for k, v in b.items()}, tgt.to(device), ok.to(device)
+
+
 def collect(model, args, device, seed: int, decisions: int, say) -> list:
-    """Buffers of self-play with `model` until `decisions` labeled decisions; each: (buffer, outcome targets, labeled mask)."""
+    """Stretches of self-play with `model` until `decisions` labeled decisions, in host memory; each: (buffer, outcome targets,
+    labeled mask)."""
     envs = ts.make_envs(args.games, args.threads or max(1, ts.available_cpus()), seed, args.tables, (args.teams_a, args.teams_b),
                         lanes=2, share_a=args.share_a)
     col = ts.Collector(envs, device, model.cfg.d, args.turns, cfg=model.cfg)
@@ -60,13 +67,16 @@ def collect(model, args, device, seed: int, decisions: int, say) -> list:
     col.run(model, amp, gen)  # (a first stretch: games under way, so the data has every game phase)
     out, n = [], 0
     while n < decisions:
-        b = {k: v.clone() for k, v in col.run(model, amp, gen).items()}
+        b = col.run(model, amp, gen)
         _, tgt = ts.targets(b, col.boot, 0.5, 1.0)  # (lambda 1: the outcome, where the game ends within the stretch)
         ok = outcome_labels(b)
-        out.append((b, tgt, ok))
+        out.append(({k: v.to("cpu", copy=True) for k, v in b.items()}, tgt.cpu(), ok.cpu()))
         n += int(ok.sum())
         say(f"  collected {n:,} labeled decisions ({int(ok.sum()) / max(int(b['valid'].sum()), 1):.0%} of this stretch's)")
     col.close()
+    del col, envs
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     return out
 
 
@@ -76,8 +86,10 @@ def value_ce(model, data: list, args, amp: bool, step=None, limit: int | None = 
     seen = 0
     targs = argparse.Namespace(value_all=True, clip=0.2, kl_behavior=0.1, value_weight=1.0)
     model.eval()
+    device = next(model.parameters()).device
     with torch.no_grad():
-        for b, tgt, ok in data:
+        for entry in data:
+            b, tgt, ok = on(entry, device)
             chunks = ts.make_chunks_gpu(ok, b["first"], args.chunk)
             adv = torch.zeros_like(tgt[..., 0])
             keep = torch.zeros_like(ok)
@@ -106,24 +118,23 @@ def fit_test(model, train: list, held: list, args, device, say) -> list:
     for p in range(1, args.passes + 1):
         t0 = time.time()
         model.train()
-        batches = []
-        for j, (b, tgt, ok) in enumerate(train):
+        # (the stretches in a random order, one at a time on the GPU; each one's chunks shuffled)
+        for j in torch.randperm(len(train), generator=torch.Generator().manual_seed(p)).tolist():
+            b, tgt, ok = on(train[j], device)
             chunks = ts.make_chunks_gpu(ok, b["first"], args.chunk)
             chunks = chunks[torch.randperm(len(chunks), device=device, generator=g)]
-            batches += [(j, chunks[i:i + args.batch_chunks]) for i in range(0, len(chunks), args.batch_chunks)]
-        order = torch.randperm(len(batches), generator=torch.Generator().manual_seed(p)).tolist()
-        for k in order:
-            j, idx = batches[k]
-            b, tgt, ok = train[j]
-            if len(idx) < args.batch_chunks:  # (one shape for the compiled step: the short last batch padded)
-                pad = torch.full((args.batch_chunks - len(idx), args.chunk, 2), -1, dtype=torch.long, device=device)
-                idx = torch.cat([idx, pad])
-            opt.zero_grad(set_to_none=True)
-            loss, _, _ = ts.chunk_loss(model, b, idx, torch.zeros_like(tgt[..., 0]), tgt, torch.zeros_like(ok), targs, 0.0, amp,
-                                       policy_weight=0.0, step=step)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            zeros_a, zeros_k = torch.zeros_like(tgt[..., 0]), torch.zeros_like(ok)
+            for i in range(0, len(chunks), args.batch_chunks):
+                idx = chunks[i:i + args.batch_chunks]
+                if len(idx) < args.batch_chunks:  # (one shape for the compiled step: the short last batch padded)
+                    pad = torch.full((args.batch_chunks - len(idx), args.chunk, 2), -1, dtype=torch.long, device=device)
+                    idx = torch.cat([idx, pad])
+                opt.zero_grad(set_to_none=True)
+                loss, _, _ = ts.chunk_loss(model, b, idx, zeros_a, tgt, zeros_k, targs, 0.0, amp, policy_weight=0.0, step=step)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+            del b, tgt, ok
         tr, he = value_ce(model, train, args, amp, step, args.eval_limit), value_ce(model, held, args, amp, step, args.eval_limit)
         rows.append((p, tr, he))
         say(f"  pass {p}: training {tr:.4f} ({tr - tr0:+.4f})   held-out {he:.4f} ({he - he0:+.4f})   gap {he - tr:+.4f}   "
@@ -139,7 +150,8 @@ def features(model, data: list, device, tokens_limit: int):
     n_all = 0
     model.eval()
     with torch.no_grad():
-        for b, tgt, ok in data:
+        for entry in data:
+            b, tgt, ok = on(entry, device)
             T = ok.shape[0]
             for t in range(T):
                 m = ok[t]
@@ -149,10 +161,10 @@ def features(model, data: list, device, tokens_limit: int):
                     out = model.step(b["ids"][t][m], b["floats"][t][m].float(), b["events"][t][m], b["n_events"][t][m],
                                      b["legal"][t][m], b["h"][t][m].float(), features=True)
                 x = out[3].float()
-                xv.append(x[:, -1].half())
-                ys.append(tgt[t][m])
+                xv.append(x[:, -1].half().cpu())
+                ys.append(tgt[t][m].cpu())
                 if n_all < tokens_limit:
-                    xa.append(x.half())
+                    xa.append(x.half().cpu())
                     n_all += x.shape[0]
     return torch.cat(xv), torch.cat(ys), (torch.cat(xa) if xa else None)
 
@@ -167,7 +179,10 @@ def damage_use(model, data: list, device, say, limit: int) -> None:
     X, Xb, Y = [], [], []
     model.eval()
     with torch.no_grad():
-        for b, _, _ in data:
+        for entry in data:
+            if n >= limit:
+                break
+            b, _, _ = on(entry, device)
             for t in range(b["valid"].shape[0]):
                 m = b["valid"][t] & ~b["forced"][t]
                 if not bool(m.any()) or n >= limit:
@@ -237,6 +252,7 @@ def mlp(d: int, width: int, layers: int) -> nn.Module:
 
 def train_head(head: nn.Module, xtr, ytr, xte, yte, steps: int, device) -> float:
     head = head.to(device)
+    xtr, ytr, xte, yte = xtr.to(device), ytr.to(device), xte.to(device), yte.to(device)
     opt = torch.optim.Adam(head.parameters(), lr=1e-3)
     ce = lambda h, x, y: -(y * F.log_softmax(h(x.float()), -1)).sum(-1).mean()  # noqa: E731
     best = float("inf")
