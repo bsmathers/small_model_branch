@@ -15,17 +15,28 @@
 #   --damage-matrix                 M: every own Pokemon against every revealed opponent, both ways, as inputs
 #   --new-value-head --value-layers 3 --value-warmup 30 --warmup-lr-mult 10
 #                                   V: a new value head (3 x 512), trained alone for 30 iterations at 10x the learning
-#                                   rate (the network and the policy fixed) before the policy trains
+#                                   rate (the network, the damage projections and so the policy fixed) before the policy
+#                                   trains
+#   --filter-quantile 0.25          the policy trains on the 3/4 of decisions with the largest |advantage| (v1: the top half)
 # from selfplay/models/selfplay_v1.pt, the schedules continuing from v1's end (--start-iteration 307).
 # Settings: OUT (default /root/work/v2run), PYTHON, V2_FLAGS (replaces the recipe), EXTRA_ARGS (appended).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=${OUT:-/root/work/v2run}
 PY=${PYTHON:-python}
-V2_FLAGS=${V2_FLAGS:-"--games 4096 --turns 16 --chunk 16 --batch-chunks 512 --accum 3 --lr-scale 0.5 --adv-cap-quantile 0.95 --adv-rescale rms --start-iteration 307 --value-all --damage-matrix --new-value-head --value-layers 3 --value-warmup 30 --warmup-lr-mult 10"}
+V2_FLAGS=${V2_FLAGS:-"--games 4096 --turns 16 --chunk 16 --batch-chunks 512 --accum 3 --lr-scale 0.5 --adv-cap-quantile 0.95 --adv-rescale rms --start-iteration 307 --value-all --damage-matrix --new-value-head --value-layers 3 --value-warmup 30 --warmup-lr-mult 10 --filter-quantile 0.25"}
 say() { echo "$(date +%H:%M:%S) run_v2: $*"; }
 
 CHECK_ONLY=1 PYTHON="$PY" selfplay/run_v2_forks.sh
+# a run folder holds one recipe: refuse to resume a run started with another (e.g. an aborted earlier attempt)
+mkdir -p "$OUT"
+if [ -f "$OUT/recipe.txt" ]; then
+  [ "$(cat "$OUT/recipe.txt")" = "$V2_FLAGS" ] || { say "$OUT holds a run with another recipe ($(cat "$OUT/recipe.txt")): move it away, or set OUT=..."; exit 1; }
+elif [ -f "$OUT/latest.pt" ]; then
+  say "$OUT holds a run from before this script recorded its recipe: move it away (e.g. mv $OUT $OUT.old), or set OUT=..."; exit 1
+else
+  echo "$V2_FLAGS" > "$OUT/recipe.txt"
+fi
 [ -f "$OUT/latest.pt" ] && say "resuming from $OUT/latest.pt" || say "starting from selfplay/models/selfplay_v1.pt"
 say "recipe: $V2_FLAGS ${EXTRA_ARGS:-}"
 # shellcheck disable=SC2086

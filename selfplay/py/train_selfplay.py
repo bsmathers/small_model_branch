@@ -1162,9 +1162,13 @@ def main() -> None:
                 f.write(json.dumps({"iteration": it, "seen": state["seen"], "opponent": name, **r}) + "\n")
 
     # (the value head only: the value token is an input of every attention layer, so moving it would move the policy too)
-    value_params = {id(p) for p in model.value_head.parameters()}
-    head_params = {id(p) for p in model.new_head_parameters()}
-    value_params |= head_params  # (the value warm-up trains the new heads too)
+    head_params = {id(p) for p in model.new_head_parameters()}  # (clipped on their own)
+    # the warm-ups hold the policy fixed: they train output heads only, never anything the policy's computation reads (the
+    # shared network, the input projections of the damage matrix). The value warm-up: the value head and the new output
+    # heads; the aux warm-up: the new output heads.
+    input_params = {id(p) for p in model.input_parameters()}
+    warm_aux_params = head_params - input_params
+    value_params = {id(p) for p in model.value_head.parameters()} | warm_aux_params
     evaluating = bool(args.eval_every or args.eval_minutes)
     if evaluating and state["iteration"] == 0:
         run_eval(0)
@@ -1266,7 +1270,7 @@ def main() -> None:
                         if k not in ("clip_frac", "kl_behavior", "entropy", "n", "value_ce"):
                             aux_sums[k] = aux_sums.get(k, zero) + pst[k] / parts
                 if warm or aux_warm:  # (warm-ups: the value warm-up trains the value head and the new heads, the aux warm-up only the new heads)
-                    allowed = value_params if warm else head_params
+                    allowed = value_params if warm else warm_aux_params
                     for p in m_params:
                         if id(p) not in allowed:
                             p.grad = None

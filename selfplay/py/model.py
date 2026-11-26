@@ -274,6 +274,15 @@ class SelfPlayModel(nn.Module):
             out += list(self.value_head.parameters())
         return out
 
+    def input_parameters(self) -> list:
+        """The new parameters on the input side (they change what the network computes, so the policy too): the damage
+        matrix's projections. The warm-ups do not train them (only output heads train while the policy is held fixed)."""
+        out = []
+        for name in ("dmg_own_in", "dmg_opp_in"):
+            if hasattr(self, name):
+                out += list(getattr(self, name).parameters())
+        return out
+
     def board_tokens(self, ids: dict, floats: dict) -> torch.Tensor:
         sp, mv, st = self.species, self.moves, self.status
         own = torch.cat([
