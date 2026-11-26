@@ -242,17 +242,8 @@ and played. Verdicts:
 
 Each variant is also played against the control fork. Results go to `WORK/forks.md` (a table) and `WORK/forks.jsonl`.
 
-**Launching the fork tests on the GPU machine:** `nohup selfplay/run_v2_forks.sh --wait > /root/work/v2_forks.log 2>&1 &`.
-It does the following, stopping at the first failure:
-1. Waits for any running training (the v1 forks).
-2. Pulls the code and rebuilds the environment library.
-3. Runs `test_branch.py`.
-4. Runs a GPU smoke test: every variant for 2 iterations.
-5. Runs the fork tests: H, C, A, B, G, D_burnin, D_chunk16, into `/root/work/forks_v2/forks.md`. Each fork runs exactly as
-   many iterations as the control did (the control's iteration minus the base's, read from the two checkpoints).
-
-**The control is v1's `--value-all` flag fork** (`/root/work/selfplay/fork_valueall/latest.pt`). It was trained from the same
-v1 state with exactly the v2 shared settings, to iteration 11,300.
+**Launching the fork tests on the GPU machine:** `nohup selfplay/run_v2_forks.sh > /root/work/v2_forks.log 2>&1 &`. The
+current version is described in section 8.
 
 Every v2 fork, the control included, shares v1's final settings plus `--value-all`. That was the one clear win of the v1
 flag forks (about 950 iterations each from v1's final state, 4,000 games vs v1's final model):
@@ -264,3 +255,64 @@ flag forks (about 950 iterations each from v1's final state, 4,000 games vs v1's
 | `--filter-quantile 0.75` | 45.5% (the paper's filter hurts here: the largest advantages are mostly luck) |
 | `--value-all` | 54.7% |
 | `--lambda-value 0.65` | 51.6% |
+
+## 8. The v2 run (as of 2026-11-25)
+
+**Start:** `selfplay/models/selfplay_v1.pt` (v1's final EMA weights, `ema_10300`), at iteration 0 with a fresh optimizer; the
+schedules continue from where v1's ended (`--start-iteration 307`: magnet 0.009, the learning rate at its ceiling).
+
+**Settings:** v1's final ones (4,096 games x 16 turns, gradient accumulation 3, learning rate x0.5, advantages capped at the
+95th percentile and rescaled) plus `--value-all`. For the long run, also `--chunk 16 --batch-chunks 512`: training sequences
+of 16 decisions instead of 8, with the same decisions per batch (512 x 16 = 1,024 x 8). The 250-iteration tests keep chunk 8,
+so that every feature is compared with the same control.
+
+**The 250-iteration tests** (`selfplay/run_v2_forks.sh`: each feature alone on top of these settings, 4,000 games against
+`selfplay_v1.pt`, +-0.8; a difference of two runs is +-1.1):
+
+| Feature | vs `selfplay_v1.pt` | minus the control |
+|---|---|---|
+| control (v1 + `--value-all`) | 53.8% | |
+| D `--chunk 16` | 54.3% | +0.5 |
+| A privileged critic | 53.9% | +0.1 |
+| B dice-free advantages | 53.5% | -0.3 (half the speed) |
+| C belief heads | 53.0% | -0.8 |
+| D burn-in | 52.7% | -1.1 |
+| G lookahead targets | 52.2% | -1.6 (entropy up 10%) |
+| H opponent-action head | 51.8% | -2.0 |
+| K cumulant heads | pending | |
+| M damage matrix | pending | |
+| V bigger value head | pending | |
+
+None differs from the control by two standard errors. H, C, G, B and burn-in are dropped; A is undecided; `--chunk 16` is
+in (decided 2026-11-25: longer sequences for the recurrent memory, which the v1 ablations showed is under-used).
+
+**New in v2:**
+- **M, the damage matrix** (`--damage-matrix`): for every pair of a living own Pokemon and a living revealed opponent, the
+  damage of each of the 4 moves both ways, as a fraction of the defender's max HP (at most 1): 288 more inputs, read by the
+  Pokemon tokens (row i for own Pokemon i, column j for opponent j; zero-initialized projections, so v1 starts unchanged).
+  - The formula is Gen 1's (`rnative.gen1Damage`), at the top of the damage roll and without critical hits. It covers battle
+    stats with boosts, burn and paralysis, Reflect and Light Screen, the /4 scaling of stats of 256 or more, Explosion,
+    STAB, per-type effectiveness with its rounding and immunities. It also covers the fixed-damage, OHKO (speed),
+    Dream Eater (sleep) and multi-hit moves.
+  - Stats: own Pokemon use their true stats, and the active its exact battle stats. Opponents use generic stats (DVs 15,
+    maximum stat experience) with the active's boosts, burn and paralysis. In Gen 1 a Pokemon switching in has none of
+    these drops.
+  - Checked: equal to Showdown's gen1 damage on 6,000 random cases (`selfplay/py/testdata`; 20,000 more checked once); the
+    environment's hidden-information check covers the matrix.
+- **K, cumulant heads** (`--cumulant-weight`): from the value token, not detached. They predict the discounted sums of HP
+  lost, faints and statuses gained on each side, at discounts 0.7 and 0.95. They use public quantities only.
+- **V, a bigger value head** (`--value-branch`): v1's head (`LayerNorm -> 256 -> 3`) plus a residual branch,
+  `value = v1_head(x) + branch(x)` with `branch = LayerNorm -> 512 -> GELU -> 512 -> GELU -> 3` on the value token. The
+  branch's last layer starts at zero, so v1's values (and with them the advantages) are unchanged at the start, and no value
+  warm-up is needed; +0.4M parameters. Rationale: `--value-all` was the only clear win in both rounds of tests, so the
+  value's quality looks like the bottleneck. Checked (`test_value_branch.py`): outputs identical to v1 from v1's weights;
+  trained alone on frozen v1 features it lowers the held-out value loss.
+- **The super pool** (`selfplay/teams/superpool`, 925 teams): the environment mixes two pools (`--teams-a`, `--teams-b`,
+  half the games from each); how to add it is open.
+
+**Safety:** `run_v2_forks.sh` runs the environment's hidden-information check (input and damage matrix: 0 changed
+observations allowed), its control (a public change must show in at least 90% of observations) and its determinism check,
+on every team pool, then `test_branch.py` and `test_damage.py`, before any training.
+
+**Open before the long run:** the K, M and V results; A; the
+team pools; a launch script for the long run (`run_v2_forks.sh` only runs the 250-iteration tests).

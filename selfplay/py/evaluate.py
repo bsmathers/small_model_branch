@@ -96,7 +96,7 @@ class PolicyValuePlayer:
 
     def __call__(self, o: dict, rows: torch.Tensor, h: torch.Tensor, amp: bool):
         ids = {k: v.long() for k, v in _split(o["ids"][rows], _ID_LAYOUT).items()}
-        floats = _split(o["floats"][rows].float(), _FLOAT_LAYOUT)
+        floats = _split(o["floats"][rows, :175].float(), _FLOAT_LAYOUT)  # (the board floats; not the damage matrix after them)
         with torch.autocast(o["floats"].device.type, dtype=torch.bfloat16, enabled=amp):
             tokens = self.model.observation_tokens(ids, floats)
             logits, _, h_new = self.model.step(tokens[:, 0], h)

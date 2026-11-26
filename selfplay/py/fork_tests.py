@@ -47,6 +47,8 @@ VARIANTS = {
     "D_burnin": "--burn-in 8",
     "D_chunk16": "--chunk 16 --batch-chunks 512",
     "K_cumulants": "--cumulant-weight 0.5 --aux-warmup 10",
+    "M_damage": "--damage-matrix",
+    "V_valuebranch": "--value-branch",
     # E: flags
     "E_lr1": "--lr-scale 1",
     "E_filter75": "--filter-quantile 0.75",

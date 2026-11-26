@@ -57,6 +57,7 @@ def _load(path: Path) -> ctypes.CDLL:
     lib.pkrl_set_paired.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     lib.pkrl_branch.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 5 + [ctypes.POINTER(_Buffers)]
     lib.pkrl_branch.restype = ctypes.c_int32
+    lib.pkrl_damage.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
     return lib
 
 
@@ -140,6 +141,13 @@ class Env:
         if on and self.n_games % 2:
             raise ValueError("paired games need an even number of games")
         self.lib.pkrl_set_paired(self.handle, 1 if on else 0)
+
+    def damage(self, specs: torch.Tensor) -> torch.Tensor:
+        """The damage formula of the damage matrix (env.zig pkrl_damage, for tests): specs [n, 24] int32 -> HP points [n]."""
+        specs = specs.to(torch.int32).contiguous()
+        out = torch.zeros(specs.shape[0], dtype=torch.float64)
+        self.lib.pkrl_damage(self.handle, specs.shape[0], specs.data_ptr(), out.data_ptr())
+        return out
 
     def pool_sizes(self) -> tuple[int, int]:
         out = (ctypes.c_uint32 * 2)()

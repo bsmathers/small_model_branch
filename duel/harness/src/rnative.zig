@@ -222,12 +222,18 @@ fn typeSet(tables: *const Tables, t: pkmn.gen1.Types) TypeSet {
     return out;
 }
 
+/// (repo copy, self-play) A species' types, as the tables index them.
+pub fn speciesTypes(tables: *const Tables, sp: Species) TypeSet {
+    return typeSet(tables, Species.get(sp).types);
+}
+
 pub const MoveSlot = struct { id: Move = .None, pp: i64 = 0, max_pp: i64 = 0 };
 
 pub const OwnMon = struct {
     species: Species = .None,
     hp: u16 = 0,
     maxhp: u16 = 0,
+    stats: [4]u16 = @splat(0), // (repo copy, self-play damage matrix) the stored atk, def, spe, spc
     status: Status = .nostatus,
     types: TypeSet = .{},
     moves: [4]MoveSlot = @splat(.{}),
@@ -260,6 +266,7 @@ pub const Snap = struct {
     last_damage: u16 = 0,
     party: [6]OwnMon = @splat(.{}),
     n_party: u8 = 0,
+    active_stats: [4]u16 = @splat(0), // (repo copy) the own active's battle stats (boosts, burn and paralysis applied)
     boosts: Boosts = .{},
     pv: PvList = .{},
     last_move: Move = .None, // (.None is "none")
@@ -350,7 +357,7 @@ pub fn snapInto(out: *Snap, tables: *const Tables, battle: *const Battle, result
     for (order) |slot| {
         const mon = own.pokemon[slot];
         if (mon.species == .None) continue;
-        var m = OwnMon{ .species = mon.species, .hp = mon.hp, .maxhp = mon.stats.hp, .status = snapStatus(mon.status, mon.hp), .types = typeSet(tables, mon.types) };
+        var m = OwnMon{ .species = mon.species, .hp = mon.hp, .maxhp = mon.stats.hp, .status = snapStatus(mon.status, mon.hp), .types = typeSet(tables, mon.types), .stats = .{ mon.stats.atk, mon.stats.def, mon.stats.spe, mon.stats.spc } };
         for (mon.moves) |mv| {
             if (mv.id == .None) continue;
             m.moves[m.nmoves] = .{ .id = mv.id, .pp = mv.pp, .max_pp = maxPp(mv.id) };
@@ -360,6 +367,7 @@ pub fn snapInto(out: *Snap, tables: *const Tables, battle: *const Battle, result
         s.n_party += 1;
     }
     s.boosts = .{ .atk = own.active.boosts.atk, .def = own.active.boosts.def, .spc = own.active.boosts.spc, .spe = own.active.boosts.spe };
+    s.active_stats = .{ own.active.stats.atk, own.active.stats.def, own.active.stats.spe, own.active.stats.spc };
     s.pv = publicVolatiles(own.active.volatiles);
     s.last_move = lastMove(own.last_used_move);
     const foe_mon = foe.pokemon[foe_active];
@@ -431,6 +439,7 @@ pub const UMon = struct {
     spa: i64 = 0,
     spd: i64 = 0,
     effect: ?Eff = null,
+    true_stats: ?[5]f64 = null, // (repo copy) own Pokemon: max HP and the stored atk, def, spe, spc
 
     fn alive(self: *const UMon) bool {
         return self.hp_pct > 0 and self.status != .fnt;
@@ -458,6 +467,7 @@ fn uMoves(out: *UMon, moves: []const MoveSlot) void {
 /// percentage (the active also carries the side's boosts).
 fn ownUMon(m: *const OwnMon, boosts: ?Boosts) UMon {
     var u = UMon{ .species = m.species, .status = m.status, .types = m.types };
+    u.true_stats = .{ @floatFromInt(m.maxhp), @floatFromInt(m.stats[0]), @floatFromInt(m.stats[1]), @floatFromInt(m.stats[2]), @floatFromInt(m.stats[3]) };
     u.hp_pct = @max(0.0, @min(1.0, @as(f64, @floatFromInt(showdownPct(m.hp, m.maxhp))) / 100.0));
     if (u.hp_pct <= 0) u.status = .fnt;
     uMoves(&u, m.moves[0..m.nmoves]);
@@ -1023,7 +1033,169 @@ fn encode(tables: *const Tables, snap: *const Snap, own_active_state: *const UMo
 /// (negative without one). False for a wait state (no decision: the node is complete). Exactly Native.begin.
 pub fn observe(tables: *Tables, parent: ?*const Node, sent: Option, snap: *const Snap, out: *Node, slots: *[pkmn.CHOICES_SIZE]f32, input: *rmodel.Input) !bool {
     const nat = Native{ .model = undefined, .tables = tables };
-    return nat.begin(parent, sent, snap, out, slots, input);
+    return nat.begin(parent, sent, snap, out, slots, input, null);
+}
+
+/// (repo copy, self-play) observe, and at a decision also the damage matrix (damageMatrix): the same node and input.
+pub fn observeDamage(tables: *Tables, parent: ?*const Node, sent: Option, snap: *const Snap, out: *Node, slots: *[pkmn.CHOICES_SIZE]f32, input: *rmodel.Input, damage: *[DAMAGE_W]f32) !bool {
+    const nat = Native{ .model = undefined, .tables = tables };
+    return nat.begin(parent, sent, snap, out, slots, input, damage);
+}
+
+/// (repo copy, self-play) A Pokemon in a damage estimate: its max HP and its stats in battle.
+pub const Fighter = struct {
+    u: *const UMon,
+    hp: f64,
+    atk: f64,
+    def: f64,
+    spe: f64,
+    spc: f64,
+    reflect: bool = false,
+    lightscreen: bool = false,
+};
+
+/// Gen 1's stat after a boost (Showdown's gen1 boost: the stored stat times 1, 1.5, ... 4 or 66/100 ... 25/100, floored,
+/// at least 1, at most 999 when raised).
+fn boostedStat(stat: f64, boost0: i64) f64 {
+    const b = @max(-6, @min(6, boost0));
+    const up = [7]f64{ 1, 1.5, 2, 2.5, 3, 3.5, 4 };
+    const down = [7]f64{ 100, 66, 50, 40, 33, 28, 25 };
+    var x = if (b >= 0) @floor(stat * up[@intCast(b)]) else @floor(stat * (down[@intCast(-b)] / 100.0));
+    x = @max(1.0, x);
+    if (b > 0) x = @min(999.0, x);
+    return x;
+}
+
+/// A Pokemon whose battle stats are estimated from `stats` (max HP, atk, def, spe, spc): its boosts (UMon), then the burn
+/// (Attack halved) and paralysis (Speed quartered) drops when `active` (in Gen 1 a Pokemon switching in has neither).
+pub fn estimatedFighter(u: *const UMon, stats: [5]f64, in_battle: bool, reflect: bool, lightscreen: bool) Fighter {
+    var f = Fighter{ .u = u, .hp = stats[0], .atk = stats[1], .def = stats[2], .spe = stats[3], .spc = stats[4], .reflect = reflect, .lightscreen = lightscreen };
+    if (in_battle) {
+        f.atk = boostedStat(f.atk, u.atk);
+        f.def = boostedStat(f.def, u.def);
+        f.spe = boostedStat(f.spe, u.spe);
+        f.spc = boostedStat(f.spc, u.spa);
+        if (u.status == .brn) f.atk = @max(1.0, @floor(f.atk / 2.0));
+        if (u.status == .par) f.spe = @max(1.0, @floor(f.spe / 4.0));
+    }
+    return f;
+}
+
+const TWO_HITS = [_]Move{ .DoubleKick, .Bonemerang, .Twineedle };
+const MULTI_HITS = [_]Move{ .DoubleSlap, .CometPunch, .FuryAttack, .PinMissile, .SpikeCannon, .Barrage, .FurySwipes };
+
+/// (repo copy, self-play) Gen 1's damage of `m` from `a` to `d` at the top of the damage roll, without a critical hit, as
+/// Showdown's gen1 getDamage computes it: battle stats, Reflect / Light Screen doubling the defense, the /4 scaling of stats
+/// of 256 or more (with its roll-over), Explosion halving the defense, STAB, type effectiveness per type with its rounding,
+/// immunities (not for the moves that ignore them). Fixed damage: Seismic Toss and Night Shade 100, Sonic Boom 20, Dragon
+/// Rage 40, Psywave at most 149, Super Fang half the current HP; OHKO moves the defender's HP, 0 when the defender is faster;
+/// Dream Eater 0 unless the defender sleeps; Counter and Bide 0 (see damageMatrix). Multi-hit moves: per hit times 2 (Double
+/// Kick, Bonemerang, Twineedle) or times 3 (the 2-5 hit moves: their mean). In HP points.
+pub fn gen1Damage(tables: *const Tables, a: Fighter, d: Fighter, m: Move) f64 {
+    const mtype = tables.move_type[@intFromEnum(m)];
+    const ignores = m == .SeismicToss or m == .NightShade or m == .SonicBoom or m == .SuperFang;
+    if (!ignores) {
+        for (d.u.types.items[0..d.u.types.len]) |t| if (tables.effectiveness(mtype, t) == 0) return 0.0;
+    }
+    switch (m) {
+        .SeismicToss, .NightShade => return 100,
+        .SonicBoom => return 20,
+        .DragonRage => return 40,
+        .Psywave => return 149,
+        .SuperFang => return @max(1.0, @floor(@round(d.u.hp_pct * d.hp) / 2.0)),
+        .Fissure, .Guillotine, .HornDrill => return if (d.spe > a.spe) 0.0 else d.hp,
+        .Counter, .Bide => return 0.0,
+        .DreamEater => if (d.u.status != .slp) return 0.0,
+        else => {},
+    }
+    const power: i64 = tables.move_power[@intFromEnum(m)];
+    if (power <= 0) return 0.0;
+    const physical = isPhysical(tables, mtype);
+    var atk: i64 = @intFromFloat(if (physical) a.atk else a.spc);
+    var dfn: i64 = @intFromFloat(if (physical) d.def else d.spc);
+    if ((physical and d.reflect) or (!physical and d.lightscreen)) dfn *= 2;
+    if (atk >= 256 or dfn >= 256) {
+        atk = @max(1, @mod(@divFloor(atk, 4), 256));
+        dfn = @mod(@divFloor(dfn, 4), 256);
+        if (dfn == 0) dfn = 1;
+    }
+    if (physical and (m == .Explosion or m == .SelfDestruct)) dfn = @max(1, @divFloor(dfn, 2));
+    var damage: i64 = @divFloor(42 * power * atk, @max(1, dfn));
+    damage = @min(997, @divFloor(damage, 50)) + 2;
+    if (a.u.types.has(mtype)) damage += @divFloor(damage, 2);
+    for (d.u.types.items[0..d.u.types.len]) |t| {
+        const e = tables.effectiveness(mtype, t);
+        if (e > 1.0) damage = @divFloor(damage * 20, 10);
+        if (e > 0.0 and e < 1.0) damage = @divFloor(damage * 5, 10);
+    }
+    if (damage == 0) return 0.0;
+    var hits: i64 = 1;
+    for (TWO_HITS) |x| if (x == m) {
+        hits = 2;
+    };
+    for (MULTI_HITS) |x| if (x == m) {
+        hits = 3;
+    };
+    return @floatFromInt(damage * hits);
+}
+
+/// The damage matrix's width: [own Pokemon i][revealed opponent j][8] (model orders: own as the input's own slots, the
+/// opponents as its opp slots).
+pub const DAMAGE_W = 6 * 6 * 8;
+
+/// (repo copy, self-play) For every pair of a living own Pokemon i and a living revealed opponent j: [i][j][0..4] the damage
+/// of i's moves (in the input's move order) to j, [i][j][4..8] of j's revealed moves to i, as a fraction of the defender's
+/// max HP (gen1Damage; at most 1); 0 where there is no move or Pokemon. Own Pokemon: their true stats (the active: its
+/// battle stats, exactly); opponents: generic stats (DVs 15, maximum stat experience) with the active's boosts, burn and
+/// paralysis. Reflect and Light Screen: the actives' (Gen 1 screens belong to the Pokemon). Counter only between the two
+/// actives (the board's estimate: it depends on the last damage dealt). Public information only.
+fn damageMatrix(tables: *const Tables, snap: *const Snap, ordered: []const UMon, revealed_in: []const UMon, opp_active: Species, ex: *const Extras, out: *[DAMAGE_W]f32) void {
+    @memset(out, 0);
+    var revealed: [6]UMon = undefined;
+    @memcpy(revealed[0..revealed_in.len], revealed_in);
+    for (revealed[0..revealed_in.len]) |*p| {
+        sortMoves(tables, p);
+        if (p.types.len == 0 and p.species != .None) p.types = typeSet(tables, Species.get(p.species).types);
+    }
+    sortBySpecies(tables, revealed[0..revealed_in.len]);
+    var own: [6]Fighter = undefined;
+    for (ordered, 0..) |*a, i| {
+        const ts = a.true_stats orelse blk: {
+            const g = statsOf(tables, a.species) orelse continue;
+            break :blk [5]f64{ g.hp, g.atk, g.def, g.spe, g.spa };
+        };
+        own[i] = .{ .u = a, .hp = ts[0], .atk = ts[1], .def = ts[2], .spe = ts[3], .spc = ts[4] };
+        if (i == 0) {
+            const st = snap.active_stats;
+            own[i].atk = @floatFromInt(st[0]);
+            own[i].def = @floatFromInt(st[1]);
+            own[i].spe = @floatFromInt(st[2]);
+            own[i].spc = @floatFromInt(st[3]);
+            own[i].reflect = ex.effects[0].has(.reflect);
+            own[i].lightscreen = ex.effects[0].has(.lightscreen);
+        }
+    }
+    for (revealed[0..revealed_in.len], 0..) |*d, j| {
+        if (!d.alive()) continue;
+        const g = statsOf(tables, d.species) orelse continue;
+        const is_active = d.species == opp_active;
+        const opp = estimatedFighter(d, .{ g.hp, g.atk, g.def, g.spe, g.spa }, is_active, is_active and ex.effects[1].has(.reflect), is_active and ex.effects[1].has(.lightscreen));
+        for (ordered, 0..) |*a, i| {
+            if (!a.alive() or a.species == .None) continue;
+            if (statsOf(tables, a.species) == null and a.true_stats == null) continue;
+            const mine = own[i];
+            const both_active = i == 0 and is_active;
+            const cell = out[(i * 6 + j) * 8 ..][0..8];
+            for (a.moves[0..@min(a.nmoves, 4)], 0..) |m, k| {
+                const dmg = if (m.id == .Counter) (if (both_active) counterFraction(tables, 0, ex, mine.hp, opp.hp) * opp.hp else 0.0) else gen1Damage(tables, mine, opp, m.id);
+                cell[k] = @floatCast(@min(1.0, dmg / @max(1.0, opp.hp)));
+            }
+            for (d.moves[0..@min(d.nmoves, 4)], 0..) |m, k| {
+                const dmg = if (m.id == .Counter) (if (both_active) counterFraction(tables, 1, ex, mine.hp, opp.hp) * mine.hp else 0.0) else gen1Damage(tables, opp, mine, m.id);
+                cell[4 + k] = @floatCast(@min(1.0, dmg / @max(1.0, mine.hp)));
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- one node
@@ -1042,7 +1214,7 @@ pub const Native = struct {
     /// (recurrent_search_server.Server.step). `logits[i]` is legal option i's logit (UNMAPPED without a policy slot).
     pub fn step(self: *const Native, parent: ?*const Node, sent: Option, snap: *const Snap, out: *Node, logits: *[pkmn.CHOICES_SIZE]f32, input_out: ?*rmodel.Input) !void {
         var input: rmodel.Input = undefined;
-        if (!try self.begin(parent, sent, snap, out, logits, &input)) return;
+        if (!try self.begin(parent, sent, snap, out, logits, &input, null)) return;
         if (input_out) |io| io.* = input;
         var h2: [rmodel.D]f32 = undefined;
         var slot_logits: [rmodel.ACTIONS]f32 = undefined;
@@ -1058,7 +1230,7 @@ pub const Native = struct {
         const which = try allocator.alloc(usize, n);
         var m: usize = 0;
         for (0..n) |i| {
-            if (try self.begin(parents[i], sents[i], &outs[i].snap, outs[i], &logits[i], &inputs[m])) {
+            if (try self.begin(parents[i], sents[i], &outs[i].snap, outs[i], &logits[i], &inputs[m], null)) {
                 which[m] = i;
                 m += 1;
             }
@@ -1076,7 +1248,7 @@ pub const Native = struct {
 
     /// Everything of a step before the model: the child's memory and its model input. False for a wait state (then the node and
     /// its logits are complete).
-    fn begin(self: *const Native, parent: ?*const Node, sent: Option, snap: *const Snap, out: *Node, logits: *[pkmn.CHOICES_SIZE]f32, input: *rmodel.Input) !bool {
+    fn begin(self: *const Native, parent: ?*const Node, sent: Option, snap: *const Snap, out: *Node, logits: *[pkmn.CHOICES_SIZE]f32, input: *rmodel.Input, damage: ?*[DAMAGE_W]f32) !bool {
         // (out.snap is the snapshot: the caller writes it there; everything else of the node starts fresh)
         if (snap != &out.snap) out.snap = snap.*;
         out.game = .{};
@@ -1094,7 +1266,7 @@ pub const Native = struct {
                 out.game.acts = .{ null, null };
             }
         }
-        const decision = try self.prepare(&out.game, snap, input, &out.own, &out.opp, logits);
+        const decision = try self.prepare(&out.game, snap, input, &out.own, &out.opp, logits, damage);
         out.decision = decision;
         _ = positions.fetchAdd(1, .monotonic);
         if (decision) _ = model_steps.fetchAdd(1, .monotonic);
@@ -1121,7 +1293,7 @@ pub const Native = struct {
     }
 
     /// recurrent_policy_server.prepare (and legal_slots: `slots[i]` gets legal option i's policy slot, or -1)
-    fn prepare(self: *const Native, g: *Game, snap: *const Snap, x: *rmodel.Input, own_out: *UMon, opp_out: *UMon, slots: *[pkmn.CHOICES_SIZE]f32) !bool {
+    fn prepare(self: *const Native, g: *Game, snap: *const Snap, x: *rmodel.Input, own_out: *UMon, opp_out: *UMon, slots: *[pkmn.CHOICES_SIZE]f32, damage: ?*[DAMAGE_W]f32) !bool {
         const t = self.tables;
         // note_actions
         for (0..2) |side| {
@@ -1210,6 +1382,7 @@ pub const Native = struct {
         g.decisions += 1;
         var ordered: [6]UMon = undefined;
         const n_own = try encode(t, snap, &own, &opp, party[0..snap.n_party], revealed[0..snap.n_revealed], &g.last, g.decisions, &ex, x, &ordered);
+        if (damage) |dm| damageMatrix(t, snap, ordered[0..n_own], revealed[0..snap.n_revealed], opp.species, &ex, dm);
         own_out.* = own;
         opp_out.* = opp;
         // legal_slots: each option's policy slot

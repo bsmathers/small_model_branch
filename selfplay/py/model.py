@@ -19,6 +19,12 @@ optimizer state lines up with the first parameters):
                   move set (multi-label, that Pokemon's token)
     critic        a privileged value head for training only: the value token's output (detached) plus the opponent's true
                   team and its action this turn; its own embeddings. Never used in play
+    damage_matrix the environment's damage matrix (every own Pokemon against every revealed opponent, both ways: the
+                  active-vs-active estimate of the field floats, for every pair) as 48 more inputs of each Pokemon's token: an own
+                  Pokemon's row (its 4 moves against each opponent, each opponent's revealed moves against it), an opponent's
+                  column likewise; zero-initialized projections, so a v1 model starts unchanged
+    value_branch  a bigger value head: value = v1's head(x) + branch(x), branch = LayerNorm -> 512 -> GELU -> 512 -> GELU -> 3
+                  on the value token, its last layer zero-initialized (a v1 model's values are unchanged at the start)
     cumulants     Ataraxos's "expected cumulants" (general value functions): from the value token (not detached: they shape the
                   network), the discounted sums of 6 per-decision quantities of the board the player sees (board_quantities:
                   HP lost, faints and statuses gained, each side) at 2 discounts (CUM_GAMMAS), standardized
@@ -34,7 +40,8 @@ import torch.nn.functional as F
 
 # the environment's row layout (env.zig `flatten`: rmodel.Input order)
 ID_SPLITS = (("own_species", 6), ("own_status", 6), ("own_moves", 24), ("opp_species", 6), ("opp_status", 6), ("opp_moves", 24), ("last", 6))
-FLOAT_SPLITS = (("own", 60), ("opp", 42), ("last", 34), ("field", 39))
+FLOAT_SPLITS = (("own", 60), ("opp", 42), ("last", 34), ("field", 39), ("damage", 288))
+BOARD_FLOATS = 175  # (the 1.3M model's board floats; then the environment's damage matrix, env.zig damageMatrix)
 N_EVENT_FIELDS = 12
 MAX_EVENTS = 32
 # event fields (events.zig F): which embedding table each uses
@@ -59,6 +66,8 @@ class Config:
     belief_heads: bool = False
     critic: bool = False
     cumulants: bool = False
+    damage_matrix: bool = False
+    value_branch: bool = False
 
     @property
     def n_oppact(self) -> int:
@@ -240,11 +249,21 @@ class SelfPlayModel(nn.Module):
             self.critic = PrivCritic(cfg)
         if cfg.cumulants:
             self.cumulant = CumulantHead(d)
+        if cfg.value_branch:
+            self.value_branch = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 512), nn.GELU(), nn.Linear(512, 3))
+            nn.init.zeros_(self.value_branch[-1].weight)
+            nn.init.zeros_(self.value_branch[-1].bias)
+        if cfg.damage_matrix:
+            self.dmg_own_in = nn.Linear(48, d)
+            self.dmg_opp_in = nn.Linear(48, d)
+            for lin in (self.dmg_own_in, self.dmg_opp_in):
+                nn.init.zeros_(lin.weight)
+                nn.init.zeros_(lin.bias)
 
     def new_head_parameters(self) -> list:
         """The v2 heads' parameters (absent from v1 checkpoints)."""
         out = []
-        for name in ("oppact", "belief_species", "belief_moves", "critic", "cumulant"):
+        for name in ("oppact", "belief_species", "belief_moves", "critic", "cumulant", "dmg_own_in", "dmg_opp_in", "value_branch"):
             if hasattr(self, name):
                 out += list(getattr(self, name).parameters())
         return out
@@ -259,7 +278,12 @@ class SelfPlayModel(nn.Module):
             floats["opp"][..., 0:1], sp(ids["opp_species"]), floats["opp"][..., 1:2], st(ids["opp_status"]), floats["opp"][..., 2:3],
             floats["opp"][..., 3:7], mv(ids["opp_moves"]).flatten(-2),
         ], dim=-1)
-        return torch.cat([self.own_in(own), self.opp_in(opp), self.field_in(floats["field"])[..., None, :]], dim=-2)  # [B, 13, d]
+        own_t, opp_t = self.own_in(own), self.opp_in(opp)
+        if self.cfg.damage_matrix:
+            dm = floats["damage"].unflatten(-1, (6, 6, 8))  # [B, own i, opp j, (i's moves vs j, j's moves vs i)]
+            own_t = own_t + self.dmg_own_in(dm.flatten(-2))  # (row i: per opponent j, 8 values)
+            opp_t = opp_t + self.dmg_opp_in(dm.transpose(-3, -2).flatten(-2))  # (column j: per own i, 8 values)
+        return torch.cat([own_t, opp_t, self.field_in(floats["field"])[..., None, :]], dim=-2)  # [B, 13, d]
 
     def step(self, ids: torch.Tensor, floats: torch.Tensor, events: torch.Tensor, n_events: torch.Tensor, legal: torch.Tensor,
              h_prev: torch.Tensor, features: bool = False):
@@ -278,6 +302,8 @@ class SelfPlayModel(nn.Module):
         if self.value_trunk_scale != 1.0:
             vx = vx * self.value_trunk_scale + vx.detach() * (1.0 - self.value_trunk_scale)
         value = self.value_head(vx)
+        if self.cfg.value_branch:
+            value = value + self.value_branch(vx)
         # pointer head: moves 0-3 (the active Pokemon, own token 0), switches 4-8 (own tokens 1-5)
         active = x[:, 2]
         move_in = torch.cat([self.moves(i["own_moves"][:, 0]), f["own"][:, 0, 6:10, None], active[:, None].expand(-1, 4, -1)], dim=-1)

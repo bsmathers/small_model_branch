@@ -4,7 +4,9 @@
 //!
 //! Rows: game g's player p is row 2g + p. A row is valid when that player has a decision this step; then it holds
 //!   ids, floats   the board input (the 1.3M model's rmodel.Input, flattened: the native feature code rnative.zig, exact
-//!                 against the Python pipeline; the "last" fields are present but the new model does not read them)
+//!                 against the Python pipeline; the "last" fields are present but the new model does not read them), then in
+//!                 floats[BOARD_FLOATS..] the damage matrix (rnative.damageMatrix: every own Pokemon against every revealed
+//!                 opponent, both ways; public information)
 //!   events        the log since the player's previous decision (events.zig rows, at most MAX_EVENTS, the latest kept)
 //!   legal         a mask over the 9 policy slots: 0-3 the active Pokemon's moves sorted by name, 4-8 the reserves sorted by
 //!                 species (the order of the board's own Pokemon), the pointer head's options
@@ -50,9 +52,11 @@ const LOG_BYTES = 4096;
 // ---------------------------------------------------------------- the board input, flattened
 
 pub const IDS = 6 + 6 + 24 + 6 + 6 + 24 + 6;
-pub const FLOATS = 6 * 10 + 6 * 7 + @typeInfo(@FieldType(rmodel.Input, "last")).array.len + @typeInfo(@FieldType(rmodel.Input, "field")).array.len;
+pub const BOARD_FLOATS = 6 * 10 + 6 * 7 + @typeInfo(@FieldType(rmodel.Input, "last")).array.len + @typeInfo(@FieldType(rmodel.Input, "field")).array.len;
+pub const DAMAGE_W = rnative.DAMAGE_W;
+pub const FLOATS = BOARD_FLOATS + DAMAGE_W;
 
-fn flatten(x: *const rmodel.Input, ids: []i16, floats: []f32) void {
+fn flatten(x: *const rmodel.Input, damage: *const [DAMAGE_W]f32, ids: []i16, floats: []f32) void {
     var i: usize = 0;
     for (x.own_species) |v| put(ids, &i, v);
     for (x.own_status) |v| put(ids, &i, v);
@@ -79,7 +83,8 @@ fn flatten(x: *const rmodel.Input, ids: []i16, floats: []f32) void {
         floats[j] = v;
         j += 1;
     }
-    std.debug.assert(j == FLOATS);
+    std.debug.assert(j == BOARD_FLOATS);
+    @memcpy(floats[BOARD_FLOATS..][0..DAMAGE_W], damage);
 }
 
 fn put(ids: []i16, i: *usize, v: u32) void {
@@ -450,7 +455,8 @@ fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [
     pl.last = last;
     var slots: [pkmn.CHOICES_SIZE]f32 = undefined;
     var input: rmodel.Input = .{};
-    const decision = try rnative.observe(env.tables, parent, sent[p], &node.snap, node, &slots, &input);
+    var damage: [DAMAGE_W]f32 = @splat(0);
+    const decision = try rnative.observeDamage(env.tables, parent, sent[p], &node.snap, node, &slots, &input, &damage);
     pl.current = slot;
     if (!decision) return;
     pl.anchor = slot;
@@ -477,7 +483,7 @@ fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [
     bufs.forced[r] = @intFromBool(pl.forced);
     bufs.first[r] = @intFromBool(pl.first);
     pl.first = false;
-    flatten(&input, bufs.ids[r * IDS ..][0..IDS], bufs.floats[r * FLOATS ..][0..FLOATS]);
+    flatten(&input, &damage, bufs.ids[r * IDS ..][0..IDS], bufs.floats[r * FLOATS ..][0..FLOATS]);
     const ev = bufs.events[r * MAX_EVENTS * events.FIELDS ..][0 .. MAX_EVENTS * events.FIELDS];
     @memset(ev, 0);
     for (pl.pending[0..pl.n_pending], 0..) |row, k| @memcpy(ev[k * events.FIELDS ..][0..events.FIELDS], &row);
@@ -599,13 +605,47 @@ fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8
     try observePlayer(job, &game, p, last, sent, i);
 }
 
+// ---------------------------------------------------------------- the damage formula, for tests
+
+/// rnative.gen1Damage for n cases (tests: against Showdown's gen1 getDamage). Case k: specs[24k ..] = attacker species,
+/// defender species, move (engine numbers), the attacker's max HP, atk, def, spe, spc, the defender's, the attacker's atk,
+/// spc and spe boosts, the defender's def, spc and spe boosts, the attacker's and the defender's status (rnative.Status:
+/// 0 none, 1 sleep, 2 burn, 4 paralysis), the defender's Reflect and Light Screen, its current HP. Both are active: boosts,
+/// then the burn and paralysis drops. out[k]: the damage in HP points.
+pub export fn pkrl_damage(env: *Env, n: u32, specs: [*]const i32, out: [*]f64) void {
+    for (0..n) |k| {
+        const c = specs[k * 24 ..][0..24];
+        var ua = rnative.UMon{ .species = @enumFromInt(c[0]), .status = @enumFromInt(@as(u8, @intCast(c[19]))), .hp_pct = 1 };
+        var ud = rnative.UMon{ .species = @enumFromInt(c[1]), .status = @enumFromInt(@as(u8, @intCast(c[20]))) };
+        ua.types = rnative.speciesTypes(env.tables, ua.species);
+        ud.types = rnative.speciesTypes(env.tables, ud.species);
+        ua.atk = c[13];
+        ua.spa = c[14];
+        ua.spd = c[14];
+        ua.spe = c[15];
+        ud.def = c[16];
+        ud.spa = c[17];
+        ud.spd = c[17];
+        ud.spe = c[18];
+        ud.hp_pct = @as(f64, @floatFromInt(c[23])) / @as(f64, @floatFromInt(@max(1, c[8])));
+        const fs = struct {
+            fn of(x: []const i32) [5]f64 {
+                return .{ @floatFromInt(x[0]), @floatFromInt(x[1]), @floatFromInt(x[2]), @floatFromInt(x[3]), @floatFromInt(x[4]) };
+            }
+        };
+        const fa = rnative.estimatedFighter(&ua, fs.of(c[3..8]), true, false, false);
+        const fd = rnative.estimatedFighter(&ud, fs.of(c[8..13]), true, c[21] != 0, c[22] != 0);
+        out[k] = rnative.gen1Damage(env.tables, fa, fd, @enumFromInt(@as(u8, @intCast(c[2]))));
+    }
+}
+
 // ---------------------------------------------------------------- checks
 
 /// Whether game `g`'s current observation for player `p` is unchanged when what `p` cannot know about the opponent changes:
 /// the opponent's unseen Pokemon (species, moves), its seen Pokemon's exact HP within the same public percentage, their stats,
 /// the moves the observer has not seen and their PP, the active's Substitute HP and a sleep counter. Recomputes the
-/// observation twice from the same parent node (the true battle and the altered one) and compares the model input and the
-/// legal slots. True when there is nothing to check (no decision row).
+/// observation twice from the same parent node (the true battle and the altered one) and compares the model input, the
+/// damage matrix and the legal slots. True when there is nothing to check (no decision row).
 pub fn hiddenInfoCheck(env: *Env, g: usize, p: usize, r: std.Random, control: bool) !bool {
     const game = &env.games[g];
     const pl = &game.players[p];
@@ -656,9 +696,12 @@ pub fn hiddenInfoCheck(env: *Env, g: usize, p: usize, r: std.Random, control: bo
     var xb: rmodel.Input = .{};
     rnative.snapInto(&a.snap, env.tables, &game.battle, game.result, k, p, pl.last);
     rnative.snapInto(&b.snap, env.tables, &altered, game.result, k, p, pl.last);
-    const da = try rnative.observe(env.tables, parent, pl.sent, &a.snap, &a, &sa, &xa);
-    const db = try rnative.observe(env.tables, parent, pl.sent, &b.snap, &b, &sb, &xb);
+    var ma: [DAMAGE_W]f32 = @splat(0);
+    var mb: [DAMAGE_W]f32 = @splat(0);
+    const da = try rnative.observeDamage(env.tables, parent, pl.sent, &a.snap, &a, &sa, &xa, &ma);
+    const db = try rnative.observeDamage(env.tables, parent, pl.sent, &b.snap, &b, &sb, &xb, &mb);
     if (da != db or a.snap.n_legal != b.snap.n_legal) return false;
     if (!std.mem.eql(u8, std.mem.asBytes(&xa), std.mem.asBytes(&xb))) return false;
+    if (!std.mem.eql(u8, std.mem.asBytes(&ma), std.mem.asBytes(&mb))) return false;
     return std.mem.eql(u8, std.mem.sliceAsBytes(sa[0..a.snap.n_legal]), std.mem.sliceAsBytes(sb[0..b.snap.n_legal]));
 }

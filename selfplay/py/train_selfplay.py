@@ -1013,6 +1013,10 @@ def main() -> None:
     ap.add_argument("--look-weight", type=float, default=0.5)
     ap.add_argument("--burn-in", type=int, default=0, help="D: decisions replayed without gradient before each chunk")
     ap.add_argument("--cumulant-weight", type=float, default=0.0, help="K: the expected-cumulant heads' loss weight (0: off)")
+    ap.add_argument("--value-branch", action="store_true", help="V: a bigger value head, v1's plus a residual branch (its last layer "
+                                                                 "zero-initialized: a v1 model's values start unchanged)")
+    ap.add_argument("--damage-matrix", action="store_true", help="M: the damage matrix as more inputs of the Pokemon tokens "
+                                                                 "(zero-initialized: a v1 model starts unchanged)")
     ap.add_argument("--aux-warmup", type=int, default=0, help="iterations of this process that train only the new heads")
     ap.add_argument("--chunk", type=int, default=8)
     ap.add_argument("--lr-scale", type=float, default=1.0, help="a multiplier on the scheduled learning rate")
@@ -1085,10 +1089,12 @@ def main() -> None:
     # (a checkpoint's own heads are kept, whatever the flags, so its weights load; the flags add heads)
     cfg = Config(**{**base, "oppact_head": base.get("oppact_head", False) or v2.oppact_weight > 0,
                     "belief_heads": base.get("belief_heads", False) or v2.belief_weight > 0, "critic": base.get("critic", False) or v2.critic,
-                    "cumulants": base.get("cumulants", False) or v2.cumulant_weight > 0})
+                    "cumulants": base.get("cumulants", False) or v2.cumulant_weight > 0,
+                    "damage_matrix": base.get("damage_matrix", False) or args.damage_matrix,
+                    "value_branch": base.get("value_branch", False) or args.value_branch})
     args.width, args.layers, args.ff = cfg.d, cfg.layers, cfg.ff
     model = SelfPlayModel(cfg).to(device)
-    head_names = ("oppact.", "belief_species.", "belief_moves.", "critic.", "cumulant.")
+    head_names = ("oppact.", "belief_species.", "belief_moves.", "critic.", "cumulant.", "dmg_own_in.", "dmg_opp_in.", "value_branch.")
 
     def load_weights(mod, weights, what):
         missing, unexpected = mod.load_state_dict(weights, strict=False)
