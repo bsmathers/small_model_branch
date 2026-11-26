@@ -258,61 +258,119 @@ flag forks (about 950 iterations each from v1's final state, 4,000 games vs v1's
 
 ## 8. The v2 run (as of 2026-11-25)
 
-**Start:** `selfplay/models/selfplay_v1.pt` (v1's final EMA weights, `ema_10300`), at iteration 0 with a fresh optimizer; the
-schedules continue from where v1's ended (`--start-iteration 307`: magnet 0.009, the learning rate at its ceiling).
-
-**Settings:** v1's final ones (4,096 games x 16 turns, gradient accumulation 3, learning rate x0.5, advantages capped at the
-95th percentile and rescaled) plus `--value-all`. For the long run, also `--chunk 16 --batch-chunks 512`: training sequences
-of 16 decisions instead of 8, with the same decisions per batch (512 x 16 = 1,024 x 8). The 250-iteration tests keep chunk 8,
-so that every feature is compared with the same control.
-
-**The 250-iteration tests** (`selfplay/run_v2_forks.sh`: each feature alone on top of these settings, 4,000 games against
-`selfplay_v1.pt`, +-0.8; a difference of two runs is +-1.1):
-
-| Feature | vs `selfplay_v1.pt` | minus the control |
+### 8.1 Start and settings
+| | v1 (final) | v2 |
 |---|---|---|
-| control (v1 + `--value-all`) | 53.8% | |
-| D `--chunk 16` | 54.3% | +0.5 |
-| A privileged critic | 53.9% | +0.1 |
-| B dice-free advantages | 53.5% | -0.3 (half the speed) |
-| C belief heads | 53.0% | -0.8 |
-| D burn-in | 52.7% | -1.1 |
-| G lookahead targets | 52.2% | -1.6 (entropy up 10%) |
-| H opponent-action head | 51.8% | -2.0 |
-| K cumulant heads | pending | |
-| M damage matrix | pending | |
-| V bigger value head | pending | |
+| start | the distilled model, then branched from `ema_3900` | `selfplay/models/selfplay_v1.pt` (v1's final EMA, `ema_10300`), iteration 0, fresh optimizer |
+| schedules | from iteration 50 | from iteration 307, where v1's ended (magnet 0.009, the learning rate at its ceiling) |
+| games per iteration | 4,096 x 16 turns | same |
+| gradient step | 3 batches accumulated, learning rate x0.5 | same |
+| advantages | GAE (lambda 0.5), capped at the 95th percentile of abs(A), RMS-rescaled; the top half by abs(A) (and >= 0.01) kept | same |
+| value loss on | the kept decisions | **every decision** (`--value-all`) |
+| training sequences | 8 decisions (`--chunk 8`, 1,024 per batch) | **16 decisions** (`--chunk 16 --batch-chunks 512`: same decisions per batch) |
+| teams | the 807 pool and the 9,368 high-ladder teams, half the games each | open: how to add the 925-team super pool |
 
-None differs from the control by two standard errors. H, C, G, B and burn-in are dropped; A is undecided; `--chunk 16` is
-in (decided 2026-11-25: longer sequences for the recurrent memory, which the v1 ablations showed is under-used).
+### 8.2 The model: inputs, network, outputs
+**Inputs** (per decision, one player's view; every one public information):
 
-**New in v2:**
-- **M, the damage matrix** (`--damage-matrix`): for every pair of a living own Pokemon and a living revealed opponent, the
-  damage of each of the 4 moves both ways, as a fraction of the defender's max HP (at most 1): 288 more inputs, read by the
-  Pokemon tokens (row i for own Pokemon i, column j for opponent j; zero-initialized projections, so v1 starts unchanged).
-  - The formula is Gen 1's (`rnative.gen1Damage`), at the top of the damage roll and without critical hits. It covers battle
-    stats with boosts, burn and paralysis, Reflect and Light Screen, the /4 scaling of stats of 256 or more, Explosion,
-    STAB, per-type effectiveness with its rounding and immunities. It also covers the fixed-damage, OHKO (speed),
-    Dream Eater (sleep) and multi-hit moves.
-  - Stats: own Pokemon use their true stats, and the active its exact battle stats. Opponents use generic stats (DVs 15,
-    maximum stat experience) with the active's boosts, burn and paralysis. In Gen 1 a Pokemon switching in has none of
-    these drops.
-  - Checked: equal to Showdown's gen1 damage on 6,000 random cases (`selfplay/py/testdata`; 20,000 more checked once); the
-    environment's hidden-information check covers the matrix.
-- **K, cumulant heads** (`--cumulant-weight`): from the value token, not detached. They predict the discounted sums of HP
-  lost, faints and statuses gained on each side, at discounts 0.7 and 0.95. They use public quantities only.
-- **V, a bigger value head** (`--value-branch`): v1's head (`LayerNorm -> 256 -> 3`) plus a residual branch,
-  `value = v1_head(x) + branch(x)` with `branch = LayerNorm -> 512 -> GELU -> 512 -> GELU -> 3` on the value token. The
-  branch's last layer starts at zero, so v1's values (and with them the advantages) are unchanged at the start, and no value
-  warm-up is needed; +0.4M parameters. Rationale: `--value-all` was the only clear win in both rounds of tests, so the
-  value's quality looks like the bottleneck. Checked (`test_value_branch.py`): outputs identical to v1 from v1's weights;
-  trained alone on frozen v1 features it lowers the held-out value loss.
-- **The super pool** (`selfplay/teams/superpool`, 925 teams): the environment mixes two pools (`--teams-a`, `--teams-b`,
-  half the games from each); how to add it is open.
+| Input | v1 | v2 |
+|---|---|---|
+| board ids (species, statuses, moves of own and revealed opponent Pokemon) | 78 | same |
+| board floats (HP, active flags, boosts, PP, field: incl. the active-vs-active damage estimates) | 175 | same |
+| **damage matrix (M)** | - | **288 floats**: for own Pokemon i (6) and revealed opponent j (6): the damage of i's 4 moves to j and of j's revealed moves to i, each as a fraction of the defender's max HP (at most 1); 0 where a Pokemon or move is missing, unrevealed or fainted |
+| battle log since the player's previous decision | up to 16 events | same |
+| recurrent state | width 288 | same |
 
-**Safety:** `run_v2_forks.sh` runs the environment's hidden-information check (input and damage matrix: 0 changed
-observations allowed), its control (a public change must show in at least 90% of observations) and its determinism check,
-on every team pool, then `test_branch.py` and `test_damage.py`, before any training.
+The damage formula (`rnative.gen1Damage`) is Gen 1's, as Showdown computes it, at the top of the damage roll and without
+critical hits. It covers:
+- battle stats: boosts, burn halving Attack, paralysis quartering Speed;
+- Reflect and Light Screen doubling the defense;
+- the /4 scaling of stats of 256 or more, and Explosion halving Defense;
+- STAB, per-type effectiveness with its rounding, and immunities;
+- the fixed-damage moves, OHKO moves (0 against a faster defender), Dream Eater (0 unless the defender sleeps), and
+  multi-hit moves (x2, or x3 for the 2-5-hit moves).
 
-**Open before the long run:** the K, M and V results; A; the
-team pools; a launch script for the long run (`run_v2_forks.sh` only runs the 250-iteration tests).
+Stats: own Pokemon use their true stats, and the own active its exact battle stats. Opponents use generic stats (DVs 15,
+maximum stat experience); the active also gets its boosts, burn and paralysis. In Gen 1 a Pokemon switching in has none
+of these drops.
+
+Checked: equal to Showdown's gen1 damage on 20,000 random cases (6,000 kept in `selfplay/py/testdata`). The environment's
+hidden-information check covers the matrix.
+
+**Network:** unchanged: 16 tokens (state, log summary, 6 own Pokemon, 6 opponent Pokemon, field, value), 7 transformer
+blocks, width 288.
+- v2 adds the damage matrix to the Pokemon tokens: own token i += W_own . (row i: 6 opponents x 8 = 48 values); opponent
+  token j += W_opp . (column j: 6 own Pokemon x 8 = 48 values). W_own and W_opp are zero-initialized, so v1's outputs are
+  unchanged at the start.
+
+**Outputs:**
+
+| Output | From | v1 | v2 | Used in play |
+|---|---|---|---|---|
+| policy: 9 logits (4 moves, 5 switches) | state token (pointer head) | yes | same | yes |
+| value: 3 logits (win, loss, tie) | value token | `LayerNorm -> 256 -> 3` | **v1's head + a residual branch (V)** `LayerNorm -> 512 -> GELU -> 512 -> GELU -> 3`, its last layer zero-initialized | yes |
+| next recurrent state | state token | yes | same | yes |
+| **cumulants (K)** | value token (not detached: shapes the network) | - | **12 standardized predictions**: the discounted sums (gamma 0.7 and 0.95: ~3 and ~20 decisions) of own HP lost, own faints, own statuses gained, and the same for the opponent (its unrevealed Pokemon counted healthy) | no (training only) |
+
+Parameters: v1 7,635,651. v2 8,154,258: + 28,224 (M), + 412,739 (V), + 77,644 (K).
+
+### 8.3 The loss
+Per decision, over training sequences of consecutive decisions of one player, each starting from the recurrent state
+recorded while playing:
+
+**v1:**
+`L = mean over kept decisions [ PPO-clip(A, 0.2) + 0.1 KL(pi || pi_behavior) + magnet KL(pi || uniform over legal) ]
+   + 1.0 mean over kept decisions [ CE(value, outcome target) ]`
+
+Here A are the capped and rescaled advantages and the outcome target is the categorical lambda-return (lambda 0.8).
+
+**v2:**
+`L = (the same policy term)
+   + 1.0 mean over every decision [ CE(value, outcome target) ]                     (--value-all)
+   + 0.5 mean over decisions with a known target [ mean_k (z_k - zhat_k)^2 ]         (K: --cumulant-weight 0.5)`
+
+- z are the standardized cumulant returns: G = c + gamma * G(next decision). At a game's end, G = 0 and the loser's side is
+  emptied. At the iteration's end, G is the head's own prediction at the next decision. The mean and scale are fixed from
+  the first iteration and saved with the model.
+- V changes the value logits, not the loss.
+- M adds inputs and no loss term.
+
+**Optimizer:**
+- Adam (fused) with the learning-rate schedule, EMA 0.999 of the weights for evaluation.
+- Gradient-norm clip 0.267 for v1's parameters. The new parameters (W_own, W_opp, the value branch, the cumulant head) are
+  clipped separately at 0.267, so their gradients cannot shrink v1's update.
+- With K, `--aux-warmup 10`: for the first 10 iterations only the new parameters train (the policy fixed), from the value
+  and cumulant losses, so the randomly initialized cumulant head does not push noise into the network.
+
+### 8.4 The 250-iteration tests
+`selfplay/run_v2_forks.sh`: each feature alone on top of v1 + `--value-all` (chunk 8, so that every feature is compared with
+the same control), 4,000 games against `selfplay_v1.pt`, +-0.8; a difference of two runs is +-1.1.
+
+| Feature | vs `selfplay_v1.pt` | minus the control | v2 |
+|---|---|---|---|
+| control (v1 + `--value-all`) | 53.8% | | |
+| D `--chunk 16` | 54.3% | +0.5 | **in** |
+| A privileged critic | 53.9% | +0.1 | undecided |
+| B dice-free advantages | 53.5% | -0.3 (half the speed) | out |
+| C belief heads | 53.0% | -0.8 | out |
+| D burn-in | 52.7% | -1.1 | out |
+| G lookahead targets | 52.2% | -1.6 (entropy up 10%) | out |
+| H opponent-action head | 51.8% | -2.0 | out |
+| K cumulant heads | pending | | in, pending |
+| M damage matrix | pending | | in, pending |
+| V bigger value head | pending | | in, pending |
+
+None of the finished ones differs from the control by two standard errors. The dropped features stay in the code behind
+their flags, off by default.
+
+### 8.5 Safety
+`run_v2_forks.sh` runs these checks before any training, and stops on a failure:
+- on every team pool: the environment's hidden-information check (input and damage matrix: 0 changed observations
+  allowed), its control (a public change must show in at least 90% of observations), and its determinism check;
+- then `test_branch.py` and `test_damage.py`.
+
+### 8.6 Open before the long run
+1. The K, M and V results.
+2. A (the critic).
+3. The team pools.
+4. A launch script for the long run (`run_v2_forks.sh` only runs the 250-iteration tests).
