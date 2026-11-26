@@ -258,6 +258,13 @@ flag forks (about 950 iterations each from v1's final state, 4,000 games vs v1's
 
 ## 8. The v2 run (as of 2026-11-25)
 
+**Final recipe (2026-11-25), launched by `selfplay/run_v2.sh`:** v1's final settings plus `--value-all`, `--chunk 16
+--batch-chunks 512`, M (`--damage-matrix`) and V (a new 3 x 512 value head, `--new-value-head --value-layers 3`, trained
+alone for 30 iterations at 10x the learning rate first: `--value-warmup 30 --warmup-lr-mult 10`), from `selfplay_v1.pt`.
+Not in it: K (directly against the control 48.4% +- 0.8), A, B, C, G, H, burn-in. The model has 8,263,939 parameters. The
+sections below describe v2's pieces as designed; K and its loss term are not in the final recipe, and V is the new head,
+not the residual branch.
+
 ### 8.1 Start and settings
 | | v1 (final) | v2 |
 |---|---|---|

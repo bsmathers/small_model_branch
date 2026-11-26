@@ -17,6 +17,7 @@
 #   BASE_FLAGS  the settings every feature shares (default below: v1's final ones plus --value-all; the schedules start where
 #               v1's ended, --start-iteration 307; no value-only warm-up)
 #   SKIP_PULL=1, SKIP_BUILD=1
+#   CHECK_ONLY=1  pull, rebuild and run the checks, then exit (selfplay/run_v2.sh runs them before the v2 run)
 # Resumable: run it again and finished features are not rerun.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -36,7 +37,9 @@ fi
 
 # a work folder holds one set of results: refuse to mix in runs with other settings (e.g. an aborted earlier attempt)
 SETTINGS="base=$BASE iterations=$ITERATIONS flags=$BASE_FLAGS"
-if [ -f "$WORK/settings.txt" ]; then
+if [ -n "${CHECK_ONLY:-}" ]; then
+  :
+elif [ -f "$WORK/settings.txt" ]; then
   [ "$(cat "$WORK/settings.txt")" = "$SETTINGS" ] || { say "$WORK holds runs with other settings: delete it, or set WORK=..."; exit 1; }
 elif [ -n "$(ls -A "$WORK" 2>/dev/null)" ]; then
   say "$WORK has data from an earlier attempt: delete it (rm -rf $WORK), or set WORK=..."; exit 1
@@ -78,6 +81,7 @@ done
 $PY selfplay/py/test_branch.py
 $PY selfplay/py/test_damage.py
 say "environment checks passed"
+[ -n "${CHECK_ONLY:-}" ] && exit 0
 
 say "each feature: $ITERATIONS iterations from $BASE, then played against it ($VARIANTS)"
 say "shared settings: $BASE_FLAGS"
