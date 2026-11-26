@@ -1,0 +1,243 @@
+"""A cheap search player for ExIt targets: a depth-1 search over the simultaneous move, a few dozen network evaluations
+per decision, and a match runner to measure how much it adds over the network's own policy.
+
+At a decision: the player's legal slots (<= 9) x the opponent's k most likely slots (its policy from the network, on the
+opponent's view; k = 4) are each stepped once on a copy of the game (env.branch, a fresh random dice seed: never the game's
+own dice) and valued by the network at the player's next decision (P(win) - P(loss); or the game's result; or, when the
+next decision is the opponent's alone, e.g. its forced switch, minus the opponent's value of the same branch). That gives a
+payoff table M [9, k]. The move distribution:
+  nash   the equilibrium of the one-turn game M (regret matching+, both sides; the opponent over its k slots), no prior;
+  prior  pi(a) exp(Q(a) / eta), Q(a) = sum_b y(b) M[a, b] with y the opponent's policy over its k slots (renormalized);
+  rnash  the regularized equilibrium: x ~ pi exp(M y / eta) and y ~ y0 exp(-M^T x / eta), iterated to a fixed point (both
+         sides kept near their own policies, as the magnet does; prior is its special case with a non-reacting opponent).
+--seeds S: each (own, opponent) pair valued under S dice seeds (their mean): S x the evaluations, less noise in M.
+
+Phase 0 (this file's default): branches the true game and uses the opponent's true view for its policy. Information the
+player does not have, so this measures the ceiling of a depth-1, ~36-evaluation search; if even this does not beat the
+plain network clearly, cheap depth-1 search is not worth pursuing (phase 1 replaces both with public-information versions).
+
+    python selfplay/py/search_player.py /Users/macuser/model_weights/ema_8300.pt --games 400 --k 4 --mode nash
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+import evaluate as evalmod  # noqa: E402
+from model import Config, SelfPlayModel, trim_events  # noqa: E402
+
+
+def load_weights_only(path: str, device) -> SelfPlayModel:
+    """A {"cfg", "model"} checkpoint read with torch.load(weights_only=True): tensors and plain values only."""
+    ck = torch.load(path, map_location="cpu", weights_only=True)
+    m = SelfPlayModel(Config(**ck["cfg"]))
+    m.load_state_dict(ck.get("ema") or ck["model"])
+    return m.to(device).eval()
+
+
+def regret_matching(M: torch.Tensor, own_ok: torch.Tensor, opp_ok: torch.Tensor, iters: int) -> torch.Tensor:
+    """The row player's average strategy in the zero-sum games M [n, A, B] (row player maximizes), RM+ for both sides,
+    restricted to own_ok [n, A] and opp_ok [n, B]."""
+    n, A, B = M.shape
+    ra = torch.zeros(n, A, device=M.device)
+    rb = torch.zeros(n, B, device=M.device)
+    avg = torch.zeros(n, A, device=M.device)
+
+    def strat(r, ok):
+        p = r.clamp_min(0) * ok
+        s = p.sum(-1, keepdim=True)
+        return torch.where(s > 0, p / s.clamp_min(1e-12), ok / ok.sum(-1, keepdim=True).clamp_min(1))
+
+    for it in range(1, iters + 1):
+        x, y = strat(ra, own_ok.float()), strat(rb, opp_ok.float())
+        ua = torch.einsum("nab,nb->na", M, y)  # (row payoffs)
+        ub = -torch.einsum("nab,na->nb", M, x)  # (column payoffs)
+        ra = (ra + (ua - (x * ua).sum(-1, keepdim=True)) * own_ok).clamp_min(0)
+        rb = (rb + (ub - (y * ub).sum(-1, keepdim=True)) * opp_ok).clamp_min(0)
+        avg += it * x  # (linear averaging, as CFR+)
+    return avg / avg.sum(-1, keepdim=True).clamp_min(1e-12)
+
+
+class SearchPlayer:
+    def __init__(self, model: SelfPlayModel, k: int = 4, mode: str = "nash", eta: float = 0.1, iters: int = 200, seed: int = 7,
+                 seeds: int = 1):
+        self.model, self.k, self.mode, self.eta, self.iters, self.seeds = model, k, mode, eta, iters, seeds
+        self.d = model.cfg.d
+        self.gen = torch.Generator().manual_seed(seed)
+        self.evals = 0
+        self.decisions = 0
+        self.switch_mass = self.plain_switch_mass = self.agree = 0.0  # (the searched decisions' switch probability; argmax agreement)
+
+    def attach(self, env, R: int, device) -> None:
+        self.env, self.device = env, device
+        self.shadow = torch.zeros(R, self.d, device=device)  # (every row's recurrent state under this model)
+        self.h_after = torch.zeros(R, self.d, device=device)
+        self.logits_all = torch.zeros(R, 9, device=device)
+
+    def pre_step(self, o: dict, valid: torch.Tensor, amp: bool) -> None:
+        """Every decision row this step through the network: its policy (the opponent's prior) and its state afterwards."""
+        rows = torch.nonzero(valid).squeeze(-1)
+        if rows.numel() == 0:
+            return
+        hp = torch.where(o["first"].bool()[rows, None], torch.zeros_like(self.shadow[rows]), self.shadow[rows])
+        with torch.no_grad(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=amp):
+            logits, _, h_new = self.model.step(o["ids"][rows], o["floats"][rows], o["events"][rows], o["n_events"][rows],
+                                               o["legal"][rows], hp)
+        self.logits_all[rows] = logits.float()
+        self.h_after[rows] = h_new.float()
+        self.shadow[rows] = h_new.float()
+
+    def _values(self, rows: torch.Tensor, own: torch.Tensor, opp: torch.Tensor, players: torch.Tensor, amp: bool):
+        """Branch values from `players`' side ([n]; P(win) - P(loss) at its next decision, or the result), and validity."""
+        seeds = torch.randint(1, 2**62, (rows.numel(),), generator=self.gen)
+        out = self.env.branch(rows.cpu() // 2, players.cpu(), own.cpu(), opp.cpu(), seeds)
+        ob = {k: v.to(self.device) for k, v in out.items()}
+        valid = ob["valid"].bool()
+        ev, nev = trim_events(ob["events"], ob["n_events"])
+        legal = ob["legal"].clone()
+        legal[~valid, 0] = 1
+        prow = rows.to(self.device) - (rows.to(self.device) % 2) + players.to(self.device)  # (the valued player's row)
+        with torch.no_grad(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=amp):
+            _, value, _ = self.model.step(ob["ids"], ob["floats"], ev, nev, legal, self.h_after[prow])
+        p = torch.softmax(value.float(), -1)
+        v = p[:, 0] - p[:, 1]
+        ended = ob["ended"].bool()
+        res = ob["outcome"].to(self.device).float()
+        mine = torch.where(players.to(self.device) == 0, res, -res)
+        self.evals += int(rows.numel())
+        return torch.where(ended, mine, v), (ended | valid), seeds
+
+    def __call__(self, o: dict, rows: torch.Tensor, h: torch.Tensor, amp: bool):
+        dev = self.device
+        with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+            logits, _, h_new = self.model.step(o["ids"][rows], o["floats"][rows], o["events"][rows], o["n_events"][rows],
+                                               o["legal"][rows], h)
+        logits = logits.float()
+        legal = o["legal"][rows].bool()
+        search = ~o["forced"][rows].bool() & (legal.sum(-1) > 1)
+        srows = rows[search]
+        if srows.numel() == 0:
+            return logits, h_new.float()
+        n = srows.numel()
+        own_ok = o["legal"][srows].bool()
+        opp_rows = srows ^ 1
+        opp_has = o["valid"][opp_rows].bool() & ~o["forced"][opp_rows].bool()
+        opp_logits = self.logits_all[opp_rows].masked_fill(o["legal"][opp_rows] == 0, float("-inf"))
+        k = min(self.k, 9)
+        top = torch.topk(opp_logits, k, -1)
+        opp_slots = top.indices  # [n, k]
+        opp_ok = torch.isfinite(top.values) & opp_has[:, None]
+        opp_ok[:, 0] |= ~opp_has  # (no opponent decision: one dummy column)
+        y = torch.softmax(top.values.masked_fill(~opp_ok, float("-inf")), -1).nan_to_num(0.0)
+        y = torch.where(opp_has[:, None], y, opp_ok.float())
+        # the jobs: every (legal own slot, valid opponent column) pair of every searched row
+        ai, bi = torch.meshgrid(torch.arange(9, device=dev), torch.arange(k, device=dev), indexing="ij")
+        pair_ok = own_ok[:, :, None] & opp_ok[:, None, :]  # [n, 9, k]
+        jr, ja, jb = torch.nonzero(pair_ok, as_tuple=True)
+        if self.seeds > 1:  # (each pair under several dice seeds: averaged below by index_add)
+            jr, ja, jb = jr.repeat_interleave(self.seeds), ja.repeat_interleave(self.seeds), jb.repeat_interleave(self.seeds)
+        rows_j = srows[jr]
+        own_j = ja
+        opp_j = opp_slots[jr, jb]
+        me = rows_j % 2
+        val, ok, seeds = self._values(rows_j, own_j, opp_j, me, amp)
+        # (no next decision of the player's own, e.g. the opponent's forced switch: the opponent's value of the same branch)
+        miss = ~ok
+        if bool(miss.any()):
+            vo, oko = self._values_with(rows_j[miss], own_j[miss], opp_j[miss], 1 - me[miss], seeds[miss], amp)
+            val = val.clone()
+            val[miss] = torch.where(oko, -vo, torch.zeros_like(vo))
+        flat = (jr * 9 + ja) * k + jb
+        M = torch.zeros(n * 9 * k, device=dev).index_add_(0, flat, val)
+        cnt = torch.zeros(n * 9 * k, device=dev).index_add_(0, flat, torch.ones_like(val))
+        M = (M / cnt.clamp_min(1)).view(n, 9, k)
+        pi = torch.softmax(logits[search].masked_fill(~own_ok, float("-inf")), -1)
+        if self.mode == "nash":
+            x = regret_matching(M, own_ok, opp_ok, self.iters)
+        elif self.mode == "rnash":
+            x, yy = pi.clone(), y.clone()
+            for _ in range(self.iters):
+                qx = torch.einsum("nab,nb->na", M, yy)
+                qy = -torch.einsum("nab,na->nb", M, x)
+                xn = pi * torch.exp((qx - qx.max(-1, keepdim=True).values) / self.eta) * own_ok
+                yn = y * torch.exp((qy - qy.max(-1, keepdim=True).values) / self.eta) * opp_ok
+                x = 0.5 * x + 0.5 * xn / xn.sum(-1, keepdim=True).clamp_min(1e-12)
+                yy = 0.5 * yy + 0.5 * yn / yn.sum(-1, keepdim=True).clamp_min(1e-12)
+        else:
+            q = torch.einsum("nab,nb->na", M, y)
+            x = pi * torch.exp((q - q.max(-1, keepdim=True).values) / self.eta) * own_ok
+            x = x / x.sum(-1, keepdim=True).clamp_min(1e-12)
+        pi_plain = torch.softmax(logits[search].masked_fill(~own_ok, float("-inf")), -1)
+        self.switch_mass += float(x[:, 4:].sum())
+        self.plain_switch_mass += float(pi_plain[:, 4:].sum())
+        self.agree += float((x.argmax(-1) == pi_plain.argmax(-1)).float().sum())
+        out = logits.clone()
+        out[search] = torch.log(x.clamp_min(1e-12)).masked_fill(~own_ok, float("-inf"))
+        self.decisions += n
+        return out, h_new.float()
+
+    def _values_with(self, rows, own, opp, players, seeds, amp):
+        """As _values, from another player's side and with given seeds (the same branch, seen by the opponent: its slot is
+        the opponent's, and the player's slot is its opponent's)."""
+        out = self.env.branch(rows.cpu() // 2, players.cpu(), opp.cpu(), own.cpu(), seeds)
+        ob = {k: v.to(self.device) for k, v in out.items()}
+        valid = ob["valid"].bool()
+        ev, nev = trim_events(ob["events"], ob["n_events"])
+        legal = ob["legal"].clone()
+        legal[~valid, 0] = 1
+        prow = rows.to(self.device) - (rows.to(self.device) % 2) + players.to(self.device)
+        with torch.no_grad(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=amp):
+            _, value, _ = self.model.step(ob["ids"], ob["floats"], ev, nev, legal, self.h_after[prow])
+        p = torch.softmax(value.float(), -1)
+        v = p[:, 0] - p[:, 1]
+        ended = ob["ended"].bool()
+        res = ob["outcome"].to(self.device).float()
+        theirs = torch.where(players.to(self.device) == 0, res, -res)
+        self.evals += int(rows.numel())
+        return torch.where(ended, theirs, v), ended | valid
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("checkpoint", help="a {cfg, model} checkpoint (read with weights_only=True)")
+    ap.add_argument("--games", type=int, default=400)
+    ap.add_argument("--k", type=int, default=4, help="the opponent's most likely slots searched")
+    ap.add_argument("--mode", choices=("nash", "prior", "rnash"), default="prior")
+    ap.add_argument("--seeds", type=int, default=1, help="dice seeds per (own, opponent) pair")
+    ap.add_argument("--eta", type=float, default=0.1, help="prior mode: pi exp(Q / eta)")
+    ap.add_argument("--iters", type=int, default=200, help="nash mode: regret-matching iterations")
+    ap.add_argument("--temperature", type=float, default=1.0, help="the plain network opponent's (the searcher samples its x)")
+    ap.add_argument("--seed", type=int, default=12345)
+    ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--tables", default=str(REPO / "selfplay" / "data" / "tables"))
+    ap.add_argument("--teams-a", default=str(REPO / "duel" / "teamset"))
+    ap.add_argument("--teams-b", default=str(REPO / "selfplay" / "data" / "teams" / "hl_05_26" / "gen1ou"))
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    args = ap.parse_args()
+    device = torch.device(args.device)
+    model = load_weights_only(args.checkpoint, device)
+    searcher = SearchPlayer(model, k=args.k, mode=args.mode, eta=args.eta, iters=args.iters if args.mode == "nash" else 50,
+                            seeds=args.seeds)
+    searcher.temperature = 1.0  # (sample the search's distribution as it is)
+    plain = evalmod.SelfPlayPlayer(model)
+    plain.temperature = args.temperature
+    t0 = time.time()
+    r = evalmod.play(searcher, plain, games=args.games, tables=args.tables, teams=(args.teams_a, args.teams_b), threads=args.threads,
+                     seed=args.seed, device=device)
+    per = searcher.evals / max(searcher.decisions, 1)
+    print(f"search ({args.mode}, k={args.k}, eta={args.eta}, seeds={args.seeds}) vs the plain network: {100 * r['score']:.1f}% +- {100 * r['se']:.1f} over {r['games']} "
+          f"games ({r['wins']}-{r['losses']}-{r['ties']}); {per:.1f} evaluations per searched decision; {time.time() - t0:.0f} s")
+    dn = max(searcher.decisions, 1)
+    print(f"  searched decisions: switch probability {searcher.switch_mass / dn:.1%} (the network's own: "
+          f"{searcher.plain_switch_mass / dn:.1%}); the search's most likely move = the network's in {searcher.agree / dn:.1%}")
+
+
+if __name__ == "__main__":
+    main()

@@ -175,10 +175,17 @@ def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float 
         result = torch.zeros(games, device=device)  # the candidate's score
         gen = torch.Generator(device=device).manual_seed(seed)
         steps = 0
+        # (players that search: given the environment (to branch, between steps) and every row's observation each step)
+        for p in (candidate, opponent):
+            if hasattr(p, "attach"):
+                p.attach(env, R, device)
         while not bool(done.all()):
             o = {k: v.to(device, non_blocking=True) for k, v in obs.items()}
             valid = o["valid"].bool() & ~done[game_of]
             first = o["first"].bool()
+            for p in (candidate, opponent):
+                if hasattr(p, "pre_step"):
+                    p.pre_step(o, valid, amp)
             # (rows of games already counted keep playing a legal slot until the rest finish: their results are ignored)
             actions = o["legal"].argmax(-1).long()
             for key, player, mask in (("c", candidate, is_cand), ("o", opponent, ~is_cand)):
