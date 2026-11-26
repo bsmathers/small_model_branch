@@ -991,7 +991,9 @@ def main() -> None:
     ap.add_argument("--tables", default=str(root / "selfplay" / "data" / "tables"), help="an export folder with tables/ (export_recurrent.py)")
     ap.add_argument("--teams-a", default=str(root / "duel" / "teamset"))
     ap.add_argument("--teams-b", default=str(root / "selfplay" / "data" / "teams" / "hl_05_26" / "gen1ou"))
-    ap.add_argument("--share-a", type=float, default=0.5)
+    ap.add_argument("--share-a", type=float, default=0.5, help="each game's team comes from --teams-a with this probability")
+    ap.add_argument("--magnet-scale", type=float, default=1.0, help="the magnet's multiplier (its schedule's 0.05 / i^0.3 times this; "
+                                                                    "the learning rate is not changed)")
     ap.add_argument("--games", type=int, default=4096)
     ap.add_argument("--turns", type=int, default=64, help="turns per game per iteration")
     ap.add_argument("--threads", type=int, default=0, help="environment threads (0: the CPUs)")
@@ -1241,6 +1243,7 @@ def main() -> None:
             padded[: len(chunks)] = chunks
             n_dec = int(b["valid"].sum())
             lr, magnet = lr_schedule(state["seen"], group * args.chunk, args.start_iteration)
+            magnet *= args.magnet_scale
             warm = it <= args.value_warmup
             lr *= state["lr_mult"] * args.lr_scale
             if warm:

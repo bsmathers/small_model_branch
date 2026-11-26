@@ -20,11 +20,22 @@
 # The advantage filter stays v1's (the top half: --filter-quantile 0.5). Keeping 3/4 (0.25) was tried on 2026-11-25 and
 # reverted: entropy rose 0.46 -> 0.54, and the run scored 48.5% +- 0.6 against the 250-iteration --value-all control.
 # from selfplay/models/selfplay_v1.pt, the schedules continuing from v1's end (--start-iteration 307).
-# Settings: OUT (default /root/work/v2run), PYTHON, V2_FLAGS (replaces the recipe), EXTRA_ARGS (appended).
+# Settings: OUT (default /root/work/v2run), PYTHON, V2_FLAGS (replaces the recipe), EXTRA_ARGS (appended),
+#   FROM: a run folder whose latest.pt a new run starts from (continuing it: weights, optimizer, iteration count), instead
+#         of selfplay_v1.pt;
+#   RECIPE=v2b: the second stage, from /root/work/v2run's latest state into /root/work/v2run_b: the same recipe with the
+#         teams 70% from the super pool (925 teams) and 30% from the metamon high-ladder pool (9,368), and the magnet
+#         halved (--magnet-scale 0.5); the batch unchanged.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-OUT=${OUT:-/root/work/v2run}
 PY=${PYTHON:-python}
+V2_BASE="--games 4096 --turns 16 --chunk 16 --batch-chunks 512 --accum 3 --lr-scale 0.5 --adv-cap-quantile 0.95 --adv-rescale rms --start-iteration 307 --value-all --damage-matrix --new-value-head --value-layers 3 --value-warmup 30 --warmup-lr-mult 10"
+if [ "${RECIPE:-v2}" = "v2b" ]; then
+  OUT=${OUT:-/root/work/v2run_b}
+  FROM=${FROM:-/root/work/v2run}
+  V2_FLAGS=${V2_FLAGS:-"$V2_BASE --teams-a selfplay/teams/superpool/gen1ou --teams-b selfplay/data/teams/hl_05_26/gen1ou --share-a 0.7 --magnet-scale 0.5"}
+fi
+OUT=${OUT:-/root/work/v2run}
 V2_FLAGS=${V2_FLAGS:-"--games 4096 --turns 16 --chunk 16 --batch-chunks 512 --accum 3 --lr-scale 0.5 --adv-cap-quantile 0.95 --adv-rescale rms --start-iteration 307 --value-all --damage-matrix --new-value-head --value-layers 3 --value-warmup 30 --warmup-lr-mult 10"}
 say() { echo "$(date +%H:%M:%S) run_v2: $*"; }
 
@@ -37,9 +48,15 @@ elif [ -f "$OUT/latest.pt" ]; then
   say "$OUT holds a run from before this script recorded its recipe: move it away (e.g. mv $OUT $OUT.old), or set OUT=..."; exit 1
 else
   echo "$V2_FLAGS" > "$OUT/recipe.txt"
+  if [ -n "${FROM:-}" ]; then
+    [ -f "$FROM/latest.pt" ] || { say "no $FROM/latest.pt to start from"; rm -f "$OUT/recipe.txt"; exit 1; }
+    cp "$FROM/latest.pt" "$OUT/latest.pt"
+    say "starting from $FROM/latest.pt (its weights, optimizer and iteration count)"
+  fi
 fi
 [ -f "$OUT/latest.pt" ] && say "resuming from $OUT/latest.pt" || say "starting from selfplay/models/selfplay_v1.pt"
 say "recipe: $V2_FLAGS ${EXTRA_ARGS:-}"
 # shellcheck disable=SC2086
-exec $PY selfplay/py/train_selfplay.py "$OUT" --init selfplay/models/selfplay_v1.pt $V2_FLAGS \
-    --tables selfplay/data/tables --teams-a duel/teamset --teams-b selfplay/data/teams/hl_05_26/gen1ou ${EXTRA_ARGS:-}
+# (the default tables and team pools first: the recipe's own --teams-a / --teams-b, coming after them, win)
+exec $PY selfplay/py/train_selfplay.py "$OUT" --init selfplay/models/selfplay_v1.pt \
+    --tables selfplay/data/tables --teams-a duel/teamset --teams-b selfplay/data/teams/hl_05_26/gen1ou $V2_FLAGS ${EXTRA_ARGS:-}
