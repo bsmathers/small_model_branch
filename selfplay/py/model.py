@@ -23,8 +23,8 @@ optimizer state lines up with the first parameters):
                   active-vs-active estimate of the field floats, for every pair) as 48 more inputs of each Pokemon's token: an own
                   Pokemon's row (its 4 moves against each opponent, each opponent's revealed moves against it), an opponent's
                   column likewise; zero-initialized projections, so a v1 model starts unchanged
-    value_branch  a bigger value head: value = v1's head(x) + branch(x), branch = LayerNorm -> 512 -> GELU -> 512 -> GELU -> 3
-                  on the value token, its last layer zero-initialized (a v1 model's values are unchanged at the start)
+    new_value_head  a new, bigger value head in place of v1's: LayerNorm, then value_layers x (512 -> GELU), then 3, on the
+                  value token, freshly initialized (train it first with the network fixed: train_selfplay --value-warmup)
     cumulants     Ataraxos's "expected cumulants" (general value functions): from the value token (not detached: they shape the
                   network), the discounted sums of 6 per-decision quantities of the board the player sees (board_quantities:
                   HP lost, faints and statuses gained, each side) at 2 discounts (CUM_GAMMAS), standardized
@@ -67,7 +67,8 @@ class Config:
     critic: bool = False
     cumulants: bool = False
     damage_matrix: bool = False
-    value_branch: bool = False
+    new_value_head: bool = False
+    value_layers: int = 3  # (the new value head's hidden layers, 512 wide)
 
     @property
     def n_oppact(self) -> int:
@@ -232,7 +233,14 @@ class SelfPlayModel(nn.Module):
         self.log = LogEncoder(cfg)
         self.blocks = nn.ModuleList(Block(d, cfg.heads, cfg.ff) for _ in range(cfg.layers))
         self.final_norm = nn.LayerNorm(d)
-        self.value_head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 256), nn.GELU(), nn.Linear(256, 3))
+        if cfg.new_value_head:
+            layers, width = [nn.LayerNorm(d)], d
+            for _ in range(cfg.value_layers):
+                layers += [nn.Linear(width, 512), nn.GELU()]
+                width = 512
+            self.value_head = nn.Sequential(*layers, nn.Linear(width, 3))
+        else:
+            self.value_head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 256), nn.GELU(), nn.Linear(256, 3))
         self.query = nn.Linear(d, d)
         self.move_key = nn.Sequential(nn.Linear(cfg.emb + 1 + d, d), nn.GELU(), nn.Linear(d, d))
         self.switch_key = nn.Linear(d, d)
@@ -249,10 +257,6 @@ class SelfPlayModel(nn.Module):
             self.critic = PrivCritic(cfg)
         if cfg.cumulants:
             self.cumulant = CumulantHead(d)
-        if cfg.value_branch:
-            self.value_branch = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 512), nn.GELU(), nn.Linear(512, 512), nn.GELU(), nn.Linear(512, 3))
-            nn.init.zeros_(self.value_branch[-1].weight)
-            nn.init.zeros_(self.value_branch[-1].bias)
         if cfg.damage_matrix:
             self.dmg_own_in = nn.Linear(48, d)
             self.dmg_opp_in = nn.Linear(48, d)
@@ -263,9 +267,11 @@ class SelfPlayModel(nn.Module):
     def new_head_parameters(self) -> list:
         """The v2 heads' parameters (absent from v1 checkpoints)."""
         out = []
-        for name in ("oppact", "belief_species", "belief_moves", "critic", "cumulant", "dmg_own_in", "dmg_opp_in", "value_branch"):
+        for name in ("oppact", "belief_species", "belief_moves", "critic", "cumulant", "dmg_own_in", "dmg_opp_in"):
             if hasattr(self, name):
                 out += list(getattr(self, name).parameters())
+        if self.cfg.new_value_head:  # (a new value head: also clipped on its own, and trained in the value warm-up)
+            out += list(self.value_head.parameters())
         return out
 
     def board_tokens(self, ids: dict, floats: dict) -> torch.Tensor:
@@ -302,8 +308,6 @@ class SelfPlayModel(nn.Module):
         if self.value_trunk_scale != 1.0:
             vx = vx * self.value_trunk_scale + vx.detach() * (1.0 - self.value_trunk_scale)
         value = self.value_head(vx)
-        if self.cfg.value_branch:
-            value = value + self.value_branch(vx)
         # pointer head: moves 0-3 (the active Pokemon, own token 0), switches 4-8 (own tokens 1-5)
         active = x[:, 2]
         move_in = torch.cat([self.moves(i["own_moves"][:, 0]), f["own"][:, 0, 6:10, None], active[:, None].expand(-1, 4, -1)], dim=-1)

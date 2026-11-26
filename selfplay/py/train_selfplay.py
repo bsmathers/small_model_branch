@@ -790,7 +790,8 @@ def chunk_loss(model, b: dict, idx: torch.Tensor, adv: torch.Tensor, tgt: torch.
     pol_sum, n_pol, val_sum, n_val, clip_sum, kl_sum, ent_sum = sums
     loss = policy_weight * pol_sum / n_pol.clamp_min(1) + args.value_weight * val_sum / n_val.clamp_min(1)
     d = n_pol.clamp_min(1)
-    stats = {"clip_frac": clip_sum.detach() / d, "kl_behavior": kl_sum.detach() / d, "entropy": ent_sum.detach() / d, "n": n_pol + n_val}
+    stats = {"clip_frac": clip_sum.detach() / d, "kl_behavior": kl_sum.detach() / d, "entropy": ent_sum.detach() / d, "n": n_pol + n_val,
+             "value_ce": val_sum.detach() / n_val.clamp_min(1)}
     weights = {"oppact": v2.oppact_weight, "belief": v2.belief_weight, "critic": v2.critic_weight, "look": v2.look_weight,
                "cumulant": v2.cumulant_weight}
     for key in ("oppact", "belief", "critic", "look", "cumulant"):
@@ -1013,8 +1014,11 @@ def main() -> None:
     ap.add_argument("--look-weight", type=float, default=0.5)
     ap.add_argument("--burn-in", type=int, default=0, help="D: decisions replayed without gradient before each chunk")
     ap.add_argument("--cumulant-weight", type=float, default=0.0, help="K: the expected-cumulant heads' loss weight (0: off)")
-    ap.add_argument("--value-branch", action="store_true", help="V: a bigger value head, v1's plus a residual branch (its last layer "
-                                                                 "zero-initialized: a v1 model's values start unchanged)")
+    ap.add_argument("--new-value-head", action="store_true", help="V: a new, bigger value head in place of the starting model's "
+                                                                   "(freshly initialized; use --value-warmup)")
+    ap.add_argument("--value-layers", type=int, default=3, help="the new value head's hidden layers (512 wide)")
+    ap.add_argument("--warmup-lr-mult", type=float, default=1.0, help="the learning rate's multiplier during the value warm-up "
+                                                                      "(only the value head and the new heads train then)")
     ap.add_argument("--damage-matrix", action="store_true", help="M: the damage matrix as more inputs of the Pokemon tokens "
                                                                  "(zero-initialized: a v1 model starts unchanged)")
     ap.add_argument("--aux-warmup", type=int, default=0, help="iterations of this process that train only the new heads")
@@ -1091,12 +1095,18 @@ def main() -> None:
                     "belief_heads": base.get("belief_heads", False) or v2.belief_weight > 0, "critic": base.get("critic", False) or v2.critic,
                     "cumulants": base.get("cumulants", False) or v2.cumulant_weight > 0,
                     "damage_matrix": base.get("damage_matrix", False) or args.damage_matrix,
-                    "value_branch": base.get("value_branch", False) or args.value_branch})
+                    "new_value_head": base.get("new_value_head", False) or args.new_value_head,
+                    "value_layers": base.get("value_layers", args.value_layers) if base.get("new_value_head") else args.value_layers})
     args.width, args.layers, args.ff = cfg.d, cfg.layers, cfg.ff
     model = SelfPlayModel(cfg).to(device)
-    head_names = ("oppact.", "belief_species.", "belief_moves.", "critic.", "cumulant.", "dmg_own_in.", "dmg_opp_in.", "value_branch.")
+    head_names = ("oppact.", "belief_species.", "belief_moves.", "critic.", "cumulant.", "dmg_own_in.", "dmg_opp_in.")
+    if cfg.new_value_head:
+        head_names = head_names + ("value_head.",)
 
     def load_weights(mod, weights, what):
+        if cfg.new_value_head:  # (the starting model's own value head is not loaded when its shape differs: a new one)
+            own = mod.state_dict()
+            weights = {k: v for k, v in weights.items() if not (k.startswith("value_head.") and own[k].shape != v.shape)}
         missing, unexpected = mod.load_state_dict(weights, strict=False)
         if unexpected or any(not k.startswith(head_names) for k in missing):
             raise SystemExit(f"{what}: the weights do not fit this model (missing {missing[:5]}, unexpected {unexpected[:5]})")
@@ -1229,19 +1239,21 @@ def main() -> None:
             lr, magnet = lr_schedule(state["seen"], group * args.chunk, args.start_iteration)
             warm = it <= args.value_warmup
             lr *= state["lr_mult"] * args.lr_scale
+            if warm:
+                lr *= args.warmup_lr_mult
             for g in opt.param_groups:
                 g["lr"] = lr
             model.train()
             t1 = time.time()
             zero = torch.zeros((), device=device)
-            sums = {"loss": zero, "clip_frac": zero, "kl_behavior": zero, "entropy": zero, "skipped": zero}
+            sums = {"loss": zero, "clip_frac": zero, "kl_behavior": zero, "entropy": zero, "value_ce": zero, "skipped": zero}
             aux_sums: dict = {}
             for s in range(n_steps):
                 opt.zero_grad(set_to_none=True)
                 first_b = s * args.accum
                 parts = min(args.accum, n_batches - first_b)  # (the last step: only the batches that hold chunks)
                 loss = zero
-                st = {k: zero for k in ("clip_frac", "kl_behavior", "entropy")}
+                st = {k: zero for k in ("clip_frac", "kl_behavior", "entropy", "value_ce")}
                 for j in range(parts):
                     idx = padded[(first_b + j) * chunks_per_step:(first_b + j + 1) * chunks_per_step]
                     part, pst, n_pol = chunk_loss(model, b, idx, adv, tgt, keep, args, magnet, amp,
@@ -1251,7 +1263,7 @@ def main() -> None:
                     loss = loss + part.detach() / parts
                     st = {k: st[k] + pst[k] / parts for k in st}
                     for k in pst:
-                        if k not in ("clip_frac", "kl_behavior", "entropy", "n"):
+                        if k not in ("clip_frac", "kl_behavior", "entropy", "n", "value_ce"):
                             aux_sums[k] = aux_sums.get(k, zero) + pst[k] / parts
                 if warm or aux_warm:  # (warm-ups: the value warm-up trains the value head and the new heads, the aux warm-up only the new heads)
                     allowed = value_params if warm else head_params
@@ -1272,7 +1284,7 @@ def main() -> None:
                     torch._foreach_lerp_(e_params, m_params, 1 - args.ema)
                 ok = ~bad
                 sums["loss"] = sums["loss"] + torch.where(ok, loss.detach(), zero)
-                for k in ("clip_frac", "kl_behavior", "entropy"):
+                for k in ("clip_frac", "kl_behavior", "entropy", "value_ce"):
                     sums[k] = sums[k] + torch.where(ok, st[k], zero)
                 sums["skipped"] = sums["skipped"] + bad.float()
             sums = {k: float(v) for k, v in sums.items()}  # (one read of the iteration's statistics)
@@ -1320,7 +1332,7 @@ def main() -> None:
                     parts_.append("aux warm-up")
                 v2_note = " | v2: " + ", ".join(parts_)
             log(out, f"iter {it}{' (value warm-up)' if warm else ''} decisions {n_dec:,} (kept {int(keep.sum()):,}, |A| >= {thr:.4f}{f', capped at {cap:.4f}' if cap < float('inf') else ''}{f' x{adv_scale:.3f}' if adv_scale != 1.0 else ''}) games {games} P1 {p1:.3f} | "
-                     f"loss {sums['loss'] / max(steps, 1):.4f} entropy {sums['entropy'] / max(steps, 1):.3f} clip {sums['clip_frac'] / max(steps, 1):.3f} "
+                     f"loss {sums['loss'] / max(steps, 1):.4f} value CE {sums['value_ce'] / max(steps, 1):.4f} entropy {sums['entropy'] / max(steps, 1):.3f} clip {sums['clip_frac'] / max(steps, 1):.3f} "
                      f"KL(step) {sums['kl_behavior'] / max(steps, 1):.4f} KL(iter) {kl_iter:.4f} | lr {lr:.2e} (x{state['lr_mult']:.2f}) magnet {magnet:.4f} "
                      f"steps {steps}{f' (skipped {skipped}: not finite)' if skipped else ''} | act {t_act:.1f}s train {t_train:.1f}s "
                      f"other {t_end - t0 - t_act - t_train:.1f}s ({n_dec / (t_end - t0):,.0f} decisions/s) mem {mem:.1f} GiB"
