@@ -12,11 +12,10 @@ OUT=${OUT:-/root/work/search_sweep.txt}
 PY=${PYTHON:-python}
 : > "$OUT"
 run() { $PY selfplay/py/search_player.py "$CK" --games "$GAMES" "$@" 2>&1 | tail -2 | tee -a "$OUT"; }
-# the prior mode: how hard to push (eta), how many opponent replies (k), how many dice seeds
-for eta in 0.03 0.05 0.1 0.2; do run --mode prior --k 4 --eta $eta; done
-run --mode prior --k 2 --eta 0.05
-run --mode prior --k 6 --eta 0.05
-run --mode prior --k 4 --eta 0.05 --seeds 2
-# the regularized equilibrium (the opponent reacts to the player's mix)
-for eta in 0.05 0.1; do run --mode rnash --k 4 --eta $eta; done
+# Gumbel policy improvement: the budget (simulations) and the candidates (m)
+for sims in 2 4 8 16 32; do run --mode gumbel --sims $sims --m 4; done
+run --mode gumbel --sims 4 --m 2
+run --mode gumbel --sims 8 --m 8
+# reference: the full grid (prior mode), ~30 evaluations per decision
+run --mode prior --k 4 --eta 0.1
 echo "done: $OUT"

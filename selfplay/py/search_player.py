@@ -10,7 +10,13 @@ payoff table M [9, k]. The move distribution:
   prior  pi(a) exp(Q(a) / eta), Q(a) = sum_b y(b) M[a, b] with y the opponent's policy over its k slots (renormalized);
   rnash  the regularized equilibrium: x ~ pi exp(M y / eta) and y ~ y0 exp(-M^T x / eta), iterated to a fixed point (both
          sides kept near their own policies, as the magnet does; prior is its special case with a non-reacting opponent).
+  gumbel Gumbel policy improvement (Danihelka et al. 2022, "Policy improvement by planning with Gumbel"; mctx's defaults):
+         Gumbel-top-m own candidates, sequential halving over --sims simulations; each simulation samples the opponent's
+         reply from its policy and a dice seed, both shared by every candidate of the same round (common random numbers);
+         completed Q (unvisited: the mixed value), min-max rescaled, sigma(q) = (50 + max visits) 0.1 q; acts with the
+         surviving candidate of the largest gumbel + logit + sigma; the training target would be softmax(logit + sigma).
 --seeds S: each (own, opponent) pair valued under S dice seeds (their mean): S x the evaluations, less noise in M.
+--skip P: no search where the network's own most likely move has probability >= P (its policy is used as it is).
 
 Phase 0 (this file's default): branches the true game and uses the opponent's true view for its policy. Information the
 player does not have, so this measures the ceiling of a depth-1, ~36-evaluation search; if even this does not beat the
@@ -67,8 +73,11 @@ def regret_matching(M: torch.Tensor, own_ok: torch.Tensor, opp_ok: torch.Tensor,
 
 class SearchPlayer:
     def __init__(self, model: SelfPlayModel, k: int = 4, mode: str = "nash", eta: float = 0.1, iters: int = 200, seed: int = 7,
-                 seeds: int = 1):
+                 seeds: int = 1, sims: int = 16, m: int = 4, skip: float = 1.01):
         self.model, self.k, self.mode, self.eta, self.iters, self.seeds = model, k, mode, eta, iters, seeds
+        self.sims, self.m, self.skip = sims, m, skip
+        self.tgen = torch.Generator().manual_seed(seed + 1)
+        self.kl_target = 0.0  # (gumbel: KL(target || policy), summed over searched decisions)
         self.d = model.cfg.d
         self.gen = torch.Generator().manual_seed(seed)
         self.evals = 0
@@ -94,9 +103,11 @@ class SearchPlayer:
         self.h_after[rows] = h_new.float()
         self.shadow[rows] = h_new.float()
 
-    def _values(self, rows: torch.Tensor, own: torch.Tensor, opp: torch.Tensor, players: torch.Tensor, amp: bool):
+    def _values(self, rows: torch.Tensor, own: torch.Tensor, opp: torch.Tensor, players: torch.Tensor, amp: bool,
+                seeds: torch.Tensor | None = None):
         """Branch values from `players`' side ([n]; P(win) - P(loss) at its next decision, or the result), and validity."""
-        seeds = torch.randint(1, 2**62, (rows.numel(),), generator=self.gen)
+        if seeds is None:
+            seeds = torch.randint(1, 2**62, (rows.numel(),), generator=self.gen)
         out = self.env.branch(rows.cpu() // 2, players.cpu(), own.cpu(), opp.cpu(), seeds)
         ob = {k: v.to(self.device) for k, v in out.items()}
         valid = ob["valid"].bool()
@@ -114,17 +125,100 @@ class SearchPlayer:
         self.evals += int(rows.numel())
         return torch.where(ended, mine, v), (ended | valid), seeds
 
+    def _sim(self, rows, own, opp, amp, seeds):
+        """One simulation per job: the branch's value from the row's player's side (the opponent's value, negated, when the
+        next decision is the opponent's alone)."""
+        me = rows % 2
+        val, ok, _ = self._values(rows, own, opp, me, amp, seeds)
+        miss = ~ok
+        if bool(miss.any()):
+            vo, oko = self._values_with(rows[miss], own[miss], opp[miss], 1 - me[miss], seeds[miss], amp)
+            val = val.clone()
+            val[miss] = torch.where(oko, -vo, torch.zeros_like(vo))
+        return val
+
+    def _gumbel(self, o, srows, logits, value, amp):
+        dev = self.device
+        n = srows.numel()
+        legal = o["legal"][srows].bool()
+        lg = logits.masked_fill(~legal, float("-inf"))
+        pi = torch.softmax(lg, -1)
+        g = -torch.log(-torch.log(torch.rand(n, 9, generator=self.tgen).clamp(1e-20, 1 - 1e-7))).to(dev)
+        score0 = (g + lg).masked_fill(~legal, float("-inf"))
+        m = min(self.m, 9)
+        cand = torch.argsort(score0, -1, descending=True)[:, :m]  # [n, m]
+        n_legal = legal.sum(-1)
+        rem = torch.arange(m, device=dev)[None, :] < n_legal.clamp_max(m)[:, None]  # [n, m] still in the race
+        qsum = torch.zeros(n, 9, device=dev)
+        visits = torch.zeros(n, 9, device=dev)
+        # the opponent's reply distribution (phase 0: its true policy; no decision: a dummy slot)
+        opp_rows = srows ^ 1
+        opp_has = o["valid"][opp_rows].bool() & ~o["forced"][opp_rows].bool()
+        y = torch.softmax(self.logits_all[opp_rows].masked_fill(o["legal"][opp_rows] == 0, float("-inf")), -1).nan_to_num(0.0)
+        y = torch.where(opp_has[:, None], y, torch.nn.functional.one_hot(torch.zeros(n, dtype=torch.long, device=dev), 9).float())
+        phases = max(1, int(torch.tensor(float(m)).log2().ceil()))
+        v0 = value  # [n] the network's value of the current position
+
+        def sigma():
+            sum_n = visits.sum(-1)
+            vis = visits > 0
+            q = qsum / visits.clamp_min(1)
+            pv = (pi * vis).sum(-1)
+            mix = (v0 + sum_n / pv.clamp_min(1e-12) * (pi * q * vis).sum(-1)) / (1 + sum_n)
+            mix = torch.where(pv > 0, mix, v0)
+            qc = torch.where(vis, q, mix[:, None]).masked_fill(~legal, 0.0)
+            lo = qc.masked_fill(~legal, float("inf")).min(-1, keepdim=True).values
+            hi = qc.masked_fill(~legal, float("-inf")).max(-1, keepdim=True).values
+            qh = ((qc - lo) / (hi - lo).clamp_min(1e-8)).masked_fill(~legal, 0.0)
+            return (50 + visits.max(-1, keepdim=True).values) * 0.1 * qh
+
+        for ph in range(phases):
+            k_rem = rem.sum(-1)
+            per = (self.sims // (phases * k_rem.clamp_min(1))).clamp_min(1)  # [n] simulations per candidate this round
+            S = int(per.max())
+            seeds = torch.randint(1, 2**62, (n, S), generator=self.gen)
+            reply = torch.multinomial(y.cpu(), S, replacement=True)  # [n, S] (shared by the round's candidates)
+            job = rem[:, :, None] & (torch.arange(S, device=dev)[None, None, :] < per[:, None, None])  # [n, m, S]
+            jr, jc, js = torch.nonzero(job, as_tuple=True)
+            own = cand[jr, jc]
+            val = self._sim(srows[jr], own, reply[jr.cpu(), js.cpu()].to(dev), amp, seeds[jr.cpu(), js.cpu()])
+            qsum.view(-1).index_add_(0, jr * 9 + own, val)
+            visits.view(-1).index_add_(0, jr * 9 + own, torch.ones_like(val))
+            if ph < phases - 1:  # (keep the better half by gumbel + logit + sigma)
+                sc = (score0 + sigma()).gather(1, cand).masked_fill(~rem, float("-inf"))
+                keep_n = (k_rem + 1) // 2
+                ranks = torch.argsort(torch.argsort(sc, -1, descending=True), -1)
+                rem = rem & (ranks < keep_n[:, None])
+        sg = sigma()
+        sc = (score0 + sg).gather(1, cand).masked_fill(~rem, float("-inf"))
+        action = cand.gather(1, sc.argmax(-1, keepdim=True)).squeeze(1)
+        target = torch.softmax(lg + sg, -1)
+        self.kl_target += float((target * (torch.log(target.clamp_min(1e-12)) - torch.log(pi.clamp_min(1e-12)))).nan_to_num(0.0).sum())
+        return action, target
+
     def __call__(self, o: dict, rows: torch.Tensor, h: torch.Tensor, amp: bool):
         dev = self.device
         with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
-            logits, _, h_new = self.model.step(o["ids"][rows], o["floats"][rows], o["events"][rows], o["n_events"][rows],
-                                               o["legal"][rows], h)
+            logits, value, h_new = self.model.step(o["ids"][rows], o["floats"][rows], o["events"][rows], o["n_events"][rows],
+                                                   o["legal"][rows], h)
         logits = logits.float()
         legal = o["legal"][rows].bool()
-        search = ~o["forced"][rows].bool() & (legal.sum(-1) > 1)
+        pi_all = torch.softmax(logits.masked_fill(~legal, float("-inf")), -1)
+        search = ~o["forced"][rows].bool() & (legal.sum(-1) > 1) & (pi_all.max(-1).values < self.skip)
         srows = rows[search]
         if srows.numel() == 0:
             return logits, h_new.float()
+        if self.mode == "gumbel":
+            pv = torch.softmax(value.float(), -1)
+            action, target = self._gumbel(o, srows, logits[search], (pv[:, 0] - pv[:, 1])[search], amp)
+            pi_plain = pi_all[search]
+            self.switch_mass += float((action >= 4).float().sum())
+            self.plain_switch_mass += float(pi_plain[:, 4:].sum())
+            self.agree += float((action == pi_plain.argmax(-1)).float().sum())
+            self.decisions += srows.numel()
+            out = logits.clone()
+            out[search] = torch.full_like(out[search], float("-inf")).scatter(1, action[:, None], 0.0)
+            return out, h_new.float()
         n = srows.numel()
         own_ok = o["legal"][srows].bool()
         opp_rows = srows ^ 1
@@ -209,7 +303,10 @@ def main() -> None:
     ap.add_argument("checkpoint", help="a {cfg, model} checkpoint (read with weights_only=True)")
     ap.add_argument("--games", type=int, default=400)
     ap.add_argument("--k", type=int, default=4, help="the opponent's most likely slots searched")
-    ap.add_argument("--mode", choices=("nash", "prior", "rnash"), default="prior")
+    ap.add_argument("--mode", choices=("nash", "prior", "rnash", "gumbel"), default="prior")
+    ap.add_argument("--sims", type=int, default=16, help="gumbel: simulations per decision")
+    ap.add_argument("--m", type=int, default=4, help="gumbel: own candidates (Gumbel-top-m)")
+    ap.add_argument("--skip", type=float, default=1.01, help="no search where the network's top move has probability >= this")
     ap.add_argument("--seeds", type=int, default=1, help="dice seeds per (own, opponent) pair")
     ap.add_argument("--eta", type=float, default=0.1, help="prior mode: pi exp(Q / eta)")
     ap.add_argument("--iters", type=int, default=200, help="nash mode: regret-matching iterations")
@@ -224,7 +321,7 @@ def main() -> None:
     device = torch.device(args.device)
     model = load_weights_only(args.checkpoint, device)
     searcher = SearchPlayer(model, k=args.k, mode=args.mode, eta=args.eta, iters=args.iters if args.mode == "nash" else 50,
-                            seeds=args.seeds)
+                            seeds=args.seeds, sims=args.sims, m=args.m, skip=args.skip)
     searcher.temperature = 1.0  # (sample the search's distribution as it is)
     plain = evalmod.SelfPlayPlayer(model)
     plain.temperature = args.temperature
@@ -232,11 +329,14 @@ def main() -> None:
     r = evalmod.play(searcher, plain, games=args.games, tables=args.tables, teams=(args.teams_a, args.teams_b), threads=args.threads,
                      seed=args.seed, device=device)
     per = searcher.evals / max(searcher.decisions, 1)
-    print(f"search ({args.mode}, k={args.k}, eta={args.eta}, seeds={args.seeds}) vs the plain network: {100 * r['score']:.1f}% +- {100 * r['se']:.1f} over {r['games']} "
+    desc = (f"gumbel, sims={args.sims}, m={args.m}" if args.mode == "gumbel" else f"{args.mode}, k={args.k}, eta={args.eta}, seeds={args.seeds}") + \
+        (f", skip={args.skip}" if args.skip <= 1 else "")
+    print(f"search ({desc}) vs the plain network: {100 * r['score']:.1f}% +- {100 * r['se']:.1f} over {r['games']} "
           f"games ({r['wins']}-{r['losses']}-{r['ties']}); {per:.1f} evaluations per searched decision; {time.time() - t0:.0f} s")
     dn = max(searcher.decisions, 1)
     print(f"  searched decisions: switch probability {searcher.switch_mass / dn:.1%} (the network's own: "
-          f"{searcher.plain_switch_mass / dn:.1%}); the search's most likely move = the network's in {searcher.agree / dn:.1%}")
+          f"{searcher.plain_switch_mass / dn:.1%}); the search's most likely move = the network's in {searcher.agree / dn:.1%}"
+          + (f"; KL(target || policy) {searcher.kl_target / dn:.3f}" if args.mode == "gumbel" else ""))
 
 
 if __name__ == "__main__":
