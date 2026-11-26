@@ -19,6 +19,9 @@ optimizer state lines up with the first parameters):
                   move set (multi-label, that Pokemon's token)
     critic        a privileged value head for training only: the value token's output (detached) plus the opponent's true
                   team and its action this turn; its own embeddings. Never used in play
+    cumulants     Ataraxos's "expected cumulants" (general value functions): from the value token (not detached: they shape the
+                  network), the discounted sums of 6 per-decision quantities of the board the player sees (board_quantities:
+                  HP lost, faints and statuses gained, each side) at 2 discounts (CUM_GAMMAS), standardized
 """
 from __future__ import annotations
 
@@ -55,6 +58,7 @@ class Config:
     oppact_head: bool = False
     belief_heads: bool = False
     critic: bool = False
+    cumulants: bool = False
 
     @property
     def n_oppact(self) -> int:
@@ -159,6 +163,45 @@ class PrivCritic(nn.Module):
         return self.head(torch.cat([feat.float(), pooled, self.act(act.long())], dim=-1))
 
 
+CUM_NAMES = ("own HP lost", "own faints", "own statuses gained", "opp HP lost", "opp faints", "opp statuses gained")
+CUM_GAMMAS = (0.7, 0.95)  # (horizons of ~3 and ~20 decisions)
+N_CUM = len(CUM_NAMES) * len(CUM_GAMMAS)  # (outputs, ordered [gamma][quantity])
+
+
+def board_quantities(ids: torch.Tensor, floats: torch.Tensor) -> torch.Tensor:
+    """[..., 6] from a row's own view of the board (public information only): own HP (sum of the HP fractions), own Pokemon
+    left, own Pokemon with a status (sleep, burn, freeze, paralysis, poison), and the same for the opponent, whose unrevealed
+    Pokemon count as healthy and at full HP (teams of 6)."""
+    ids, f = ids.long(), floats.float()
+    own_sp, own_st, opp_sp, opp_st = ids[..., 0:6], ids[..., 6:12], ids[..., 36:42], ids[..., 42:48]
+    own_hp = f[..., 0:60].unflatten(-1, (6, 10))[..., 0]
+    opp_hp = f[..., 60:102].unflatten(-1, (6, 7))[..., 1]
+    own_alive = (own_sp > 0) & (own_hp > 0)
+    rev = opp_sp > 0
+    opp_alive = rev & (opp_hp > 0)
+    hidden = (6 - rev.sum(-1)).clamp_min(0).float()
+    statused = lambda st, alive: ((st >= 1) & (st <= 6) & alive).sum(-1).float()  # noqa: E731
+    return torch.stack([(own_hp * own_alive).sum(-1), own_alive.sum(-1).float(), statused(own_st, own_alive),
+                        (opp_hp * opp_alive).sum(-1) + hidden, opp_alive.sum(-1).float() + hidden, statused(opp_st, opp_alive)], -1)
+
+
+class CumulantHead(nn.Module):
+    """The cumulant predictions, standardized: returns = mean + scale * net(x). mean and scale are buffers, set once from the
+    first iteration's targets (zero until then)."""
+
+    def __init__(self, d: int):
+        super().__init__()
+        self.net = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 256), nn.GELU(), nn.Linear(256, N_CUM))
+        self.register_buffer("mean", torch.zeros(N_CUM))
+        self.register_buffer("scale", torch.zeros(N_CUM))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+    def returns(self, x: torch.Tensor) -> torch.Tensor:
+        return self.mean + self.scale * self.net(x).float()
+
+
 class SelfPlayModel(nn.Module):
     N_TOKENS = 16
 
@@ -195,11 +238,13 @@ class SelfPlayModel(nn.Module):
             self.belief_moves = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, cfg.n_moves))
         if cfg.critic:
             self.critic = PrivCritic(cfg)
+        if cfg.cumulants:
+            self.cumulant = CumulantHead(d)
 
     def new_head_parameters(self) -> list:
         """The v2 heads' parameters (absent from v1 checkpoints)."""
         out = []
-        for name in ("oppact", "belief_species", "belief_moves", "critic"):
+        for name in ("oppact", "belief_species", "belief_moves", "critic", "cumulant"):
             if hasattr(self, name):
                 out += list(getattr(self, name).parameters())
         return out

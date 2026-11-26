@@ -10,7 +10,7 @@
 #      against selfplay_v1.pt. Results: $WORK/forks.md (a table, updated after each feature).
 #
 # Settings (environment variables):
-#   VARIANTS    the features (default: H_oppact C_belief A_critic B_dice G_lookahead D_burnin D_chunk16)
+#   VARIANTS    the features (default: H_oppact C_belief A_critic B_dice G_lookahead D_burnin D_chunk16 K_cumulants)
 #   ITERATIONS  per feature (default 250)
 #   WORK        the output folder (default /root/work/forks_v2)
 #   BASE        the starting weights (default selfplay/models/selfplay_v1.pt)
@@ -23,7 +23,7 @@ cd "$(dirname "$0")/.."
 REPO=$(pwd)
 BASE=${BASE:-$REPO/selfplay/models/selfplay_v1.pt}
 WORK=${WORK:-/root/work/forks_v2}
-VARIANTS=${VARIANTS:-"H_oppact C_belief A_critic B_dice G_lookahead D_burnin D_chunk16"}
+VARIANTS=${VARIANTS:-"H_oppact C_belief A_critic B_dice G_lookahead D_burnin D_chunk16 K_cumulants"}
 ITERATIONS=${ITERATIONS:-250}
 BASE_FLAGS=${BASE_FLAGS:-"--games 4096 --turns 16 --batch-chunks 1024 --accum 3 --lr-scale 0.5 --adv-cap-quantile 0.95 --adv-rescale rms --start-iteration 307 --value-warmup 0 --value-all"}
 PY=${PYTHON:-python}

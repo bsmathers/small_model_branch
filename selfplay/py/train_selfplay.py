@@ -45,7 +45,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from model import EVENT_CAP, Config, SelfPlayModel, count_parameters, trim_events  # noqa: E402
+from model import CUM_GAMMAS, CUM_NAMES, EVENT_CAP, Config, SelfPlayModel, board_quantities, count_parameters, trim_events  # noqa: E402
 from pkrl import Env  # noqa: E402
 import evaluate as evalmod  # noqa: E402
 from cpus import available_cpus  # noqa: E402
@@ -136,6 +136,11 @@ class Collector:
             self.buf["priv_floats"] = torch.zeros(T, R, e0.PRIV_FLOATS, dtype=torch.float16, device=dev)
         if v.critic:
             self.buf["cprobs"] = torch.zeros(T, R, 3, dtype=torch.float16, device=dev)
+        if v.cumulant_weight:  # (K) the cumulant predictions while playing (bootstraps), then the standardized targets
+            n_cum = len(CUM_NAMES) * len(CUM_GAMMAS)
+            self.buf["cum"] = torch.zeros(T, R, n_cum, dtype=torch.float32, device=dev)
+            self.buf["cum_t"] = torch.zeros(T, R, n_cum, dtype=torch.float16, device=dev)
+            self.buf["cum_ok"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
         if v.dice_k:
             self.buf["dice_v"] = torch.zeros(T, R, dtype=torch.float32, device=dev)
             self.buf["dice_ok"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
@@ -172,9 +177,10 @@ class Collector:
         legal = o["legal"].clone()
         legal[~valid, 0] = 1  # (invalid rows: a dummy legal slot, so their outputs stay finite)
         out = (self.step or act_step)(model, o["ids"], o["floats"], o["events"], o["n_events"], legal, h_prev, amp=amp,
-                                      features=self.v2.critic)
+                                      features=self.v2.critic or bool(self.v2.cumulant_weight))
         logits, value, h_new = out[:3]
-        self.feat = out[3][:, -1].float() if self.v2.critic else None  # (the value token's output: the critic's input)
+        # (the value token's output: the critic's and the cumulant head's input)
+        self.feat = out[3][:, -1].float() if (self.v2.critic or self.v2.cumulant_weight) else None
         return o, valid, first, h_prev, logits, value, h_new
 
     def _branch_values(self, model, env, rows: torch.Tensor, own: torch.Tensor, opp: torch.Tensor, seeds: torch.Tensor,
@@ -233,6 +239,8 @@ class Collector:
                 if self.v2.critic:
                     cl = model.critic(self.feat, o["priv_ids"], o["priv_floats"], cls).float()
                     b["cprobs"][t, r0:r1] = torch.softmax(torch.nan_to_num(cl), -1).half()
+                if self.v2.cumulant_weight:
+                    b["cum"][t, r0:r1] = torch.nan_to_num(model.cumulant.returns(self.feat).float())
                 if "priv_ids" in b:
                     b["priv_ids"][t, r0:r1] = o["priv_ids"]
                     b["priv_floats"][t, r0:r1] = o["priv_floats"].half()
@@ -260,7 +268,7 @@ class Collector:
         b["ended"].copy_(self._ended)
         b["outcome"].copy_(self._outcome)
         # the next decisions' predictions, to bootstrap the games still running
-        vs, fs, ps, cs = [], [], [], []
+        vs, fs, ps, cs, ks, qs = [], [], [], [], [], []
         for i in range(len(self.envs)):
             r0, r1 = self.rows[i]
             o, valid, first, _, _, value, _ = self._forward(model, self.obs[i], self.h[r0:r1], amp)
@@ -269,9 +277,14 @@ class Collector:
             if self.v2.critic:  # (the opponent's action at the next decision is not known yet: the 'unknown' class)
                 none = torch.full((r1 - r0,), self.n_moves + self.n_species, dtype=torch.long, device=self.device)
                 cs.append(torch.softmax(torch.nan_to_num(model.critic(self.feat, o["priv_ids"], o["priv_floats"], none).float()), -1))
+            if self.v2.cumulant_weight:
+                ks.append(torch.nan_to_num(model.cumulant.returns(self.feat).float()))
+                qs.append(board_quantities(o["ids"], o["floats"]))
         self.boot = {"valid": torch.cat(vs), "first": torch.cat(fs), "probs": torch.cat(ps)}
         if cs:
             self.boot["cprobs"] = torch.cat(cs)
+        if ks:
+            self.boot["cum"], self.boot["q"] = torch.cat(ks), torch.cat(qs)
         return b
 
     def _counterfactuals(self, model, env, t: int, r0: int, o: dict, valid: torch.Tensor, act_host: torch.Tensor,
@@ -353,12 +366,13 @@ class V2Options:
     look_eta: float = 0.2  # the target pi_b * exp(Q / eta)
     look_weight: float = 0.5
     burn_in: int = 0  # D: decisions replayed without gradient before each chunk
+    cumulant_weight: float = 0.0  # K: the expected-cumulant heads (model.CUM_NAMES at model.CUM_GAMMAS)
     aux_warmup: int = 0  # iterations (of this process) training only the new heads
     seed: int = 0
 
     def heads(self) -> tuple:
         return tuple(n for n, on in (("oppact", self.oppact_weight > 0), ("belief", self.belief_weight > 0), ("critic", self.critic),
-                                     ("look", self.look_frac > 0)) if on)
+                                     ("look", self.look_frac > 0), ("cumulant", self.cumulant_weight > 0)) if on)
 
 
 # ---------------------------------------------------------------- targets
@@ -414,6 +428,68 @@ def targets(b: dict, boot: dict, lam_adv: float, lam_val: float, probs_key: str 
         next_g = torch.where(valid[:, None], g_t, next_g)
         next_a = torch.where(valid, a_t, next_a)
     return adv, tgt
+
+
+@torch.no_grad()
+def cumulant_targets(b: dict, boot: dict) -> tuple[torch.Tensor, torch.Tensor]:
+    """K: each decision's discounted cumulant returns [T, R, len(CUM_GAMMAS) * 6] (ordered [gamma][quantity]) and where they
+    are known [T, R]. A decision's cumulants are the change of board_quantities (its own view) from it to its row's next
+    decision: HP lost and faints on each side, statuses gained on each side. G = c + gamma * G(next decision); at a game's
+    end, G(end) = 0 and the end state is the last observed one with the loser's side emptied (the winner's last-turn change is
+    not observed); at the end of the iteration, the bootstrap decision's predicted returns. A decision whose successor is not
+    known (its row's last decision of the iteration with no bootstrap) gets its own prediction (no loss on it)."""
+    T, R = b["valid"].shape
+    dev = b["valid"].device
+    q = board_quantities(b["ids"], b["floats"])  # [T, R, 6]
+    pred = b["cum"].float()
+    k = len(CUM_GAMMAS)
+    sign = torch.tensor([1.0, 1.0, -1.0, 1.0, 1.0, -1.0], device=dev)  # (losses: q_t - q_next; statuses gained: q_next - q_t)
+    gam = torch.tensor(CUM_GAMMAS, device=dev).repeat_interleave(6)
+    player = torch.arange(R, device=dev) % 2
+    game = torch.arange(R, device=dev) // 2
+    nan = float("nan")
+    has = boot["valid"] & ~boot["first"]
+    next_q = torch.where(has[:, None], boot["q"], torch.full((R, 6), nan, device=dev))
+    next_g = torch.where(has[:, None], boot["cum"], torch.full((R, 6 * k), nan, device=dev))
+    term = torch.zeros(R, dtype=torch.long, device=dev)  # (a game end since the row's next decision: 1 won, -1 lost, 2 tie)
+    G = torch.zeros(T, R, 6 * k, device=dev)
+    ok = torch.zeros(T, R, dtype=torch.bool, device=dev)
+    for t in range(T - 1, -1, -1):
+        ended = b["ended"][t][game]
+        o = b["outcome"][t][game].long()
+        mine = torch.where(player == 0, o, -o)
+        term = torch.where(ended, torch.where(mine == 0, torch.full_like(mine, 2), mine), term)
+        next_g = torch.where(ended[:, None], torch.zeros_like(next_g), next_g)
+        valid = b["valid"][t]
+        qt = q[t]
+        q_end = torch.cat([torch.where((term == -1)[:, None], torch.zeros_like(qt[:, :3]), qt[:, :3]),
+                           torch.where((term == 1)[:, None], torch.zeros_like(qt[:, 3:]), qt[:, 3:])], -1)
+        qn = torch.where((term != 0)[:, None], q_end, next_q)
+        g_t = ((qt - qn) * sign).repeat(1, k) + gam * next_g
+        known = torch.isfinite(g_t).all(-1)
+        G[t] = torch.where(valid[:, None], torch.where(known[:, None], g_t, pred[t]), 0.0)
+        ok[t] = valid & known
+        next_q = torch.where(valid[:, None], qt, next_q)
+        next_g = torch.where(valid[:, None], G[t], next_g)
+        term = torch.where(valid, torch.zeros_like(term), term)
+    return G, ok
+
+
+def set_cumulant_targets(b: dict, boot: dict, models: tuple) -> dict:
+    """Fills b["cum_t"] (standardized: (G - mean) / scale, clamped to +-8) and b["cum_ok"]. The first call sets each model's
+    cumulant mean and scale from these returns (they stay fixed after). Returns statistics for the log."""
+    G, ok = cumulant_targets(b, boot)
+    head = models[0].cumulant
+    if not bool((head.scale > 0).all()):
+        sel = G[ok]
+        mean, scale = sel.mean(0), sel.std(0).clamp_min(1e-3)
+        for m in models:
+            m.cumulant.mean.copy_(mean)
+            m.cumulant.scale.copy_(scale)
+    z = ((G - head.mean) / head.scale).clamp(-8, 8)
+    b["cum_t"].copy_(z.half())
+    b["cum_ok"].copy_(ok)
+    return {"known": float(ok.sum() / b["valid"].sum().clamp_min(1))}
 
 
 def cap_and_filter(adv: torch.Tensor, eligible: torch.Tensor, cap_quantile: float, filter_quantile: float, filter_min: float,
@@ -547,6 +623,11 @@ def decision_terms(model, h, ids, floats, events, n_events, legal_u8, m, first, 
             ce = -(aux["tgt_c"] * torch.log_softmax(cl, -1)).sum(-1)
             extra["critic"] = (ce * fm).sum()
             extra["critic_n"] = fm.sum()
+        if "cumulant" in heads:  # K: the standardized cumulant returns (squared error; the value token not detached)
+            ok = aux["cum_ok"] & m
+            se = ((model.cumulant(x[:, -1]).float() - aux["cum_t"]) ** 2).mean(-1)
+            extra["cumulant"] = (se * ok.float()).sum()
+            extra["cumulant_n"] = ok.float().sum()
         if "look" in heads:  # G: KL(pi_b * exp(Q / eta) || pi) over the legal slots, on the decisions with lookahead values
             ok = aux["q_ok"] & m
             tl = (lp_old + aux["q"] / look_eta).masked_fill(~legal, NEG)
@@ -631,6 +712,9 @@ def aux_inputs(b: dict, tt: torch.Tensor, rr: torch.Tensor, real: torch.Tensor, 
         drop = ((tt * 7919 + rr * 104729) % 1000) < int(1000 * v2.critic_act_dropout)
         aux["act_in"] = torch.where(drop, torch.full_like(lab, none), lab)
         aux["tgt_c"] = tgt_c[tt, rr].float()
+    if "cumulant" in heads:
+        aux["cum_t"] = b["cum_t"][tt, rr].float()
+        aux["cum_ok"] = b["cum_ok"][tt, rr] & real
     if "look" in heads:
         aux["q"] = b["q"][tt, rr].float()
         aux["q_ok"] = b["q_ok"][tt, rr] & real
@@ -673,7 +757,8 @@ def chunk_loss(model, b: dict, idx: torch.Tensor, adv: torch.Tensor, tgt: torch.
     step = step or decision_terms
     v2 = v2 or V2Options()
     heads = tuple(hd for hd in v2.heads() if (hd != "critic" or hasattr(model, "critic")) and (hd != "look" or "q" in b)
-                  and (hd != "oppact" or hasattr(model, "oppact")) and (hd != "belief" or hasattr(model, "belief_species")))
+                  and (hd != "oppact" or hasattr(model, "oppact")) and (hd != "belief" or hasattr(model, "belief_species"))
+                  and (hd != "cumulant" or hasattr(model, "cumulant")))
     B, L, _ = idx.shape
     t, r = idx[..., 0], idx[..., 1]
     real = t >= 0
@@ -706,8 +791,9 @@ def chunk_loss(model, b: dict, idx: torch.Tensor, adv: torch.Tensor, tgt: torch.
     loss = policy_weight * pol_sum / n_pol.clamp_min(1) + args.value_weight * val_sum / n_val.clamp_min(1)
     d = n_pol.clamp_min(1)
     stats = {"clip_frac": clip_sum.detach() / d, "kl_behavior": kl_sum.detach() / d, "entropy": ent_sum.detach() / d, "n": n_pol + n_val}
-    weights = {"oppact": v2.oppact_weight, "belief": v2.belief_weight, "critic": v2.critic_weight, "look": v2.look_weight}
-    for key in ("oppact", "belief", "critic", "look"):
+    weights = {"oppact": v2.oppact_weight, "belief": v2.belief_weight, "critic": v2.critic_weight, "look": v2.look_weight,
+               "cumulant": v2.cumulant_weight}
+    for key in ("oppact", "belief", "critic", "look", "cumulant"):
         if key in extra:
             mean = extra[key] / extra[key + "_n"].clamp_min(1)
             loss = loss + weights[key] * mean
@@ -926,6 +1012,7 @@ def main() -> None:
     ap.add_argument("--look-eta", type=float, default=0.2, help="G: the target pi_b * exp(Q / eta)")
     ap.add_argument("--look-weight", type=float, default=0.5)
     ap.add_argument("--burn-in", type=int, default=0, help="D: decisions replayed without gradient before each chunk")
+    ap.add_argument("--cumulant-weight", type=float, default=0.0, help="K: the expected-cumulant heads' loss weight (0: off)")
     ap.add_argument("--aux-warmup", type=int, default=0, help="iterations of this process that train only the new heads")
     ap.add_argument("--chunk", type=int, default=8)
     ap.add_argument("--lr-scale", type=float, default=1.0, help="a multiplier on the scheduled learning rate")
@@ -990,17 +1077,18 @@ def main() -> None:
     v2 = V2Options(oppact_weight=args.oppact_weight, belief_weight=args.belief_weight, critic=args.critic, critic_weight=args.critic_weight,
                    critic_warmup=args.critic_warmup, critic_act_dropout=args.critic_act_dropout, dice_k=args.dice_k, look_frac=args.look_frac,
                    look_seeds=args.look_seeds, look_eta=args.look_eta, look_weight=args.look_weight, burn_in=args.burn_in,
-                   aux_warmup=args.aux_warmup, seed=args.seed)
+                   aux_warmup=args.aux_warmup, seed=args.seed, cumulant_weight=args.cumulant_weight)
     latest = out / "latest.pt"
     ck = torch.load(latest, map_location=device, weights_only=False) if latest.exists() else None
     init_ck = torch.load(os.path.expanduser(args.init), map_location="cpu", weights_only=False) if (args.init and ck is None) else None
     base = (ck or init_ck or {}).get("cfg") or {"d": args.width, "layers": args.layers, "ff": args.ff}
     # (a checkpoint's own heads are kept, whatever the flags, so its weights load; the flags add heads)
     cfg = Config(**{**base, "oppact_head": base.get("oppact_head", False) or v2.oppact_weight > 0,
-                    "belief_heads": base.get("belief_heads", False) or v2.belief_weight > 0, "critic": base.get("critic", False) or v2.critic})
+                    "belief_heads": base.get("belief_heads", False) or v2.belief_weight > 0, "critic": base.get("critic", False) or v2.critic,
+                    "cumulants": base.get("cumulants", False) or v2.cumulant_weight > 0})
     args.width, args.layers, args.ff = cfg.d, cfg.layers, cfg.ff
     model = SelfPlayModel(cfg).to(device)
-    head_names = ("oppact.", "belief_species.", "belief_moves.", "critic.")
+    head_names = ("oppact.", "belief_species.", "belief_moves.", "critic.", "cumulant.")
 
     def load_weights(mod, weights, what):
         missing, unexpected = mod.load_state_dict(weights, strict=False)
@@ -1110,6 +1198,7 @@ def main() -> None:
                 check_compiled(model, collector, b, args, amp, train_step, act, chunks_per_step, say, v2=v2)
                 checked = True
             adv, tgt = targets(b, collector.boot, args.lambda_adv, args.lambda_value, dice=bool(v2.dice_k))
+            cum_stats = set_cumulant_targets(b, collector.boot, (model, ema)) if v2.cumulant_weight else None
             tgt_c, adv_from = None, "value"
             if v2.critic:
                 adv_c, tgt_c = targets(b, collector.boot, args.lambda_adv, args.lambda_value, probs_key="cprobs", dice=bool(v2.dice_k))
@@ -1210,7 +1299,9 @@ def main() -> None:
             mem = torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0.0
             v2_note = ""
             if aux_sums or v2.dice_k or v2.look_frac:
-                parts_ = [f"{k} {aux_sums[k]:.4f}" for k in ("oppact", "oppact_acc", "belief", "critic", "look") if k in aux_sums]
+                parts_ = [f"{k} {aux_sums[k]:.4f}" for k in ("oppact", "oppact_acc", "belief", "critic", "look", "cumulant") if k in aux_sums]
+                if cum_stats is not None:
+                    parts_.append(f"cumulant targets known {cum_stats['known']:.0%}")
                 if "look_n" in aux_sums:
                     parts_.append(f"lookahead decisions per step {aux_sums['look_n']:,.0f}")
                 if v2.critic:
