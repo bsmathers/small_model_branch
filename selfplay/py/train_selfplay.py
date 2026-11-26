@@ -379,13 +379,17 @@ class V2Options:
 
 
 @torch.no_grad()
-def targets(b: dict, boot: dict, lam_adv: float, lam_val: float, probs_key: str = "probs", dice: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+def targets(b: dict, boot: dict, lam_adv: float, lam_val: float, probs_key: str = "probs", dice: bool = False,
+            luck: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Advantages [T, R] and outcome targets [T, R, 3] (from each row's player's side: win, loss, tie), going backward
     through each row's decisions; an `ended` game's outcome is the next step for its players' last decisions.
     probs_key: the predictions to use ("probs": the value head; "cprobs": the privileged critic, with boot[probs_key]).
     dice (B): where a decision's successor is the very next step (a decision or the game's end) and all its dice-seed
     branches have a value, the advantage's one-step term uses their mean (b["dice_v"]) instead of the outcome that happened:
-    the same expectation, without that turn's dice. The outcome targets are unchanged."""
+    the same expectation, without that turn's dice. The outcome targets are unchanged.
+    luck [T, R] (optional): a zero-mean luck correction per decision (observed chance outcomes of its turn minus their
+    expectation given both players' choices, scaled): subtracted from the decision's one-step error before the GAE sum, so
+    the advantage carries less of the turn's luck; the outcome targets are unchanged."""
     T, R = b["valid"].shape
     dev = b["valid"].device
     probs = b[probs_key].float()
@@ -417,7 +421,7 @@ def targets(b: dict, boot: dict, lam_adv: float, lam_val: float, probs_key: str 
             immediate = ended | (b["valid"][t + 1] if t + 1 < T else has)
             use = b["dice_ok"][t] & immediate
             nv = torch.where(use, b["dice_v"][t], nv)
-        a_t = (nv - vt) + lam_adv * next_a
+        a_t = (nv - vt - (luck[t] if luck is not None else 0.0)) + lam_adv * next_a
         np_ = torch.where(torch.isnan(next_p), probs[t], next_p)
         ng = torch.where(torch.isnan(next_g), probs[t], next_g)
         g_t = (1 - lam_val) * np_ + lam_val * ng
