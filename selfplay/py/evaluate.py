@@ -10,6 +10,7 @@ Options, after the path (comma-separated): PLAYER@nomem,nolog,t=0.5
     nomem     the recurrent state is zeroed at every decision: the player keeps no memory (only the current input)
     nolog     the battle-log events are emptied: the self-play model then sees only the board (its "last turn" fields are
               not read either); the 1.3M models never read the log
+    nodmg     the damage matrix (the floats after the board's 175) zeroed: how much a v2 model relies on it
     t=X       this player's sampling temperature (0: argmax), instead of --temperature
 e.g. sp:RUN/ema_10300.pt@nomem vs sp:RUN/ema_10300.pt: how much the memory is worth.
 
@@ -107,8 +108,8 @@ class PolicyValuePlayer:
 class Ablated:
     """A player with its memory and/or its battle log removed, or its own temperature (make_player's PLAYER@options)."""
 
-    def __init__(self, player, nomem: bool = False, nolog: bool = False, temperature: float | None = None):
-        self.player, self.nomem, self.nolog, self.temperature = player, nomem, nolog, temperature
+    def __init__(self, player, nomem: bool = False, nolog: bool = False, temperature: float | None = None, nodmg: bool = False):
+        self.player, self.nomem, self.nolog, self.temperature, self.nodmg = player, nomem, nolog, temperature, nodmg
         self.d = player.d
 
     def __call__(self, o: dict, rows: torch.Tensor, h: torch.Tensor, amp: bool):
@@ -116,6 +117,10 @@ class Ablated:
             o = dict(o)
             o["events"] = torch.zeros_like(o["events"])
             o["n_events"] = torch.zeros_like(o["n_events"])
+        if self.nodmg:  # (the damage matrix zeroed: floats after the 175 board floats)
+            o = dict(o)
+            o["floats"] = o["floats"].clone()
+            o["floats"][:, 175:] = 0
         if self.nomem:
             h = torch.zeros_like(h)
         return self.player(o, rows, h, amp)
@@ -132,18 +137,20 @@ def make_player(spec: str, device):
         raise ValueError(f"player {spec!r}: expected sp:PATH or pv:PATH (optionally @nomem,nolog,t=X)")
     if not opts:
         return player
-    nomem = nolog = False
+    nomem = nolog = nodmg = False
     temperature = None
     for o in opts.split(","):
         if o == "nomem":
             nomem = True
         elif o == "nolog":
             nolog = True
+        elif o == "nodmg":
+            nodmg = True
         elif o.startswith("t="):
             temperature = float(o[2:])
         else:
-            raise ValueError(f"player {spec!r}: unknown option {o!r} (nomem, nolog, t=X)")
-    return Ablated(player, nomem=nomem, nolog=nolog, temperature=temperature)
+            raise ValueError(f"player {spec!r}: unknown option {o!r} (nomem, nolog, nodmg, t=X)")
+    return Ablated(player, nomem=nomem, nolog=nolog, temperature=temperature, nodmg=nodmg)
 
 
 @torch.no_grad()

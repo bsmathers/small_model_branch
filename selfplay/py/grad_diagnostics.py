@@ -48,14 +48,14 @@ def diagnose(path: str, args, device) -> dict:
     adv, tgt = ts.targets(b, col.boot, args.lambda_adv, args.lambda_value)
     eligible = b["valid"] & ~b["forced"]
     adv, keep, thr, _, _ = ts.cap_and_filter(adv, eligible, args.adv_cap_quantile, args.filter_quantile, args.filter_min, args.adv_rescale)
-    chunks = ts.make_chunks_gpu(b["valid"], b["first"], 8)
+    chunks = ts.make_chunks_gpu(b["valid"], b["first"], args.chunk)
     chunks = chunks[torch.randperm(len(chunks), device=device, generator=torch.Generator(device=device).manual_seed(1))]
     B, K = args.batch_chunks, args.minibatches
     if len(chunks) < B * K:
         K = len(chunks) // B
         if K < 2:
             raise SystemExit(f"{path}: only {len(chunks)} chunks; use more --games or --turns")
-    targs = argparse.Namespace(value_all=False, clip=0.2, kl_behavior=0.1, value_weight=1.0)
+    targs = argparse.Namespace(value_all=args.value_all, clip=0.2, kl_behavior=0.1, value_weight=1.0)
     model.train()
     # (running sums, not every gradient: sum g, sum ||g||^2 per term, and the per-minibatch cosine)
     acc = {t: {"sum": None, "sq": 0.0, "norm": 0.0, "loss": 0.0} for t in ("policy", "value")}
@@ -78,8 +78,8 @@ def diagnose(path: str, args, device) -> dict:
         cos += float(torch.nn.functional.cosine_similarity(g["policy"], g["value"], 0))
     model.zero_grad(set_to_none=True)
     col.close()
-    decisions_per_batch = B * 8
-    run_decisions = args.run_batch_chunks * 8
+    decisions_per_batch = B * args.chunk
+    run_decisions = args.run_batch_chunks * args.chunk
 
     def stats(a_: dict) -> dict:
         mean = a_["sum"] / K
@@ -89,11 +89,12 @@ def diagnose(path: str, args, device) -> dict:
         # (the estimate's own spread, roughly ~ noise / (K sqrt(K/2)); below ~2 of these the signal is not resolved)
         resolution = 2 * noise / (K * math.sqrt(K / 2))
         noise_run = noise * decisions_per_batch / run_decisions
-        ok = signal > resolution
+        ok = signal > resolution and noise_run > 0
+        tiny = 1e-30  # (a term with no gradient at all, e.g. no decision kept: no noise, no signal; reported as not resolved)
         return {"norm": a_["norm"] / K, "signal": max(signal, 0.0), "noise": noise, "noise_run": noise_run, "resolved": ok,
-                "snr_run": signal / noise_run if ok else None, "snr_max": resolution / noise_run,
+                "snr_run": signal / noise_run if ok else None, "snr_max": resolution / max(noise_run, tiny),
                 "critical": decisions_per_batch * noise / signal if ok else None,
-                "critical_min": decisions_per_batch * noise / resolution, "mean": mean, "loss": a_["loss"] / K}
+                "critical_min": decisions_per_batch * noise / max(resolution, tiny), "mean": mean, "loss": a_["loss"] / K}
 
     sp, sv = stats(acc["policy"]), stats(acc["value"])
     cos_mean = float(torch.nn.functional.cosine_similarity(sp["mean"], sv["mean"], 0))
@@ -111,9 +112,12 @@ def main() -> None:
     ap.add_argument("--games", type=int, default=1024)
     ap.add_argument("--turns", type=int, default=64)
     ap.add_argument("--warmup-iterations", type=int, default=3)
-    ap.add_argument("--batch-chunks", type=int, default=128, help="chunks per minibatch (8 decisions each)")
+    ap.add_argument("--chunk", type=int, default=8, help="decisions per chunk (the run's --chunk; v2: 16)")
+    ap.add_argument("--value-all", action="store_true", help="the value term on every decision (the run's --value-all)")
+    ap.add_argument("--batch-chunks", type=int, default=128, help="chunks per minibatch (--chunk decisions each)")
     ap.add_argument("--minibatches", type=int, default=64, help="independent minibatches (more: small signals resolved)")
-    ap.add_argument("--run-batch-chunks", type=int, default=1024, help="the training run's chunks per step (the noise is scaled to it)")
+    ap.add_argument("--run-batch-chunks", type=int, default=1024, help="the training run's chunks per gradient step, accumulation "
+                                                                       "included (the noise is scaled to it; v2: 512 x 3 = 1536)")
     ap.add_argument("--magnet", type=float, default=0.013)
     ap.add_argument("--lambda-adv", type=float, default=0.5)
     ap.add_argument("--lambda-value", type=float, default=0.8)
@@ -153,9 +157,9 @@ def main() -> None:
         def crit(x):
             return f"{x['critical']:,.0f}" if x["resolved"] else f"> {x['critical_min']:,.0f} (not resolved)"
 
-        print(f"  signal / noise  policy {snr(p)}   value {snr(v)}   (one training step of {args.run_batch_chunks * 8:,} "
+        print(f"  signal / noise  policy {snr(p)}   value {snr(v)}   (one training step of {args.run_batch_chunks * args.chunk:,} "
               f"decisions; < 1: the step is mostly noise)")
-        print(f"  critical batch  policy {crit(p)}   value {crit(v)} decisions   (the run uses {args.run_batch_chunks * 8:,})")
+        print(f"  critical batch  policy {crit(p)}   value {crit(v)} decisions   (the run uses {args.run_batch_chunks * args.chunk:,})")
         print(f"  total norm      ~{r['total_run']:.3f} at the run's batch (clip {args.clip}: "
               f"{'mostly scaled down' if r['total_run'] > args.clip else 'mostly not clipped'})")
     if len(rows) > 1:
