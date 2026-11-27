@@ -50,8 +50,9 @@ class Expect(nn.Module):
 
 
 @torch.no_grad()
-def value_features(model, b: dict, amp: bool, rows_per_pass: int = 65536) -> torch.Tensor:
-    """[T, R, d] fp16: every valid decision's value-token output, from its recorded state (no recurrence needed)."""
+def value_features(model, b: dict, amp: bool, rows_per_pass: int = 8192) -> torch.Tensor:
+    """[T, R, d] fp16: every valid decision's value-token output, from its recorded state (no recurrence needed); in
+    passes of rows_per_pass (the acting batch's size: no more memory than acting needs)."""
     T, R = b["valid"].shape
     dev = b["valid"].device
     feat = torch.zeros(T, R, model.cfg.d, dtype=torch.float16, device=dev)

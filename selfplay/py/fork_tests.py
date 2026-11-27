@@ -69,7 +69,9 @@ VARIANTS = {
     # the exploiter: a best response to the frozen base (its 'vs base' score: how exploitable the base is), no magnet
     "XP_exploit": "--frozen-opponent {base} --magnet-scale 0",
     # the luck correction (luck.py): each turn re-run 4 times with fresh dice by the engine, g fitted online
-    "L1_luck": "--luck",  # the control with other games and sampling: how far two identical runs differ
+    "L1_luck": "--luck",
+    # regularization: the magnet x10 v2b's (0.5 -> 5: ~0.04, the 0.05-0.2 range of Rudolph et al. 2025's tuned PG methods)
+    "M10_magnet": "--magnet-scale 5",  # the control with other games and sampling: how far two identical runs differ
     "E1_sel": "--exit-frac 0.2 --exit-epg 1 --exit-select entropy",  # X6, the most uncertain 20% searched (same compute)
     "E2_part": "--exit-frac 0.2 --exit-epg 1 --exit-particles 4",  # X6, the search's worlds from 4 persistent particles
     "E3_epg2": "--exit-frac 0.2 --exit-epg 2",  # X6 at 2 lambda
