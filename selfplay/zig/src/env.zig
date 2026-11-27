@@ -689,12 +689,24 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
             };
         }
         if (pick == null) {
+            // a uniform pick among the species' pool sets with every seen move: rejection sampling first (exact: the
+            // first fitting draw of uniform proposals is uniform among the fitting sets), the full scan when it fails
             const list = env.by_species[@intFromEnum(mon.species)];
-            var count: usize = 0;
-            for (list) |cand| {
-                if (!hasAll(cand.moves, known)) continue;
-                count += 1;
-                if (r.uintLessThan(usize, count) == 0) pick = cand;
+            var tries: usize = 0;
+            while (list.len > 0 and tries < 64) : (tries += 1) {
+                const cand = list[r.uintLessThan(usize, list.len)];
+                if (hasAll(cand.moves, known)) {
+                    pick = cand;
+                    break;
+                }
+            }
+            if (pick == null) {
+                var count: usize = 0;
+                for (list) |cand| {
+                    if (!hasAll(cand.moves, known)) continue;
+                    count += 1;
+                    if (r.uintLessThan(usize, count) == 0) pick = cand;
+                }
             }
         }
         if (pick) |set| applySet(mon, set, known, r, fallbacks) else fallbacks.* += 1;

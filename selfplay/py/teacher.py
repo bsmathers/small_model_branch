@@ -22,8 +22,8 @@ from model import trim_events
 
 
 class GumbelTeacher:
-    def __init__(self, model, sims: int = 8, m: int = 4, cscale: float = 0.1, seed: int = 0):
-        self.model, self.sims, self.m, self.cscale = model, sims, m, cscale
+    def __init__(self, model, sims: int = 8, m: int = 4, cscale: float = 0.1, seed: int = 0, rescale: bool = True):
+        self.model, self.sims, self.m, self.cscale, self.rescale = model, sims, m, cscale, rescale
         self.gen = torch.Generator().manual_seed(seed * 7919 + 11)
         self.evals = 0
         self.searched = 0
@@ -78,9 +78,12 @@ class GumbelTeacher:
             mix = (value + sum_n / pv.clamp_min(1e-12) * (pi * q * vis).sum(-1)) / (1 + sum_n)
             mix = torch.where(pv > 0, mix, value)
             qc = torch.where(vis, q, mix[:, None]).masked_fill(~legal, 0.0)
-            lo = qc.masked_fill(~legal, float("inf")).min(-1, keepdim=True).values
-            hi = qc.masked_fill(~legal, float("-inf")).max(-1, keepdim=True).values
-            qh = ((qc - lo) / (hi - lo).clamp_min(1e-8)).masked_fill(~legal, 0.0)
+            if self.rescale:  # (mctx: min-max over the slots: any spread becomes 0..1)
+                lo = qc.masked_fill(~legal, float("inf")).min(-1, keepdim=True).values
+                hi = qc.masked_fill(~legal, float("-inf")).max(-1, keepdim=True).values
+                qh = ((qc - lo) / (hi - lo).clamp_min(1e-8)).masked_fill(~legal, 0.0)
+            else:  # (the values' own scale: P(win) - P(loss) in [-1, 1] -> [0, 1]; a small spread stays small)
+                qh = ((qc + 1) / 2).masked_fill(~legal, 0.0)
             return (50 + visits.max(-1, keepdim=True).values) * self.cscale * qh, qc
 
         for ph in range(phases):
@@ -139,4 +142,7 @@ class GumbelTeacher:
         kl = (target * (torch.log(target.clamp_min(1e-12)) - torch.log(pi.clamp_min(1e-12)))).masked_fill(~legal, 0.0).sum(-1)
         self.searched += n
         self.kl_sum += float(kl.sum())
+        ent = lambda x: float(-(x * torch.log(x.clamp_min(1e-12))).masked_fill(~legal, 0.0).sum(-1).sum())  # noqa: E731
+        self.h_pi = getattr(self, "h_pi", 0.0) + ent(pi)
+        self.h_target = getattr(self, "h_target", 0.0) + ent(target)
         return {"action": action, "target": target, "q": qc, "value": (target * qc).sum(-1)}
