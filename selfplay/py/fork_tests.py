@@ -63,6 +63,13 @@ VARIANTS = {
     "R5_decay": "--exit-frac 0.2 --exit-rkl 2 --exit-decay 250",  # 2 lambda falling to 0 over the run (kickstarting)
     "R6_value": "--exit-frac 0.2 --exit-rkl 1 --exit-value 1",  # and the value toward the search's value (MuZero)
     "R7_select": "--exit-frac 0.2 --exit-rkl 1 --exit-select entropy",  # R1, the most uncertain 20% searched (same compute)
+    # v3, batch 2: the search as a critic only (the imitation variants all lost to the control: imitating a best response to
+    # the current policy sharpens it toward an exploitable one); and the run-to-run noise of a 250-iteration run
+    "control_s2": "--seed 1",  # the control with other games and sampling: how far two identical runs differ
+    "E1_sel": "--exit-frac 0.2 --exit-epg 1 --exit-select entropy",  # X6, the most uncertain 20% searched (same compute)
+    "E2_part": "--exit-frac 0.2 --exit-epg 1 --exit-particles 4",  # X6, the search's worlds from 4 persistent particles
+    "E3_epg2": "--exit-frac 0.2 --exit-epg 2",  # X6 at 2 lambda
+    "E4_both": "--exit-frac 0.2 --exit-epg 1 --exit-select entropy --exit-particles 4",  # E1 and E2 together
     # E: flags
     "E_lr1": "--lr-scale 1",
     "E_filter75": "--filter-quantile 0.75",
