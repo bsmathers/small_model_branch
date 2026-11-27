@@ -1274,6 +1274,11 @@ def main() -> None:
                                                                                     "the uncapped RMS (the policy gradient keeps its size)")
     ap.add_argument("--target-kl", type=float, default=0.01, help="the policy's change per iteration the adaptive learning rate aims at")
     ap.add_argument("--ema", type=float, default=0.999)
+    ap.add_argument("--ema-extra", default="",
+                    help="more EMAs of the weights, comma-separated decays (e.g. 0.9995,0.9999), each the plain average of "
+                         "every step's weights until its horizon 1/(1 - decay) is reached (decay min(d, 1 - 1/(n+1)) at step "
+                         "n: the starting weights do not dominate it); saved every 100 iterations as ema<d>_<it>.pt and in "
+                         "latest.pt. The --ema one (ema_<it>.pt, the in-loop evaluations) is unchanged")
     ap.add_argument("--max-turns", type=int, default=1000)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -1361,6 +1366,11 @@ def main() -> None:
     ema = SelfPlayModel(model.cfg).to(device)
     ema.load_state_dict(model.state_dict())
     ema.requires_grad_(False)
+    ema_extra = {}
+    for d_ in [float(x) for x in args.ema_extra.split(",") if x.strip()]:
+        m_ = SelfPlayModel(model.cfg).to(device)
+        m_.load_state_dict(model.state_dict())
+        ema_extra[d_] = m_.requires_grad_(False)
     # (fused: one kernel for every parameter, and it skips a step whose gradient is not finite on the GPU, without a host read)
     fused = args.fused_adam == "on" or (args.fused_adam == "auto" and device.type == "cuda")
     opt = torch.optim.Adam(model.parameters(), lr=1e-4, fused=fused)
@@ -1375,6 +1385,9 @@ def main() -> None:
     if ck is not None:
         added = load_weights(model, ck["model"], latest)
         load_weights(ema, ck["ema"], latest)
+        for d_, m_ in ema_extra.items():  # (a decay new to this run starts from the current weights)
+            if str(d_) in ck.get("ema_extra", {}):
+                load_weights(m_, ck["ema_extra"][str(d_)], latest)
         load_optimizer(opt, ck["opt"], list(model.parameters()))
         state = ck["state"]
         if state.get("exit_lambda"):
@@ -1431,6 +1444,7 @@ def main() -> None:
             log(out, "not saving: the weights are not finite (latest.pt keeps the last good state)")
             return
         torch.save({"cfg": asdict(model.cfg), "model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(), "state": state,
+                    "ema_extra": {str(d_): m_.state_dict() for d_, m_ in ema_extra.items()},
                     "args": vars(args), **({"luck": corrector.state_dict()} if corrector is not None else {})},
                    latest.with_suffix(".tmp"))
         os.replace(latest.with_suffix(".tmp"), latest)
@@ -1451,6 +1465,7 @@ def main() -> None:
         log(out, f"exploiter: the opponent in every game is {args.frozen_opponent}, fixed (the learner plays P1 in half the games)")
     gpu = GpuMonitor(device)
     m_params, e_params = list(model.parameters()), list(ema.parameters())
+    ema_extra_params = {d_: list(m_.parameters()) for d_, m_ in ema_extra.items()}
     base_params = [p for p in m_params if id(p) not in head_params]
     new_params = [p for p in m_params if id(p) in head_params]
     gen = torch.Generator(device=device).manual_seed(args.seed)
@@ -1576,6 +1591,11 @@ def main() -> None:
                     opt.step()
                 with torch.no_grad():  # (EMA; after a skipped step the weights did not move)
                     torch._foreach_lerp_(e_params, m_params, 1 - args.ema)
+                    if ema_extra:  # (the plain average of every step's weights until each horizon, then an EMA)
+                        n_ = state.get("ema_extra_steps", 0)
+                        for d_, ps_ in ema_extra_params.items():
+                            torch._foreach_lerp_(ps_, m_params, max(1.0 - d_, 1.0 / (n_ + 1)))
+                        state["ema_extra_steps"] = n_ + 1
                 ok = ~bad
                 sums["loss"] = sums["loss"] + torch.where(ok, loss.detach(), zero)
                 for k in ("clip_frac", "kl_behavior", "entropy", "value_ce"):
@@ -1649,6 +1669,8 @@ def main() -> None:
                 last_save = time.time()
             if it % 100 == 0:
                 torch.save({"cfg": asdict(model.cfg), "model": ema.state_dict()}, out / f"ema_{it}.pt")
+                for d_, m_ in ema_extra.items():
+                    torch.save({"cfg": asdict(model.cfg), "model": m_.state_dict()}, out / f"ema{d_:g}_{it}.pt")
             due = (it % args.eval_every == 0) if args.eval_every else (args.eval_minutes > 0 and time.time() - last_eval >= 60 * args.eval_minutes)
             if evaluating and due:
                 run_eval(it)
