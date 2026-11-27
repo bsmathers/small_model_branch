@@ -310,7 +310,7 @@ class Collector:
         b["ended"].copy_(self._ended)
         b["outcome"].copy_(self._outcome)
         if self.frozen is not None:  # (the learner's score against the frozen opponent in the games that ended)
-            learner_p1 = ~self.frozen_side[0::2]  # (per game: the learner is P1)
+            learner_p1 = (~self.frozen_side[0::2]).cpu()  # (per game: the learner is P1; the results are on the host)
             out = self._outcome.float()
             score = (torch.where(learner_p1[None, :], out, -out) + 1) / 2
             self.frozen_games += int(self._ended.sum())
