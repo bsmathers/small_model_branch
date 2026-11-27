@@ -93,7 +93,11 @@ pub fn main(init: std.process.Init) !void {
     const check = std.mem.eql(u8, mode, "check");
     const trace = std.mem.eql(u8, mode, "trace");
     const leak = std.mem.eql(u8, mode, "leak") or std.mem.eql(u8, mode, "leak-control");
-    const control = std.mem.eql(u8, mode, "leak-control");
+    const det = std.mem.eql(u8, mode, "det-leak") or std.mem.eql(u8, mode, "det-leak-control");
+    const control = std.mem.eql(u8, mode, "leak-control") or std.mem.eql(u8, mode, "det-leak-control");
+    var det_checked: u64 = 0;
+    var det_differ: u64 = 0;
+    var det_fallbacks: u64 = 0;
     var leak_checked: u64 = 0;
     var leak_failed: u64 = 0;
 
@@ -130,6 +134,14 @@ pub fn main(init: std.process.Init) !void {
                 if (!try env.hiddenInfoCheck(e1, g, p, prng.random(), control)) leak_failed += 1;
             };
         }
+        if (det) {
+            for (0..games) |g| for (0..2) |p| if (b1.valid[2 * g + p] != 0) {
+                det_checked += 1;
+                const res = env.detLeakCheck(e1, g, p, prng.random(), control);
+                if (!res.same) det_differ += 1;
+                det_fallbacks += res.fallbacks;
+            };
+        }
         if (trace and b1.valid[0] != 0) printRow(&b1, 0);
         if (trace and b1.ended[0] != 0) std.debug.print("=== game 0 ended: outcome {d} (P1 side), turn {d}\n", .{ b1.outcome[0], b1.turn[0] });
         const ts = nowNs();
@@ -151,6 +163,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("P1 won {d}, ties {d} (cut off {d}); events per decision {d:.1} (max {d}, dropped {d}); invalid actions {d}, decode errors {d}, engine errors {d}\n", .{ stats.p1_wins, stats.ties, stats.cut_off, @as(f64, @floatFromInt(events_total)) / @as(f64, @floatFromInt(@max(rows_total, 1))), max_events, stats.dropped_events, stats.invalid_actions, stats.decode_errors, stats.engine_errors });
     if (check) std.debug.print("determinism: {d} of {d} steps differed\n", .{ mismatches, steps });
     if (leak) std.debug.print("hidden information: {d} of {d} observations changed when the opponent's hidden state did\n", .{ leak_failed, leak_checked });
+    if (det) std.debug.print("determinization: {d} of {d} determinized opponent sides differed when the opponent's hidden state did ({d} Pokemon kept for want of a matching set)\n", .{ det_differ, det_checked, det_fallbacks });
 }
 
 fn printRow(b: *const Bufs, r: usize) void {

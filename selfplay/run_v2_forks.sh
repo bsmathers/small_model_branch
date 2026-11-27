@@ -73,6 +73,10 @@ for POOL in duel/teamset selfplay/data/teams/hl_05_26/gen1ou selfplay/teams/supe
   OUT_C=$("$BENCH" leak-control 512 300 "$NT" "$TABLES" "$POOL" 2>&1 | grep "hidden information")
   read -r SEEN TOTAL_C < <(echo "$OUT_C" | sed -E 's/.*: ([0-9]+) of ([0-9]+) observations.*/\1 \2/')
   if [ $((SEEN * 100)) -lt $((TOTAL_C * 90)) ]; then say "LEAK CHECK CONTROL FAILED on $POOL (a public change did not show): $OUT_C"; exit 1; fi
+  # (determinization, ExIt's search: the same sample from a game and from its hidden-altered twin; its control must differ)
+  OUT_T=$("$BENCH" det-leak 256 200 "$NT" "$TABLES" "$POOL" 2>&1 | grep "determinization")
+  read -r DIFF_T TOTAL_T < <(echo "$OUT_T" | sed -E 's/.*: ([0-9]+) of ([0-9]+) determinized.*/\1 \2/')
+  if [ "$DIFF_T" != "0" ] || [ "${TOTAL_T:-0}" -lt 5000 ]; then say "DETERMINIZATION LEAK CHECK FAILED on $POOL: $OUT_T"; exit 1; fi
   # (determinism: the same seed and actions give the same buffers)
   OUT_D=$("$BENCH" check 256 300 "$NT" "$TABLES" "$POOL" 2>&1 | grep "determinism")
   case "$OUT_D" in "determinism: 0 of "*) ;; *) say "DETERMINISM CHECK FAILED on $POOL: $OUT_D"; exit 1;; esac

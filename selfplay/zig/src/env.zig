@@ -172,6 +172,8 @@ pub const Env = struct {
     paired: bool = false,
     pair_seed: u64 = 0,
     starts: []u32 = &.{},
+    /// every pool Pokemon (both pools) by species: determinize's sets for a seen Pokemon's hidden moves and stats
+    by_species: [][]pkmn.gen1.helpers.Pokemon = &.{},
 };
 
 var last_error: [256:0]u8 = @splat(0);
@@ -221,6 +223,23 @@ fn create(n_games: u32, threads: u32, seed: u64, tables_dir: []const u8, teams_a
         .starts = try allocator.alloc(u32, n_games),
     };
     @memset(env.starts, 0);
+    {
+        const n_species = @typeInfo(pkmn.gen1.Species).@"enum".fields.len;
+        var counts = try allocator.alloc(usize, n_species);
+        defer allocator.free(counts);
+        @memset(counts, 0);
+        for (pools) |pool| for (pool) |team| for (team.mons) |m| {
+            counts[@intFromEnum(m.species)] += 1;
+        };
+        env.by_species = try allocator.alloc([]pkmn.gen1.helpers.Pokemon, n_species);
+        for (env.by_species, counts) |*list, c| list.* = try allocator.alloc(pkmn.gen1.helpers.Pokemon, c);
+        @memset(counts, 0);
+        for (pools) |pool| for (pool) |team| for (team.mons) |m| {
+            const sp = @intFromEnum(m.species);
+            env.by_species[sp][counts[sp]] = m;
+            counts[sp] += 1;
+        };
+    }
     var root = std.Random.DefaultPrng.init(seed);
     for (env.games) |*g| {
         g.* = .{};
@@ -376,7 +395,7 @@ fn finish(job: *Job, game: *Game, g: usize, outcome: i8, cut: bool) !void {
     try startGame(job, game, g);
 }
 
-fn pickTeam(env: *Env, r: std.Random) []const pkmn.gen1.helpers.Pokemon {
+fn pickTeam(env: *const Env, r: std.Random) []const pkmn.gen1.helpers.Pokemon {
     const k: usize = if (env.pools[1].len == 0 or r.float(f32) < env.share_a) 0 else 1;
     const pool = env.pools[k];
     return pool[r.uintLessThan(usize, pool.len)].mons;
@@ -514,16 +533,212 @@ fn writePrivate(env: *Env, game: *const Game, p: usize, ids: []i16, floats: []f3
     }
 }
 
+// ---------------------------------------------------------------- determinization (ExIt phase 1)
+
+const ENGINE_BOOSTS = [_][2]u16{ .{ 25, 100 }, .{ 28, 100 }, .{ 33, 100 }, .{ 40, 100 }, .{ 50, 100 }, .{ 66, 100 }, .{ 1, 1 }, .{ 15, 10 }, .{ 2, 1 }, .{ 25, 10 }, .{ 3, 1 }, .{ 35, 10 }, .{ 4, 1 } };
+
+fn boostedStat(stat: u16, boost: i4) u16 {
+    const m = ENGINE_BOOSTS[@as(usize, @intCast(@as(i8, boost) + 6))];
+    return @intCast(@max(1, @min(999, @as(u32, stat) * m[0] / m[1])));
+}
+
+fn knownMove(m: pkmn.gen1.Move, known: []const pkmn.gen1.Move) bool {
+    if (m == .None) return false;
+    for (known) |km| if (km == m) return true;
+    return false;
+}
+
+fn hasAll(moves: []const pkmn.gen1.Move, known: []const pkmn.gen1.Move) bool {
+    for (known) |km| {
+        if (km == .None) continue;
+        if (std.mem.indexOfScalar(pkmn.gen1.Move, moves, km) == null) return false;
+    }
+    return true;
+}
+
+/// An HP value with the same public percentage under `max` (uniform among them), 0 for 0.
+fn sameBucketHp(r: std.Random, pct: u8, max: u16) u16 {
+    if (pct == 0 or max == 0) return 0;
+    var lo: u16 = 0;
+    var hi: u16 = 0;
+    var h: u16 = 1;
+    while (h <= max) : (h += 1) {
+        if (events.publicPct(h, max) == pct) {
+            if (lo == 0) lo = h;
+            hi = h;
+        } else if (lo != 0) break;
+    }
+    if (lo == 0) return @max(1, @as(u16, @intCast(@as(u32, max) * pct / 100)));
+    return lo + r.uintLessThan(u16, hi - lo + 1);
+}
+
+/// Replaces, in `game` (a copy), what player p cannot know about its opponent with a sample consistent with what p has
+/// seen: each unseen Pokemon by a random pool Pokemon of a species not on the side yet (full HP, no status); each seen
+/// Pokemon's unseen moves, stats (DVs, stat experience) and exact HP (within the same public percentage) from a random pool
+/// set of its species that has every move p has seen (none: its moves and stats are kept; counted in `fallbacks`), its sleep
+/// counter resampled; the active's battle stats recomputed from its new stats (its boosts, burn, paralysis), its moves
+/// mirrored (unless transformed), a Substitute's HP resampled. Depends on p's knowledge and the public state only.
+fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks: *u32) void {
+    const q = 1 - p;
+    const k = &game.knowledge;
+    const side = &game.battle.sides[q];
+    const active: usize = if (side.order[0] > 0) side.order[0] - 1 else 6;
+    var used: [6]pkmn.gen1.Species = @splat(.None);
+    var nu: usize = 0;
+    for (0..6) |s| if (side.pokemon[s].species != .None and k.seen[q][s]) {
+        used[nu] = side.pokemon[s].species;
+        nu += 1;
+    };
+    for (0..6) |s| {
+        const mon = &side.pokemon[s];
+        if (mon.species == .None) continue;
+        if (!k.seen[q][s]) {
+            var tries: usize = 0;
+            while (tries < 64) : (tries += 1) {
+                const team = pickTeam(env, r);
+                const cand = team[r.uintLessThan(usize, team.len)];
+                if (std.mem.indexOfScalar(pkmn.gen1.Species, used[0..nu], cand.species) != null) continue;
+                mon.* = pkmn.gen1.helpers.Pokemon.init(cand);
+                used[nu] = cand.species;
+                nu += 1;
+                break;
+            }
+            continue;
+        }
+        const known = k.moves[q][s][0..];
+        const list = env.by_species[@intFromEnum(mon.species)];
+        var pick: ?pkmn.gen1.helpers.Pokemon = null;
+        var count: usize = 0;
+        for (list) |cand| {
+            if (!hasAll(cand.moves, known)) continue;
+            count += 1;
+            if (r.uintLessThan(usize, count) == 0) pick = cand;
+        }
+        if (pick) |set| {
+            const fresh = pkmn.gen1.helpers.Pokemon.init(set);
+            var extra: [4]pkmn.gen1.Move = undefined;
+            var ne: usize = 0;
+            for (set.moves) |m| if (!knownMove(m, known) and ne < 4) {
+                extra[ne] = m;
+                ne += 1;
+            };
+            var ei: usize = 0;
+            var short = false;
+            for (&mon.moves) |*ms| {
+                if (knownMove(ms.id, known)) continue;
+                if (ei < ne) {
+                    ms.* = .{ .id = extra[ei], .pp = @intCast(@min(pkmn.gen1.Move.pp(extra[ei]) / 5 * 8, 61)) };
+                    ei += 1;
+                } else if (ms.id != .None) short = true; // (the set has fewer moves: this slot's move is kept)
+            }
+            if (short) fallbacks.* += 1;
+            const pct = events.publicPct(mon.hp, mon.stats.hp);
+            mon.stats = fresh.stats;
+            mon.hp = sameBucketHp(r, pct, mon.stats.hp);
+        } else fallbacks.* += 1;
+        if (pkmn.gen1.Status.is(mon.status, .SLP) and !pkmn.gen1.Status.is(mon.status, .EXT)) mon.status = pkmn.gen1.Status.slp(1 + r.uintLessThan(u3, 7));
+        if (s == active) {
+            const a = &side.active;
+            if (!a.volatiles.Transform) {
+                a.moves = mon.moves;
+                a.stats.atk = boostedStat(mon.stats.atk, a.boosts.atk);
+                a.stats.def = boostedStat(mon.stats.def, a.boosts.def);
+                a.stats.spe = boostedStat(mon.stats.spe, a.boosts.spe);
+                a.stats.spc = boostedStat(mon.stats.spc, a.boosts.spc);
+                if (pkmn.gen1.Status.is(mon.status, .BRN)) a.stats.atk = @max(1, a.stats.atk / 2);
+                if (pkmn.gen1.Status.is(mon.status, .PAR)) a.stats.spe = @max(1, a.stats.spe / 4);
+            }
+            if (a.volatiles.Substitute) a.volatiles.substitute = 1 + r.uintLessThan(u8, @as(u8, @intCast(@max(1, @min(255, mon.stats.hp / 4)))));
+        }
+    }
+}
+
+/// Player q's observation of the current decision in `game` (e.g. a determinized copy), recomputed from its previous
+/// node as hiddenInfoCheck does: its legal options and slot mapping are set in the copy's player; with `write`, its board
+/// input (ids, floats, legal, valid, forced) goes to row i of the buffers (not its log events: the caller has those).
+/// False when q has no decision now.
+fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool) !bool {
+    const env = job.env;
+    const bufs = job.bufs;
+    const pl = &game.players[q];
+    if (!pl.row) return false;
+    var node: rnative.Node = undefined;
+    rnative.snapInto(&node.snap, env.tables, &game.battle, game.result, game.knowledge, q, pl.last);
+    const parent: ?*const rnative.Node = if (pl.parent == NONE) null else &pl.nodes[pl.parent];
+    var slots: [pkmn.CHOICES_SIZE]f32 = undefined;
+    var input: rmodel.Input = .{};
+    var damage: [DAMAGE_W]f32 = @splat(0);
+    if (!try rnative.observeDamage(env.tables, parent, pl.sent, &node.snap, &node, &slots, &input, &damage)) return false;
+    pl.slot_choice = @splat(NONE);
+    var legal: [SLOTS]u8 = @splat(0);
+    var mapped: usize = 0;
+    for (0..node.snap.n_legal) |c| {
+        if (slots[c] < 0) continue;
+        const s: usize = @intFromFloat(slots[c]);
+        if (s >= SLOTS or pl.slot_choice[s] != NONE) continue;
+        pl.slot_choice[s] = @intCast(c);
+        legal[s] = 1;
+        mapped += 1;
+    }
+    pl.choices = node.snap.choices;
+    pl.n_choices = node.snap.n_legal;
+    pl.forced = mapped <= 1 or node.snap.n_legal == 1;
+    if (mapped == 0) {
+        pl.slot_choice[0] = 0;
+        legal[0] = 1;
+    }
+    if (write) {
+        @memcpy(bufs.legal[i * SLOTS ..][0..SLOTS], &legal);
+        bufs.valid[i] = 1;
+        bufs.forced[i] = @intFromBool(pl.forced);
+        bufs.first[i] = 0;
+        bufs.n_events[i] = 0;
+        flatten(&input, &damage, bufs.ids[i * IDS ..][0..IDS], bufs.floats[i * FLOATS ..][0..FLOATS]);
+    }
+    return true;
+}
+
+/// Determinization's leak check: game g and a copy with what player p cannot know about its opponent altered
+/// (alterHidden), each determinized from p's view with the same seed: the opponent's side must come out byte for byte the
+/// same (with `control`, a public change too: it must not). The result's second field: Pokemon kept for want of a set.
+pub fn detLeakCheck(env: *Env, g: usize, p: usize, r: std.Random, control: bool) struct { same: bool, fallbacks: u32 } {
+    const game = &env.games[g];
+    var a = game.*;
+    var b = game.*;
+    alterHidden(&b.battle, &game.knowledge, 1 - p, r, control);
+    const seed = r.int(u64);
+    var fa: u32 = 0;
+    var fb: u32 = 0;
+    var ra = std.Random.DefaultPrng.init(seed);
+    var rb = std.Random.DefaultPrng.init(seed);
+    determinize(env, &a, p, ra.random(), &fa);
+    determinize(env, &b, p, rb.random(), &fb);
+    const q = 1 - p;
+    return .{ .same = std.mem.eql(u8, std.mem.asBytes(&a.battle.sides[q]), std.mem.asBytes(&b.battle.sides[q])), .fallbacks = fa };
+}
+
 // ---------------------------------------------------------------- counterfactual steps
 
 /// Steps a copy of each job's game with the given choices (and dice seed; 0: the game's own) and writes the player's next
 /// observation to row i of `bufs` (a scratch set: R = G = n), or ended[i] / outcome[i] (P1's side) when the step ends the
 /// game (engine errors and the turn cap: a tie). The real games are not changed. Threads: the environment's.
 pub export fn pkrl_branch(env: *Env, n: u32, games: [*]const u32, players: [*]const u8, own: [*]const u8, opp: [*]const u8, seeds: [*]const u64, bufs: *const Buffers) i32 {
+    return branchAll(env, n, games, players, own, opp, seeds, null, null, null, bufs);
+}
+
+/// pkrl_branch with determinization (ExIt phase 1): job i's copy is first determinized (determinize) from player
+/// det_for[i]'s view with seed det_seeds[i] (0: not determinized). observe[i] = 1: no step; row i gets the observation of
+/// det_for[i]'s opponent in the determinized copy (its board input and legal slots; not its log events). Otherwise the
+/// step, the opponent's slot read against its options in the determinized copy. The same det seed gives the same copy.
+pub export fn pkrl_branch_det(env: *Env, n: u32, games: [*]const u32, players: [*]const u8, own: [*]const u8, opp: [*]const u8, seeds: [*]const u64, det_seeds: [*]const u64, det_for: [*]const u8, observe: [*]const u8, bufs: *const Buffers) i32 {
+    return branchAll(env, n, games, players, own, opp, seeds, det_seeds, det_for, observe, bufs);
+}
+
+fn branchAll(env: *Env, n: u32, games: [*]const u32, players: [*]const u8, own: [*]const u8, opp: [*]const u8, seeds: [*]const u64, det_seeds: ?[*]const u64, det_for: ?[*]const u8, observe: ?[*]const u8, bufs: *const Buffers) i32 {
     const t = @max(1, @min(env.threads, n));
     var jobs: [64]BranchJob = undefined;
     const used = @min(t, jobs.len);
-    for (0..used) |k| jobs[k] = .{ .job = .{ .env = env, .actions = null, .bufs = bufs, .lo = n * k / used, .hi = n * (k + 1) / used }, .games = games, .players = players, .own = own, .opp = opp, .seeds = seeds };
+    for (0..used) |k| jobs[k] = .{ .job = .{ .env = env, .actions = null, .bufs = bufs, .lo = n * k / used, .hi = n * (k + 1) / used }, .games = games, .players = players, .own = own, .opp = opp, .seeds = seeds, .det_seeds = det_seeds, .det_for = det_for, .observe = observe };
     var spawned: [64]?std.Thread = @splat(null);
     for (1..used) |k| spawned[k] = std.Thread.spawn(.{}, branchWork, .{&jobs[k]}) catch null;
     for (1..used) |k| if (spawned[k] == null) branchWork(&jobs[k]);
@@ -537,7 +752,7 @@ pub export fn pkrl_branch(env: *Env, n: u32, games: [*]const u32, players: [*]co
     return code;
 }
 
-const BranchJob = struct { job: Job, games: [*]const u32, players: [*]const u8, own: [*]const u8, opp: [*]const u8, seeds: [*]const u64 };
+const BranchJob = struct { job: Job, games: [*]const u32, players: [*]const u8, own: [*]const u8, opp: [*]const u8, seeds: [*]const u64, det_seeds: ?[*]const u64 = null, det_for: ?[*]const u8 = null, observe: ?[*]const u8 = null };
 
 fn branchWork(bj: *BranchJob) void {
     for (bj.job.lo..bj.job.hi) |i| {
@@ -545,14 +760,17 @@ fn branchWork(bj: *BranchJob) void {
             bj.job.err = error.BadBranchJob;
             return;
         }
-        branchOne(&bj.job, i, bj.games[i], bj.players[i], bj.own[i], bj.opp[i], bj.seeds[i]) catch |e| {
+        const ds: u64 = if (bj.det_seeds) |d| d[i] else 0;
+        const df: u8 = if (bj.det_for) |d| d[i] else 0;
+        const ob: u8 = if (bj.observe) |o| o[i] else 0;
+        branchOne(&bj.job, i, bj.games[i], bj.players[i], bj.own[i], bj.opp[i], bj.seeds[i], ds, df, ob) catch |e| {
             bj.job.err = e;
             return;
         };
     }
 }
 
-fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8, seed: u64) !void {
+fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8, seed: u64, det_seed: u64, det_for: u8, observe: u8) !void {
     const env = job.env;
     const bufs = job.bufs;
     bufs.ended[i] = 0;
@@ -562,6 +780,17 @@ fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8
     bufs.forced[i] = 0;
     bufs.n_events[i] = 0;
     var game = env.games[g]; // (a copy: the real game is not touched)
+    if (det_seed != 0) {
+        var dr = std.Random.DefaultPrng.init(det_seed);
+        var fb: u32 = 0;
+        determinize(env, &game, det_for, dr.random(), &fb);
+        // (the searcher's opponent's options in the determinized copy: its moves may differ)
+        const shown = try observeOnly(job, &game, 1 - @as(usize, det_for), i, observe != 0);
+        if (observe != 0) {
+            if (!shown) bufs.valid[i] = 0;
+            return;
+        }
+    }
     var c: [2]pkmn.Choice = undefined;
     for (0..2) |q| {
         const pl = &game.players[q];
@@ -641,19 +870,11 @@ pub export fn pkrl_damage(env: *Env, n: u32, specs: [*]const i32, out: [*]f64) v
 
 // ---------------------------------------------------------------- checks
 
-/// Whether game `g`'s current observation for player `p` is unchanged when what `p` cannot know about the opponent changes:
-/// the opponent's unseen Pokemon (species, moves), its seen Pokemon's exact HP within the same public percentage, their stats,
-/// the moves the observer has not seen and their PP, the active's Substitute HP and a sleep counter. Recomputes the
-/// observation twice from the same parent node (the true battle and the altered one) and compares the model input, the
-/// damage matrix and the legal slots. True when there is nothing to check (no decision row).
-pub fn hiddenInfoCheck(env: *Env, g: usize, p: usize, r: std.Random, control: bool) !bool {
-    const game = &env.games[g];
-    const pl = &game.players[p];
-    if (!pl.row) return true;
-    const q = 1 - p;
-    var altered = game.battle;
-    const k = game.knowledge;
-    const foe = &altered.sides[q];
+/// What player 1 - q cannot know about side q changed in `battle` (hiddenInfoCheck's alteration): its unseen Pokemon
+/// (species, moves), its seen Pokemon's exact HP within the same public percentage, their stats, the moves the observer has
+/// not seen and their PP, the active's Substitute HP and a sleep counter; with `control`, a public change as well.
+fn alterHidden(battle: *BattleT, k: *const know.Knowledge, q: usize, r: std.Random, control: bool) void {
+    const foe = &battle.sides[q];
     const active: usize = if (foe.order[0] > 0) foe.order[0] - 1 else 6;
     for (0..6) |slot| {
         const mon = &foe.pokemon[slot];
@@ -687,6 +908,21 @@ pub fn hiddenInfoCheck(env: *Env, g: usize, p: usize, r: std.Random, control: bo
     }
     // control: a public change as well (the opponent active's HP to a different public percentage), which must show
     if (control and active < 6 and foe.pokemon[active].hp > 0) foe.pokemon[active].hp = if (foe.pokemon[active].hp > foe.pokemon[active].stats.hp / 2) 1 else foe.pokemon[active].stats.hp;
+}
+
+/// Whether game `g`'s current observation for player `p` is unchanged when what `p` cannot know about the opponent changes:
+/// the opponent's unseen Pokemon (species, moves), its seen Pokemon's exact HP within the same public percentage, their stats,
+/// the moves the observer has not seen and their PP, the active's Substitute HP and a sleep counter. Recomputes the
+/// observation twice from the same parent node (the true battle and the altered one) and compares the model input, the
+/// damage matrix and the legal slots. True when there is nothing to check (no decision row).
+pub fn hiddenInfoCheck(env: *Env, g: usize, p: usize, r: std.Random, control: bool) !bool {
+    const game = &env.games[g];
+    const pl = &game.players[p];
+    if (!pl.row) return true;
+    const q = 1 - p;
+    var altered = game.battle;
+    const k = game.knowledge;
+    alterHidden(&altered, &k, q, r, control);
     const parent: ?*const rnative.Node = if (pl.parent == NONE) null else &pl.nodes[pl.parent];
     var a: rnative.Node = undefined;
     var b: rnative.Node = undefined;

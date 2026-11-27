@@ -57,6 +57,8 @@ def _load(path: Path) -> ctypes.CDLL:
     lib.pkrl_set_paired.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     lib.pkrl_branch.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 5 + [ctypes.POINTER(_Buffers)]
     lib.pkrl_branch.restype = ctypes.c_int32
+    lib.pkrl_branch_det.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 8 + [ctypes.POINTER(_Buffers)]
+    lib.pkrl_branch_det.restype = ctypes.c_int32
     lib.pkrl_damage.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
     return lib
 
@@ -111,12 +113,16 @@ class Env:
             raise RuntimeError(self.lib.pkrl_error().decode())
         return self.obs
 
-    def branch(self, games: torch.Tensor, players: torch.Tensor, own: torch.Tensor, opp: torch.Tensor, seeds: torch.Tensor) -> dict:
+    def branch(self, games: torch.Tensor, players: torch.Tensor, own: torch.Tensor, opp: torch.Tensor, seeds: torch.Tensor,
+               det_seeds: torch.Tensor | None = None, det_for: torch.Tensor | None = None, observe: torch.Tensor | None = None) -> dict:
         """Counterfactual steps (env.zig pkrl_branch): job i steps a copy of game games[i] with player players[i] choosing slot
         own[i] and its opponent slot opp[i] (ignored for a player without a decision, or forced), under dice seed seeds[i]
         (0: the game's own dice). Returns the scratch buffers for the first n rows (CPU; valid only until the next call):
         each job's row is the player's next observation (valid 0 when the player has no decision then), or ended / outcome
-        (P1's side) when the step ends the game. Call between steps, never during one."""
+        (P1's side) when the step ends the game. Call between steps, never during one.
+        With det_seeds (env.zig pkrl_branch_det): job i's copy is first determinized from player det_for[i]'s view (what it
+        cannot know about its opponent replaced by a consistent sample from the pools; seed 0: not); observe[i] = 1: no step,
+        the row gets det_for[i]'s opponent's board observation in that copy (not its log events)."""
         n = int(games.numel())
         if n == 0:
             return {k: v[:0] for k, v in self._make_obs(0, 0).items()}
@@ -126,13 +132,22 @@ class Env:
             self._branch = {"n": cap, "obs": obs, "bufs": _Buffers(*(ctypes.c_void_p(obs[k].data_ptr()) for k, _ in _Buffers._fields_)),
                             "g": torch.zeros(cap, dtype=torch.int32), "p": torch.zeros(cap, dtype=torch.uint8),
                             "own": torch.zeros(cap, dtype=torch.uint8), "opp": torch.zeros(cap, dtype=torch.uint8),
-                            "seed": torch.zeros(cap, dtype=torch.int64)}
+                            "seed": torch.zeros(cap, dtype=torch.int64), "det": torch.zeros(cap, dtype=torch.int64),
+                            "df": torch.zeros(cap, dtype=torch.uint8), "ob": torch.zeros(cap, dtype=torch.uint8)}
         br = self._branch
         for key, src, dt in (("g", games, torch.int32), ("p", players, torch.uint8), ("own", own, torch.uint8),
                              ("opp", opp, torch.uint8), ("seed", seeds, torch.int64)):
             br[key][:n].copy_(src.to("cpu", dt))
         ptr = [ctypes.c_void_p(br[k].data_ptr()) for k in ("g", "p", "own", "opp", "seed")]
-        if self.lib.pkrl_branch(self.handle, n, *ptr, ctypes.byref(br["bufs"])) != 0:
+        if det_seeds is None:
+            code = self.lib.pkrl_branch(self.handle, n, *ptr, ctypes.byref(br["bufs"]))
+        else:
+            br["det"][:n].copy_(det_seeds.to("cpu", torch.int64))
+            br["df"][:n].copy_((det_for if det_for is not None else players).to("cpu", torch.uint8))
+            br["ob"][:n].copy_(observe.to("cpu", torch.uint8) if observe is not None else torch.zeros(n, dtype=torch.uint8))
+            ptr += [ctypes.c_void_p(br[k].data_ptr()) for k in ("det", "df", "ob")]
+            code = self.lib.pkrl_branch_det(self.handle, n, *ptr, ctypes.byref(br["bufs"]))
+        if code != 0:
             raise RuntimeError(self.lib.pkrl_error().decode())
         return {k: v[:n] for k, v in br["obs"].items()}
 
