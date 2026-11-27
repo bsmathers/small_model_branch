@@ -49,6 +49,14 @@ VARIANTS = {
     "K_cumulants": "--cumulant-weight 0.5 --aux-warmup 10",
     "M_damage": "--damage-matrix",
     "V_newvalue": "--new-value-head --value-warmup 30 --warmup-lr-mult 10",
+    # v3: the search teacher (ExIt) on 20% of decisions; lambdas calibrated to the PPO term's gradient at the start
+    "X1_kl": "--exit-frac 0.2 --exit-kl 1",  # imitation KL(target || pi) (Muesli, ExIt)
+    "X2_kl2": "--exit-frac 0.2 --exit-kl 2",  # the same, twice as strong
+    "X3_act": "--exit-frac 0.2 --exit-kl 1 --exit-act",  # and the search plays the searched moves (out of PPO) (ExIt)
+    "X4_decay": "--exit-frac 0.2 --exit-kl 2 --exit-decay 250",  # 2 lambda falling to 0 over the run (kickstarting)
+    "X5_value": "--exit-frac 0.2 --exit-kl 1 --exit-value 1",  # and the value toward the search's value (MuZero)
+    "X6_epg": "--exit-frac 0.2 --exit-epg 1",  # the search's Q as a critic: an expected policy gradient (EPG, Muesli)
+    "X7_rkl": "--exit-frac 0.2 --exit-rkl 1",  # reverse KL(pi || target): mode-seeking (MMD / R-NaD-style)
     # E: flags
     "E_lr1": "--lr-scale 1",
     "E_filter75": "--filter-quantile 0.75",

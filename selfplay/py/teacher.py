@@ -1,0 +1,142 @@
+"""The search teacher for v3 (ExIt): the honest Gumbel search of search_player.py (--mode gumbel --det), for use inside
+the training collector as well as in matches.
+
+At each searched decision: Gumbel-top-m own candidates, sequential halving over `sims` simulations; each simulation
+determinizes the game from the player's view (env.zig determinize: no hidden information), samples the opponent's reply
+from the network on the opponent's view in that copy with no memory, steps once with a fresh dice seed (the round's
+candidates share the simulation's determinization, reply and dice), and values the result by the network at the player's
+next decision (or the game's result; or minus the opponent's value, no memory, when the next decision is the opponent's
+alone). Completed Q (unvisited: the mixed value), min-max rescaled, sigma = (50 + max visits) cscale q (mctx).
+
+Returns per searched row: the action (the best surviving candidate), the improved policy softmax(logits + sigma) (the
+imitation target), the completed Q of every slot (a critic for an expected policy gradient), and the search value
+sum_a target(a) Q(a).
+"""
+from __future__ import annotations
+
+import math
+
+import torch
+
+from model import trim_events
+
+
+class GumbelTeacher:
+    def __init__(self, model, sims: int = 8, m: int = 4, cscale: float = 0.1, seed: int = 0):
+        self.model, self.sims, self.m, self.cscale = model, sims, m, cscale
+        self.gen = torch.Generator().manual_seed(seed * 7919 + 11)
+        self.evals = 0
+        self.searched = 0
+        self.kl_sum = 0.0
+
+    @torch.no_grad()
+    def _value(self, env, rows, players, own, opp, seeds, dets, det_for, h_state, amp):
+        """Branch values from `players`' side (P(win) - P(loss) at its next decision, or the result) and their validity."""
+        out = env.branch(rows.cpu() // 2, players.cpu(), own.cpu(), opp.cpu(), seeds, det_seeds=dets, det_for=det_for.cpu())
+        dev = h_state.device
+        ob = {k: v.to(dev) for k, v in out.items()}
+        valid = ob["valid"].bool()
+        ev, nev = trim_events(ob["events"], ob["n_events"])
+        legal = ob["legal"].clone()
+        legal[~valid, 0] = 1
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+            _, value, _ = self.model.step(ob["ids"], ob["floats"], ev, nev, legal, h_state)
+        p = torch.softmax(value.float(), -1)
+        v = p[:, 0] - p[:, 1]
+        res = ob["outcome"].to(dev).float()
+        mine = torch.where(players.to(dev) == 0, res, -res)
+        ended = ob["ended"].bool()
+        self.evals += int(rows.numel())
+        return torch.where(ended, mine, v), ended | valid
+
+    @torch.no_grad()
+    def search(self, env, o: dict, rows: torch.Tensor, logits: torch.Tensor, value: torch.Tensor, h_lane: torch.Tensor,
+               amp: bool) -> dict:
+        """rows [n]: the searched rows of this environment (its local indices; between steps); logits [n, 9] their policy
+        logits, value [n] their P(win) - P(loss), h_lane [R, d] every row's state after its current decision."""
+        dev = logits.device
+        n = rows.numel()
+        d = h_lane.shape[1]
+        legal = o["legal"][rows].bool()
+        lg = logits.float().masked_fill(~legal, float("-inf"))
+        pi = torch.softmax(lg, -1)
+        u = torch.rand(n, 9, generator=self.gen).clamp(1e-20, 1 - 1e-7)
+        score0 = (-torch.log(-torch.log(u))).to(dev) + lg
+        m = min(self.m, 9)
+        cand = torch.argsort(score0, -1, descending=True)[:, :m]
+        rem = torch.arange(m, device=dev)[None, :] < legal.sum(-1).clamp_max(m)[:, None]
+        qsum = torch.zeros(n, 9, device=dev)
+        visits = torch.zeros(n, 9, device=dev)
+        phases = max(1, math.ceil(math.log2(m))) if m > 1 else 1
+        orow_all = rows ^ 1
+
+        def sigma():
+            sum_n = visits.sum(-1)
+            vis = visits > 0
+            q = qsum / visits.clamp_min(1)
+            pv = (pi * vis).sum(-1)
+            mix = (value + sum_n / pv.clamp_min(1e-12) * (pi * q * vis).sum(-1)) / (1 + sum_n)
+            mix = torch.where(pv > 0, mix, value)
+            qc = torch.where(vis, q, mix[:, None]).masked_fill(~legal, 0.0)
+            lo = qc.masked_fill(~legal, float("inf")).min(-1, keepdim=True).values
+            hi = qc.masked_fill(~legal, float("-inf")).max(-1, keepdim=True).values
+            qh = ((qc - lo) / (hi - lo).clamp_min(1e-8)).masked_fill(~legal, 0.0)
+            return (50 + visits.max(-1, keepdim=True).values) * self.cscale * qh, qc
+
+        for ph in range(phases):
+            k_rem = rem.sum(-1)
+            per = (self.sims // (phases * k_rem.clamp_min(1))).clamp_min(1)
+            S = int(per.max())
+            seeds = torch.randint(1, 2**62, (n, S), generator=self.gen)
+            dets = torch.randint(1, 2**62, (n, S), generator=self.gen)
+            # the opponent's view in each simulation's determinized copy, and its reply (no memory)
+            rr = rows.repeat_interleave(S)
+            me = rr % 2
+            zero = torch.zeros(rr.numel(), dtype=torch.long)
+            ob = env.branch(rr.cpu() // 2, me.cpu(), zero, zero, zero, det_seeds=dets.flatten(), det_for=me.cpu(),
+                            observe=torch.ones(rr.numel(), dtype=torch.uint8))
+            ob = {k: v.to(dev) for k, v in ob.items()}
+            ov = ob["valid"].bool()
+            orow = orow_all.repeat_interleave(S)
+            ev, nev = trim_events(o["events"][orow], o["n_events"][orow])
+            lgl = ob["legal"].clone()
+            lgl[~ov, 0] = 1
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+                lo, _, _ = self.model.step(ob["ids"], ob["floats"], ev, nev, lgl, torch.zeros(rr.numel(), d, device=dev))
+            self.evals += int(rr.numel())
+            yo = torch.softmax(lo.float().masked_fill(lgl == 0, float("-inf")), -1).nan_to_num(0.0)
+            has = ov & ~ob["forced"].bool()
+            yo = torch.where(has[:, None], yo, torch.nn.functional.one_hot(lgl.float().argmax(-1), 9).float())
+            reply = torch.multinomial(yo.cpu(), 1).view(n, S)
+            # the round's simulations: every surviving candidate under each of its simulations
+            job = rem[:, :, None] & (torch.arange(S, device=dev)[None, None, :] < per[:, None, None])
+            jr, jc, js = torch.nonzero(job, as_tuple=True)
+            own = cand[jr, jc]
+            jrc, jsc = jr.cpu(), js.cpu()
+            opp = reply[jrc, jsc].to(dev)
+            sj, dj = seeds[jrc, jsc], dets[jrc, jsc]
+            prow = rows[jr]
+            mej = prow % 2
+            val, ok = self._value(env, prow, mej, own, opp, sj, dj, mej, h_lane[prow], amp)
+            miss = ~ok
+            if bool(miss.any()):
+                mm = miss.cpu()
+                vo, oko = self._value(env, prow[miss], 1 - mej[miss], opp[miss], own[miss], sj[mm], dj[mm], mej[miss],
+                                      torch.zeros(int(miss.sum()), d, device=dev), amp)
+                val = val.clone()
+                val[miss] = torch.where(oko, -vo, torch.zeros_like(vo))
+            qsum.view(-1).index_add_(0, jr * 9 + own, val)
+            visits.view(-1).index_add_(0, jr * 9 + own, torch.ones_like(val))
+            if ph < phases - 1:
+                sg, _ = sigma()
+                sc = (score0 + sg).gather(1, cand).masked_fill(~rem, float("-inf"))
+                ranks = torch.argsort(torch.argsort(sc, -1, descending=True), -1)
+                rem = rem & (ranks < ((k_rem + 1) // 2)[:, None])
+        sg, qc = sigma()
+        sc = (score0 + sg).gather(1, cand).masked_fill(~rem, float("-inf"))
+        action = cand.gather(1, sc.argmax(-1, keepdim=True)).squeeze(1)
+        target = torch.softmax(lg + sg, -1)
+        kl = (target * (torch.log(target.clamp_min(1e-12)) - torch.log(pi.clamp_min(1e-12)))).masked_fill(~legal, 0.0).sum(-1)
+        self.searched += n
+        self.kl_sum += float(kl.sum())
+        return {"action": action, "target": target, "q": qc, "value": (target * qc).sum(-1)}

@@ -31,7 +31,7 @@ import atexit
 import collections
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import os
 import shutil
 import subprocess
@@ -45,6 +45,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from teacher import GumbelTeacher  # noqa: E402
 from model import CUM_GAMMAS, CUM_NAMES, EVENT_CAP, Config, SelfPlayModel, board_quantities, count_parameters, trim_events  # noqa: E402
 from pkrl import Env  # noqa: E402
 import evaluate as evalmod  # noqa: E402
@@ -147,6 +148,13 @@ class Collector:
         if v.look_frac > 0:
             self.buf["q"] = torch.zeros(T, R, e0.SLOTS, dtype=torch.float16, device=dev)
             self.buf["q_ok"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
+        if v.exit_frac > 0:  # (v3: the teacher's targets at the searched decisions)
+            self.buf["exit_t"] = torch.zeros(T, R, e0.SLOTS, dtype=torch.float16, device=dev)
+            self.buf["exit_q"] = torch.zeros(T, R, e0.SLOTS, dtype=torch.float16, device=dev)
+            self.buf["exit_v"] = torch.zeros(T, R, dtype=torch.float32, device=dev)
+            self.buf["exit_ok"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
+            self.buf["exit_acted"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
+            self.teacher = GumbelTeacher(None, sims=v.exit_sims, m=v.exit_m, cscale=v.exit_cscale, seed=v.seed)
         self.cpu_gen = torch.Generator().manual_seed(v.seed)
         self.branch_rows = 0  # (counterfactual steps taken, for the log)
         # (game ends, gathered on the host while playing and sent once per iteration)
@@ -210,7 +218,7 @@ class Collector:
     def run(self, model, amp: bool, generator: torch.Generator) -> dict:
         model.eval()
         b = self.buf
-        for key in ("dice_ok", "q_ok"):
+        for key in ("dice_ok", "q_ok", "exit_ok", "exit_acted"):
             if key in b:
                 b[key].zero_()
         pending = [None] * len(self.envs)
@@ -233,6 +241,8 @@ class Collector:
                 self.bad_rows = self.bad_rows + (bad & valid).sum()
                 logp = torch.log_softmax(logits, -1)
                 action = torch.multinomial(logp.exp(), 1, generator=generator).squeeze(-1)
+                if self.v2.exit_frac > 0:  # (v3: the teacher searches a share of the decisions, between steps)
+                    action = self._exit(model, env, t, r0, o, valid, bad, logits, value, h_new, action, amp)
                 act_host = action.to(torch.uint8).cpu()  # (waits for this lane's forward; the other lanes' steps run meanwhile)
                 cls = oppact_classes(o["ids"], valid, action, self.n_moves, self.n_species)
                 b["oppact"][t, r0:r1] = cls.to(torch.int16)
@@ -286,6 +296,29 @@ class Collector:
         if ks:
             self.boot["cum"], self.boot["q"] = torch.cat(ks), torch.cat(qs)
         return b
+
+    def _exit(self, model, env, t, r0, o, valid, bad, logits, value, h_new, action, amp):
+        """v3: the search teacher on a random exit_frac of this lane's unforced decisions: its targets into the buffers;
+        with exit_act, its move is played there (those decisions leave the PPO term)."""
+        b, v2 = self.buf, self.v2
+        cand = (valid & ~bad & ~o["forced"].bool() & (o["legal"].sum(-1) > 1)).cpu()
+        pick = cand & (torch.rand(cand.shape, generator=self.cpu_gen) < v2.exit_frac)
+        srows = torch.nonzero(pick).squeeze(1).to(self.device)
+        if srows.numel() == 0:
+            return action
+        self.teacher.model = model
+        pv = torch.softmax(value.float(), -1)
+        res = self.teacher.search(env, o, srows, logits[srows], (pv[:, 0] - pv[:, 1])[srows], h_new.float(), amp)
+        dv = srows + r0
+        b["exit_t"][t, dv] = res["target"].half()
+        b["exit_q"][t, dv] = res["q"].half()
+        b["exit_v"][t, dv] = res["value"].float()
+        b["exit_ok"][t, dv] = True
+        if v2.exit_act:
+            action = action.clone()
+            action[srows] = res["action"]
+            b["exit_acted"][t, dv] = True
+        return action
 
     def _counterfactuals(self, model, env, t: int, r0: int, o: dict, valid: torch.Tensor, act_host: torch.Tensor,
                          h_new: torch.Tensor, amp: bool) -> None:
@@ -369,10 +402,26 @@ class V2Options:
     cumulant_weight: float = 0.0  # K: the expected-cumulant heads (model.CUM_NAMES at model.CUM_GAMMAS)
     aux_warmup: int = 0  # iterations (of this process) training only the new heads
     seed: int = 0
+    # v3 (ExIt): the search teacher (teacher.GumbelTeacher, honest: determinized) on a share of the decisions
+    exit_frac: float = 0.0  # share of the unforced decisions searched while playing (0: off)
+    exit_kl: float = 0.0  # imitation: KL(target || pi) on searched decisions, times its calibrated lambda
+    exit_rkl: float = 0.0  # reverse KL(pi || target) (MMD / R-NaD-style), times its calibrated lambda
+    exit_epg: float = 0.0  # an expected policy gradient on the search's Q at searched decisions, times its calibrated lambda
+    exit_value: float = 0.0  # the value head toward the search's value (squared error on P(win) - P(loss)), a fixed weight
+    exit_act: bool = False  # the search's move is played at searched decisions (those leave the PPO term)
+    exit_decay: int = 0  # iterations over which the kl / rkl / epg weights fall linearly to 0 (0: constant)
+    exit_sims: int = 8
+    exit_m: int = 4
+    exit_cscale: float = 0.1
+    exit_lambda: dict = field(default_factory=dict)  # (runtime: the calibrated lambdas, per term)
+    exit_scale: float = 1.0  # (runtime: the decay's factor this iteration)
 
     def heads(self) -> tuple:
+        x = self.exit_frac > 0
         return tuple(n for n, on in (("oppact", self.oppact_weight > 0), ("belief", self.belief_weight > 0), ("critic", self.critic),
-                                     ("look", self.look_frac > 0), ("cumulant", self.cumulant_weight > 0)) if on)
+                                     ("look", self.look_frac > 0), ("cumulant", self.cumulant_weight > 0),
+                                     ("exit_kl", x and self.exit_kl > 0), ("exit_rkl", x and self.exit_rkl > 0),
+                                     ("exit_epg", x and self.exit_epg > 0), ("exit_value", x and self.exit_value > 0)) if on)
 
 
 # ---------------------------------------------------------------- targets
@@ -632,6 +681,27 @@ def decision_terms(model, h, ids, floats, events, n_events, legal_u8, m, first, 
             se = ((model.cumulant(x[:, -1]).float() - aux["cum_t"]) ** 2).mean(-1)
             extra["cumulant"] = (se * ok.float()).sum()
             extra["cumulant_n"] = ok.float().sum()
+        if any(hd.startswith("exit_") for hd in heads):  # v3: the search teacher's terms, on the searched decisions
+            okf = (aux["exit_ok"] & m).float()
+            tq = aux["exit_t"]
+            if "exit_kl" in heads:  # (imitation: KL(target || pi))
+                kl = (tq * (torch.log(tq.clamp_min(1e-12)) - logp)).masked_fill(~legal, 0).sum(-1)
+                extra["exit_kl"] = (kl * okf).sum()
+                extra["exit_kl_n"] = okf.sum()
+            if "exit_rkl" in heads:  # (reverse: KL(pi || target), mode-seeking)
+                rkl = (p * (logp - torch.log(tq.clamp_min(1e-12)))).masked_fill(~legal, 0).sum(-1)
+                extra["exit_rkl"] = (rkl * okf).sum()
+                extra["exit_rkl_n"] = okf.sum()
+            if "exit_epg" in heads:  # (expected policy gradient: -sum_a pi(a) (Q(a) - sum_b pi(b) Q(b)), Q fixed)
+                q = aux["exit_q"]
+                base = (p.detach() * q).masked_fill(~legal, 0).sum(-1, keepdim=True)
+                epg = -(p * (q - base)).masked_fill(~legal, 0).sum(-1)
+                extra["exit_epg"] = (epg * okf).sum()
+                extra["exit_epg_n"] = okf.sum()
+            if "exit_value" in heads:  # (the value head toward the search's value)
+                pvv = torch.softmax(value.float(), -1)
+                extra["exit_value"] = ((((pvv[:, 0] - pvv[:, 1]) - aux["exit_v"]) ** 2) * okf).sum()
+                extra["exit_value_n"] = okf.sum()
         if "look" in heads:  # G: KL(pi_b * exp(Q / eta) || pi) over the legal slots, on the decisions with lookahead values
             ok = aux["q_ok"] & m
             tl = (lp_old + aux["q"] / look_eta).masked_fill(~legal, NEG)
@@ -722,6 +792,11 @@ def aux_inputs(b: dict, tt: torch.Tensor, rr: torch.Tensor, real: torch.Tensor, 
     if "look" in heads:
         aux["q"] = b["q"][tt, rr].float()
         aux["q_ok"] = b["q_ok"][tt, rr] & real
+    if any(hd.startswith("exit_") for hd in heads):
+        aux["exit_t"] = b["exit_t"][tt, rr].float()
+        aux["exit_q"] = b["exit_q"][tt, rr].float()
+        aux["exit_v"] = b["exit_v"][tt, rr].float()
+        aux["exit_ok"] = b["exit_ok"][tt, rr] & real
     return aux
 
 
@@ -762,7 +837,7 @@ def chunk_loss(model, b: dict, idx: torch.Tensor, adv: torch.Tensor, tgt: torch.
     v2 = v2 or V2Options()
     heads = tuple(hd for hd in v2.heads() if (hd != "critic" or hasattr(model, "critic")) and (hd != "look" or "q" in b)
                   and (hd != "oppact" or hasattr(model, "oppact")) and (hd != "belief" or hasattr(model, "belief_species"))
-                  and (hd != "cumulant" or hasattr(model, "cumulant")))
+                  and (hd != "cumulant" or hasattr(model, "cumulant")) and (not hd.startswith("exit_") or "exit_t" in b))
     B, L, _ = idx.shape
     t, r = idx[..., 0], idx[..., 1]
     real = t >= 0
@@ -797,8 +872,10 @@ def chunk_loss(model, b: dict, idx: torch.Tensor, adv: torch.Tensor, tgt: torch.
     stats = {"clip_frac": clip_sum.detach() / d, "kl_behavior": kl_sum.detach() / d, "entropy": ent_sum.detach() / d, "n": n_pol + n_val,
              "value_ce": val_sum.detach() / n_val.clamp_min(1)}
     weights = {"oppact": v2.oppact_weight, "belief": v2.belief_weight, "critic": v2.critic_weight, "look": v2.look_weight,
-               "cumulant": v2.cumulant_weight}
-    for key in ("oppact", "belief", "critic", "look", "cumulant"):
+               "cumulant": v2.cumulant_weight, "exit_value": v2.exit_value}
+    for key in ("exit_kl", "exit_rkl", "exit_epg"):
+        weights[key] = getattr(v2, key) * v2.exit_lambda.get(key, 1.0) * v2.exit_scale
+    for key in ("oppact", "belief", "critic", "look", "cumulant", "exit_kl", "exit_rkl", "exit_epg", "exit_value"):
         if key in extra:
             mean = extra[key] / extra[key + "_n"].clamp_min(1)
             loss = loss + weights[key] * mean
@@ -808,6 +885,33 @@ def chunk_loss(model, b: dict, idx: torch.Tensor, adv: torch.Tensor, tgt: torch.
     if "look" in extra:
         stats["look_n"] = extra["look_n"].detach()
     return loss, stats, n_pol
+
+
+def calibrate_exit(model, b: dict, idx: torch.Tensor, adv, tgt, keep, args, magnet: float, amp: bool, v2) -> dict:
+    """v3: each enabled teacher term's lambda, so that its gradient's norm on this batch equals the PPO policy term's (the
+    lesson of an untested fixed weight): lambda = |grad policy term| / |grad term|; times the term's own weight (exit_kl
+    etc.) when used. One batch, eager."""
+    import copy
+    a0 = copy.copy(args)
+    a0.value_weight = 0.0
+
+    def norm(vv, pw):
+        model.zero_grad(set_to_none=True)
+        loss, _, _ = chunk_loss(model, b, idx, adv, tgt, keep, a0, magnet, amp, policy_weight=pw, step=None, v2=vv)
+        loss.backward()
+        n = torch.sqrt(sum((q.grad.float() ** 2).sum() for q in model.parameters() if q.grad is not None))
+        model.zero_grad(set_to_none=True)
+        return float(n)
+
+    g_pol = norm(V2Options(), 1.0)
+    lam = {"policy_grad_norm": g_pol}
+    for key in ("exit_kl", "exit_rkl", "exit_epg"):
+        if getattr(v2, key) > 0:
+            only = V2Options(exit_frac=v2.exit_frac, **{key: 1.0})
+            g = norm(only, 0.0)
+            lam[key] = g_pol / max(g, 1e-12)
+            lam[key + "_grad_norm"] = g
+    return lam
 
 
 def check_compiled(model, collector, b: dict, args, amp: bool, train_step: FastStep, act: FastStep, chunks_per_step: int, say, v2=None) -> None:
@@ -1019,6 +1123,16 @@ def main() -> None:
     ap.add_argument("--look-eta", type=float, default=0.2, help="G: the target pi_b * exp(Q / eta)")
     ap.add_argument("--look-weight", type=float, default=0.5)
     ap.add_argument("--burn-in", type=int, default=0, help="D: decisions replayed without gradient before each chunk")
+    ap.add_argument("--exit-frac", type=float, default=0.0, help="v3: the share of unforced decisions the search teacher labels")
+    ap.add_argument("--exit-kl", type=float, default=0.0, help="v3: imitation KL(target || pi), x its calibrated lambda")
+    ap.add_argument("--exit-rkl", type=float, default=0.0, help="v3: reverse KL(pi || target), x its calibrated lambda")
+    ap.add_argument("--exit-epg", type=float, default=0.0, help="v3: an expected policy gradient on the search's Q, x its lambda")
+    ap.add_argument("--exit-value", type=float, default=0.0, help="v3: the value head toward the search's value (a fixed weight)")
+    ap.add_argument("--exit-act", action="store_true", help="v3: the search's move is played at searched decisions (out of PPO)")
+    ap.add_argument("--exit-decay", type=int, default=0, help="v3: iterations over which the teacher weights fall to 0 (0: constant)")
+    ap.add_argument("--exit-sims", type=int, default=8)
+    ap.add_argument("--exit-m", type=int, default=4)
+    ap.add_argument("--exit-cscale", type=float, default=0.1)
     ap.add_argument("--cumulant-weight", type=float, default=0.0, help="K: the expected-cumulant heads' loss weight (0: off)")
     ap.add_argument("--new-value-head", action="store_true", help="V: a new, bigger value head in place of the starting model's "
                                                                    "(freshly initialized; use --value-warmup)")
@@ -1091,7 +1205,10 @@ def main() -> None:
     v2 = V2Options(oppact_weight=args.oppact_weight, belief_weight=args.belief_weight, critic=args.critic, critic_weight=args.critic_weight,
                    critic_warmup=args.critic_warmup, critic_act_dropout=args.critic_act_dropout, dice_k=args.dice_k, look_frac=args.look_frac,
                    look_seeds=args.look_seeds, look_eta=args.look_eta, look_weight=args.look_weight, burn_in=args.burn_in,
-                   aux_warmup=args.aux_warmup, seed=args.seed, cumulant_weight=args.cumulant_weight)
+                   aux_warmup=args.aux_warmup, seed=args.seed, cumulant_weight=args.cumulant_weight, exit_frac=args.exit_frac,
+                   exit_kl=args.exit_kl, exit_rkl=args.exit_rkl, exit_epg=args.exit_epg, exit_value=args.exit_value,
+                   exit_act=args.exit_act, exit_decay=args.exit_decay, exit_sims=args.exit_sims, exit_m=args.exit_m,
+                   exit_cscale=args.exit_cscale)
     latest = out / "latest.pt"
     ck = torch.load(latest, map_location=device, weights_only=False) if latest.exists() else None
     init_ck = torch.load(os.path.expanduser(args.init), map_location="cpu", weights_only=False) if (args.init and ck is None) else None
@@ -1135,6 +1252,8 @@ def main() -> None:
         load_weights(ema, ck["ema"], latest)
         load_optimizer(opt, ck["opt"], list(model.parameters()))
         state = ck["state"]
+        if state.get("exit_lambda"):
+            v2.exit_lambda = dict(state["exit_lambda"])
         log(out, f"resumed at iteration {state['iteration']} ({state['seen']:,} decisions)"
                  + (f"; new heads added: {sorted({k.split('.')[0] for k in added})}" if added else ""))
     it0 = state["iteration"]  # (the v2 warm-ups count from this process's start)
@@ -1215,6 +1334,7 @@ def main() -> None:
             t0 = time.time()
             stats0 = collector.stats()
             branch0 = collector.branch_rows
+            exit0 = ((collector.teacher.searched, collector.teacher.kl_sum, collector.teacher.evals) if v2.exit_frac > 0 else None)
             b = collector.run(model, amp, gen)
             t_act = time.time() - t0
             if not chunks_per_step:
@@ -1234,6 +1354,10 @@ def main() -> None:
                 b["prev"] = prev_decisions(b["valid"], b["first"])
             aux_warm = it - it0 <= v2.aux_warmup
             eligible = b["valid"] & ~b["forced"]
+            if "exit_acted" in b:  # (v3: the search's moves are off the policy's distribution: not in the PPO term)
+                eligible = eligible & ~b["exit_acted"]
+            if v2.exit_decay:
+                v2.exit_scale = max(0.0, 1.0 - (it - it0 - 1) / v2.exit_decay)
             adv, keep, thr, cap, adv_scale = cap_and_filter(adv, eligible, args.adv_cap_quantile, args.filter_quantile, args.filter_min,
                                                             args.adv_rescale)
             chunks = make_chunks_gpu(b["valid"], b["first"], args.chunk)
@@ -1259,6 +1383,12 @@ def main() -> None:
             zero = torch.zeros((), device=device)
             sums = {"loss": zero, "clip_frac": zero, "kl_behavior": zero, "entropy": zero, "value_ce": zero, "skipped": zero}
             aux_sums: dict = {}
+            if v2.exit_frac > 0 and (v2.exit_kl or v2.exit_rkl or v2.exit_epg) and not v2.exit_lambda:
+                lam = calibrate_exit(model, b, padded[:chunks_per_step], adv, tgt, keep, args, magnet, amp, v2)
+                v2.exit_lambda = {k: v for k, v in lam.items() if not k.endswith("grad_norm")}
+                state["exit_lambda"] = v2.exit_lambda
+                log(out, "v3: the teacher terms' lambdas (their gradient's norm = the PPO policy term's on one batch): "
+                    + ", ".join(f"{k} {v:.4g}" for k, v in lam.items()))
             for s in range(n_steps):
                 opt.zero_grad(set_to_none=True)
                 first_b = s * args.accum
@@ -1327,8 +1457,14 @@ def main() -> None:
             p1 = (s1["p1_wins"] - stats0["p1_wins"] + 0.5 * (s1["ties"] - stats0["ties"])) / max(games, 1)
             mem = torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0.0
             v2_note = ""
-            if aux_sums or v2.dice_k or v2.look_frac:
-                parts_ = [f"{k} {aux_sums[k]:.4f}" for k in ("oppact", "oppact_acc", "belief", "critic", "look", "cumulant") if k in aux_sums]
+            if aux_sums or v2.dice_k or v2.look_frac or v2.exit_frac:
+                parts_ = [f"{k} {aux_sums[k]:.4f}" for k in ("oppact", "oppact_acc", "belief", "critic", "look", "cumulant", "exit_kl",
+                                                             "exit_rkl", "exit_epg", "exit_value") if k in aux_sums]
+                if v2.exit_frac > 0:
+                    tch = collector.teacher
+                    ns = tch.searched - exit0[0]
+                    parts_.append(f"searched {ns:,} ({tch.evals - exit0[2]:,} evaluations), KL(target || pi) "
+                                  f"{(tch.kl_sum - exit0[1]) / max(ns, 1):.3f}" + (f", lambda scale {v2.exit_scale:.2f}" if v2.exit_decay else ""))
                 if cum_stats is not None:
                     parts_.append(f"cumulant targets known {cum_stats['known']:.0%}")
                 if "look_n" in aux_sums:

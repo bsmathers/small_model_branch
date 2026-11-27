@@ -282,6 +282,24 @@ class SearchPlayer:
         srows = rows[search]
         if srows.numel() == 0:
             return logits, h_new.float()
+        if self.mode == "teacher":
+            pv = torch.softmax(value.float(), -1)
+            if not hasattr(self, "teacher"):
+                from teacher import GumbelTeacher
+                self.teacher = GumbelTeacher(self.model, sims=self.sims, m=self.m, cscale=self.cscale)
+            ev0 = self.teacher.evals
+            res = self.teacher.search(self.env, o, srows, logits[search], (pv[:, 0] - pv[:, 1])[search], self.h_after, amp)
+            self.evals += self.teacher.evals - ev0
+            action = res["action"]
+            pi_plain = pi_all[search]
+            self.switch_mass += float((action >= 4).float().sum())
+            self.plain_switch_mass += float(pi_plain[:, 4:].sum())
+            self.agree += float((action == pi_plain.argmax(-1)).float().sum())
+            self.kl_target = self.teacher.kl_sum
+            self.decisions += srows.numel()
+            out = logits.clone()
+            out[search] = torch.full_like(out[search], float("-inf")).scatter(1, action[:, None], 0.0)
+            return out, h_new.float()
         if self.mode == "gumbel":
             pv = torch.softmax(value.float(), -1)
             action, target = self._gumbel(o, srows, logits[search], (pv[:, 0] - pv[:, 1])[search], amp)
@@ -386,7 +404,7 @@ def main() -> None:
     ap.add_argument("checkpoint", help="a {cfg, model} checkpoint (read with weights_only=True)")
     ap.add_argument("--games", type=int, default=400)
     ap.add_argument("--k", type=int, default=4, help="the opponent's most likely slots searched")
-    ap.add_argument("--mode", choices=("nash", "prior", "rnash", "gumbel"), default="prior")
+    ap.add_argument("--mode", choices=("nash", "prior", "rnash", "gumbel", "teacher"), default="prior")
     ap.add_argument("--sims", type=int, default=16, help="gumbel: simulations per decision")
     ap.add_argument("--m", type=int, default=4, help="gumbel: own candidates (Gumbel-top-m)")
     ap.add_argument("--cscale", type=float, default=0.1, help="gumbel: sigma's value scale (mctx's 0.1): how far Q moves the prior")
@@ -425,14 +443,15 @@ def main() -> None:
     desc = (f"gumbel, sims={args.sims}, m={args.m}, cscale={args.cscale}, opp_temp={args.opp_temp}, opp_mix={args.opp_mix}"
             f"{', two-sided' if args.two_sided else ''}{', opponent without memory' if args.opp_nomem else ''}"
             f"{', opponent memory' if args.opp_memory else ''}{', whole teams' if args.det_teams else ''}"
-            f"{', determinized' if args.det else ''}" if args.mode == "gumbel" else f"{args.mode}, k={args.k}, eta={args.eta}, seeds={args.seeds}") + \
+            f"{', determinized' if args.det else ''}" if args.mode == "gumbel" else f"teacher (training's search), sims={args.sims}, m={args.m}"
+            if args.mode == "teacher" else f"{args.mode}, k={args.k}, eta={args.eta}, seeds={args.seeds}") + \
         (f", skip={args.skip}" if args.skip <= 1 else "")
     print(f"search ({desc}) vs the plain network: {100 * r['score']:.1f}% +- {100 * r['se']:.1f} over {r['games']} "
           f"games ({r['wins']}-{r['losses']}-{r['ties']}); {per:.1f} evaluations per searched decision; {time.time() - t0:.0f} s")
     dn = max(searcher.decisions, 1)
     print(f"  searched decisions: switch probability {searcher.switch_mass / dn:.1%} (the network's own: "
           f"{searcher.plain_switch_mass / dn:.1%}); the search's most likely move = the network's in {searcher.agree / dn:.1%}"
-          + (f"; KL(target || policy) {searcher.kl_target / dn:.3f}" if args.mode == "gumbel" else ""))
+          + (f"; KL(target || policy) {searcher.kl_target / dn:.3f}" if args.mode in ("gumbel", "teacher") else ""))
 
 
 if __name__ == "__main__":

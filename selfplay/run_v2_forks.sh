@@ -92,5 +92,5 @@ say "shared settings: $BASE_FLAGS"
 # shellcheck disable=SC2086
 $PY selfplay/py/fork_tests.py --base "$BASE" --work "$WORK" --iterations "$ITERATIONS" --variants $VARIANTS \
     --base-flags "$BASE_FLAGS" ${EXTRA_ARGS:-}
-say "done; stopped. Results: $WORK/forks.md (the 'vs base' column: the win rate against selfplay_v1.pt)"
+say "done; stopped. Results: $WORK/forks.md (the 'vs base' column: the win rate against $BASE; 'vs control': against the control)"
 cat "$WORK/forks.md"
