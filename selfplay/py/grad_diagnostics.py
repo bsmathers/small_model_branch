@@ -31,8 +31,22 @@ from cpus import available_cpus  # noqa: E402
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 
+HEADS = ("value_head", "query", "move_key", "switch_key", "critic", "oppact", "belief", "cumulant")  # (not shared)
+PARAMS = "all"  # (--params: all / trunk (shared by the policy and the value: everything but the heads) / blocks)
+
+
+def keep_param(name: str) -> bool:
+    top = name.split(".")[0]
+    if PARAMS == "trunk":
+        return not any(top.startswith(h) for h in HEADS)
+    if PARAMS == "blocks":
+        return top == "blocks"
+    return True
+
+
 def flat_grad(model) -> torch.Tensor:
-    return torch.cat([(p.grad if p.grad is not None else torch.zeros_like(p)).flatten().float() for p in model.parameters()])
+    return torch.cat([(p.grad if p.grad is not None else torch.zeros_like(p)).flatten().float()
+                      for n, p in model.named_parameters() if keep_param(n)])
 
 
 def diagnose(path: str, args, device) -> dict:
@@ -132,7 +146,12 @@ def main() -> None:
     ap.add_argument("--teams-a", default=os.path.join(REPO, "duel", "teamset"))
     ap.add_argument("--teams-b", default=os.path.join(REPO, "selfplay", "data", "teams", "hl_05_26", "gen1ou"))
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--params", choices=("all", "trunk", "blocks"), default="all",
+                    help="the gradients measured: every parameter, the trunk the policy and value share (no heads), or the "
+                         "transformer blocks only (is the value loss taking over the shared trunk?)")
     args = ap.parse_args()
+    global PARAMS
+    PARAMS = args.params
     device = torch.device(args.device)
     torch.manual_seed(args.seed)
     rows = []
@@ -142,7 +161,7 @@ def main() -> None:
         r = diagnose(path, args, device)
         rows.append(r)
         p, v = r["policy"], r["value"]
-        print(f"\n== {os.path.basename(path)} ({r['decisions']:,} decisions, kept {r['kept']:,} at |A| >= {r['thr']:.4f}; "
+        print(f"\n== {os.path.basename(path)} [{args.params} parameters] ({r['decisions']:,} decisions, kept {r['kept']:,} at |A| >= {r['thr']:.4f}; "
               f"{r['K']} minibatches of {r['B']} decisions; {time.time() - t0:.0f} s)")
         print(f"  loss            policy {r['pol_loss']:.4f}   value {r['val_loss']:.4f}")
         print(f"  gradient norm   policy {p['norm']:.3f}   value {v['norm']:.3f}   (per minibatch of {r['B']})")

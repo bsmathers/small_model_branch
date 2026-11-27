@@ -1225,6 +1225,12 @@ def main() -> None:
     ap.add_argument("--frozen-opponent", default=None,
                     help="exploiter training: one player of every game is this fixed {cfg, model} checkpoint (read with "
                          "weights_only=True); only the learner's decisions are trained on")
+    ap.add_argument("--lr-cooldown", type=int, default=0,
+                    help="the learning rate falls linearly over the run's last N iterations (to --lr-cooldown-floor of it)")
+    ap.add_argument("--lr-cooldown-floor", type=float, default=0.05)
+    ap.add_argument("--shrink-perturb", type=float, default=1.0,
+                    help="with --init: the starting weights times this plus a fresh initialization times 1 - this (e.g. 0.8; "
+                         "plasticity), once at the start")
     ap.add_argument("--luck", action="store_true",
                     help="AIVAT-style luck correction of the advantages (luck.py): the turn's chance events minus their "
                          "expectation, scaled, subtracted from each one-step error; fitted online, out of sample")
@@ -1343,6 +1349,15 @@ def main() -> None:
 
     if init_ck is not None:
         added = load_weights(model, init_ck.get("ema") or init_ck["model"], args.init)
+        if args.shrink_perturb < 1.0:  # (plasticity: the starting weights shrunk toward a fresh initialization, once)
+            torch.manual_seed(args.seed + 991)
+            fresh = SelfPlayModel(model.cfg).to(device)
+            a_ = args.shrink_perturb
+            with torch.no_grad():
+                for (n, p_), (_, q_) in zip(model.named_parameters(), fresh.named_parameters()):
+                    p_.mul_(a_).add_(q_, alpha=1.0 - a_)
+            del fresh
+            log(out, f"shrink and perturb: the starting weights x{a_:g} + a fresh initialization x{1 - a_:g} (Ash & Adams 2020)")
     ema = SelfPlayModel(model.cfg).to(device)
     ema.load_state_dict(model.state_dict())
     ema.requires_grad_(False)
@@ -1510,6 +1525,8 @@ def main() -> None:
             magnet *= args.magnet_scale
             warm = it <= args.value_warmup
             lr *= state["lr_mult"] * args.lr_scale
+            if args.lr_cooldown:  # (a linear cooldown over the run's last lr_cooldown iterations, to lr_cooldown_floor)
+                lr *= max(args.lr_cooldown_floor, min(1.0, (args.iterations - it) / args.lr_cooldown))
             if warm:
                 lr *= args.warmup_lr_mult
             for g in opt.param_groups:
