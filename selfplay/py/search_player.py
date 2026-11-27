@@ -80,11 +80,11 @@ class SearchPlayer:
     def __init__(self, model: SelfPlayModel, k: int = 4, mode: str = "nash", eta: float = 0.1, iters: int = 200, seed: int = 7,
                  seeds: int = 1, sims: int = 16, m: int = 4, skip: float = 1.01, det: bool = False, cscale: float = 0.1,
                  opp_temp: float = 1.0, opp_mix: float = 0.0, two_sided: bool = False, opp_nomem: bool = False,
-                 opp_memory: bool = False, det_teams: bool = False):
+                 opp_memory: bool = False, det_teams: bool = False, particles: int = 0):
         self.model, self.k, self.mode, self.eta, self.iters, self.seeds = model, k, mode, eta, iters, seeds
         self.sims, self.m, self.skip, self.det, self.cscale = sims, m, skip, det, cscale
         self.opp_temp, self.opp_mix, self.two_sided, self.opp_nomem = opp_temp, opp_mix, two_sided, opp_nomem
-        self.opp_memory, self.det_teams = opp_memory, det_teams
+        self.opp_memory, self.det_teams, self.n_particles = opp_memory, det_teams, particles
         self.tgen = torch.Generator().manual_seed(seed + 1)
         self.kl_target = 0.0  # (gumbel: KL(target || policy), summed over searched decisions)
         self.d = model.cfg.d
@@ -105,6 +105,10 @@ class SearchPlayer:
         self.opp_shadow = torch.zeros(R, self.d, device=device)
         if self.det:
             env.set_team_det(self.det_teams)
+        self.belief = None
+        if self.n_particles > 0:
+            from teacher import Particles
+            self.belief = Particles(R, self.n_particles, self.d, device, seed=int(self.gen.initial_seed()) % 1000)
 
     def pre_step(self, o: dict, valid: torch.Tensor, amp: bool) -> None:
         """Every decision row this step through the network: its policy (the opponent's prior) and its state afterwards."""
@@ -118,6 +122,10 @@ class SearchPlayer:
         self.logits_all[rows] = logits.float()
         self.h_after[rows] = h_new.float()
         self.shadow[rows] = h_new.float()
+        if self.belief is not None:  # (every row whose opponent decides now: its particles' opponent policy and memory)
+            ev0 = self.belief.evals
+            self.belief.update(self.model, self.env, o, rows ^ 1, amp)
+            self.evals_model += self.belief.evals - ev0
         if self.det and self.opp_memory:
             me_view = (1 - rows % 2).cpu()  # (the modeller: the row's opponent)
             zero = torch.zeros(rows.numel(), dtype=torch.long)
@@ -288,7 +296,8 @@ class SearchPlayer:
                 from teacher import GumbelTeacher
                 self.teacher = GumbelTeacher(self.model, sims=self.sims, m=self.m, cscale=self.cscale)
             ev0 = self.teacher.evals
-            res = self.teacher.search(self.env, o, srows, logits[search], (pv[:, 0] - pv[:, 1])[search], self.h_after, amp)
+            res = self.teacher.search(self.env, o, srows, logits[search], (pv[:, 0] - pv[:, 1])[search], self.h_after, amp,
+                                      belief=self.belief)
             self.evals += self.teacher.evals - ev0
             action = res["action"]
             pi_plain = pi_all[search]
@@ -414,6 +423,8 @@ def main() -> None:
     ap.add_argument("--opp-nomem", action="store_true", help="ablation (phase 0): the opponent model without its memory")
     ap.add_argument("--opp-memory", action="store_true", help="phase 1: the opponent model with a memory built from determinized views")
     ap.add_argument("--det-teams", action="store_true", help="phase 1: determinize whole pool teams first")
+    ap.add_argument("--particles", type=int, default=0,
+                    help="teacher mode: K persistent belief samples per player and game, each with the opponent's memory")
     ap.add_argument("--det", action="store_true", help="phase 1: determinized simulations (gumbel mode; no hidden information)")
     ap.add_argument("--skip", type=float, default=1.01, help="no search where the network's top move has probability >= this")
     ap.add_argument("--seeds", type=int, default=1, help="dice seeds per (own, opponent) pair")
@@ -432,7 +443,7 @@ def main() -> None:
     searcher = SearchPlayer(model, k=args.k, mode=args.mode, eta=args.eta, iters=args.iters if args.mode == "nash" else 50,
                             seeds=args.seeds, sims=args.sims, m=args.m, skip=args.skip, det=args.det, cscale=args.cscale,
                             opp_temp=args.opp_temp, opp_mix=args.opp_mix, two_sided=args.two_sided, opp_nomem=args.opp_nomem,
-                            opp_memory=args.opp_memory, det_teams=args.det_teams)
+                            opp_memory=args.opp_memory, det_teams=args.det_teams, particles=args.particles)
     searcher.temperature = 1.0  # (sample the search's distribution as it is)
     plain = evalmod.SelfPlayPlayer(model)
     plain.temperature = args.temperature
@@ -443,7 +454,7 @@ def main() -> None:
     desc = (f"gumbel, sims={args.sims}, m={args.m}, cscale={args.cscale}, opp_temp={args.opp_temp}, opp_mix={args.opp_mix}"
             f"{', two-sided' if args.two_sided else ''}{', opponent without memory' if args.opp_nomem else ''}"
             f"{', opponent memory' if args.opp_memory else ''}{', whole teams' if args.det_teams else ''}"
-            f"{', determinized' if args.det else ''}" if args.mode == "gumbel" else f"teacher (training's search), sims={args.sims}, m={args.m}"
+            f"{', determinized' if args.det else ''}" if args.mode == "gumbel" else f"teacher (training's search), sims={args.sims}, m={args.m}" + (f", {args.particles} particles" if args.particles else "")
             if args.mode == "teacher" else f"{args.mode}, k={args.k}, eta={args.eta}, seeds={args.seeds}") + \
         (f", skip={args.skip}" if args.skip <= 1 else "")
     print(f"search ({desc}) vs the plain network: {100 * r['score']:.1f}% +- {100 * r['se']:.1f} over {r['games']} "

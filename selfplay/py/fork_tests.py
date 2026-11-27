@@ -62,6 +62,7 @@ VARIANTS = {
     "R4_act": "--exit-frac 0.2 --exit-rkl 1 --exit-act",  # and the search plays the searched moves (out of PPO) (ExIt)
     "R5_decay": "--exit-frac 0.2 --exit-rkl 2 --exit-decay 250",  # 2 lambda falling to 0 over the run (kickstarting)
     "R6_value": "--exit-frac 0.2 --exit-rkl 1 --exit-value 1",  # and the value toward the search's value (MuZero)
+    "R7_select": "--exit-frac 0.2 --exit-rkl 1 --exit-select entropy",  # R1, the most uncertain 20% searched (same compute)
     # E: flags
     "E_lr1": "--lr-scale 1",
     "E_filter75": "--filter-quantile 0.75",

@@ -45,7 +45,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from teacher import GumbelTeacher  # noqa: E402
+from teacher import GumbelTeacher, Particles  # noqa: E402
 from model import CUM_GAMMAS, CUM_NAMES, EVENT_CAP, Config, SelfPlayModel, board_quantities, count_parameters, trim_events  # noqa: E402
 from pkrl import Env  # noqa: E402
 import evaluate as evalmod  # noqa: E402
@@ -301,14 +301,37 @@ class Collector:
         """v3: the search teacher on a random exit_frac of this lane's unforced decisions: its targets into the buffers;
         with exit_act, its move is played there (those decisions leave the PPO term)."""
         b, v2 = self.buf, self.v2
+        belief = None
+        if v2.exit_particles > 0:  # (the lane's persistent belief samples: updated every step for every opponent decision)
+            if not hasattr(self, "particles"):
+                self.particles = {}
+            if r0 not in self.particles:
+                self.particles[r0] = Particles(valid.numel(), v2.exit_particles, h_new.shape[1], self.device, seed=v2.seed * 101 + r0)
+            belief = self.particles[r0]
+            self.teacher.model = model
+            ev0 = belief.evals
+            belief.update(model, env, o, torch.nonzero(valid).squeeze(1) ^ 1, amp)
+            self.teacher.evals += belief.evals - ev0
         cand = (valid & ~bad & ~o["forced"].bool() & (o["legal"].sum(-1) > 1)).cpu()
-        pick = cand & (torch.rand(cand.shape, generator=self.cpu_gen) < v2.exit_frac)
+        if v2.exit_select == "entropy":
+            # the same number as a random exit_frac would search, the most uncertain first (the policy's entropy; ties at
+            # ~0 broken at random): the search rarely changes a confident policy's move
+            legal = o["legal"].bool()
+            p = torch.softmax(logits.float().masked_fill(~legal, float("-inf")), -1)
+            ent = (-(p * torch.log(p.clamp_min(1e-12))).masked_fill(~legal, 0.0).sum(-1)).cpu()
+            k = int((torch.rand(cand.shape, generator=self.cpu_gen) < v2.exit_frac)[cand].sum())
+            score = (ent + 1e-6 * torch.rand(cand.shape, generator=self.cpu_gen)).masked_fill(~cand, float("-inf"))
+            pick = torch.zeros_like(cand)
+            if k > 0:
+                pick[torch.topk(score, k).indices] = True
+        else:
+            pick = cand & (torch.rand(cand.shape, generator=self.cpu_gen) < v2.exit_frac)
         srows = torch.nonzero(pick).squeeze(1).to(self.device)
         if srows.numel() == 0:
             return action
         self.teacher.model = model
         pv = torch.softmax(value.float(), -1)
-        res = self.teacher.search(env, o, srows, logits[srows], (pv[:, 0] - pv[:, 1])[srows], h_new.float(), amp)
+        res = self.teacher.search(env, o, srows, logits[srows], (pv[:, 0] - pv[:, 1])[srows], h_new.float(), amp, belief=belief)
         dv = srows + r0
         b["exit_t"][t, dv] = res["target"].half()
         b["exit_q"][t, dv] = res["q"].half()
@@ -413,6 +436,8 @@ class V2Options:
     exit_sims: int = 8
     exit_m: int = 4
     exit_cscale: float = 0.1
+    exit_particles: int = 0  # (the teacher's persistent belief samples per player and game; 0: a fresh sample per simulation)
+    exit_select: str = "random"  # which decisions are searched: "random", or "entropy" (the most uncertain policy first)
     exit_rescale: bool = True  # (mctx's min-max of the completed Q; off: the values' own scale)
     exit_lambda: dict = field(default_factory=dict)  # (runtime: the calibrated lambdas, per term)
     exit_scale: float = 1.0  # (runtime: the decay's factor this iteration)
@@ -1134,6 +1159,11 @@ def main() -> None:
     ap.add_argument("--exit-sims", type=int, default=8)
     ap.add_argument("--exit-m", type=int, default=4)
     ap.add_argument("--exit-cscale", type=float, default=0.1)
+    ap.add_argument("--exit-particles", type=int, default=0,
+                    help="the teacher's K persistent belief samples per player and game, each with the opponent's memory "
+                         "(K evaluations per decision, every decision)")
+    ap.add_argument("--exit-select", choices=("random", "entropy"), default="random",
+                    help="which decisions the teacher searches: a random exit_frac, or as many, the most uncertain policy first")
     ap.add_argument("--exit-no-rescale", action="store_true",
                     help="the teacher's sigma on the values' own scale instead of min-max rescaled (smaller noise in the target)")
     ap.add_argument("--cumulant-weight", type=float, default=0.0, help="K: the expected-cumulant heads' loss weight (0: off)")
@@ -1211,7 +1241,7 @@ def main() -> None:
                    aux_warmup=args.aux_warmup, seed=args.seed, cumulant_weight=args.cumulant_weight, exit_frac=args.exit_frac,
                    exit_kl=args.exit_kl, exit_rkl=args.exit_rkl, exit_epg=args.exit_epg, exit_value=args.exit_value,
                    exit_act=args.exit_act, exit_decay=args.exit_decay, exit_sims=args.exit_sims, exit_m=args.exit_m,
-                   exit_cscale=args.exit_cscale, exit_rescale=not args.exit_no_rescale)
+                   exit_cscale=args.exit_cscale, exit_rescale=not args.exit_no_rescale, exit_select=args.exit_select, exit_particles=args.exit_particles)
     latest = out / "latest.pt"
     ck = torch.load(latest, map_location=device, weights_only=False) if latest.exists() else None
     init_ck = torch.load(os.path.expanduser(args.init), map_location="cpu", weights_only=False) if (args.init and ck is None) else None

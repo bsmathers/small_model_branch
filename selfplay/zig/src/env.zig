@@ -629,6 +629,10 @@ fn applySet(mon: anytype, set: pkmn.gen1.helpers.Pokemon, known: []const pkmn.ge
 fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks: *u32) void {
     const q = 1 - p;
     const k = &game.knowledge;
+    // (each slot draws from its own stream, seeded first: a fixed seed gives the same sample turn after turn wherever that
+    // slot's knowledge is unchanged, whatever the other slots draw: the persistent particles of the search's belief)
+    var slot_prng: [6]std.Random.DefaultPrng = undefined;
+    for (&slot_prng) |*sp| sp.* = std.Random.DefaultPrng.init(r.int(u64));
     const side = &game.battle.sides[q];
     const active: usize = if (side.order[0] > 0) side.order[0] - 1 else 6;
     var used: [6]pkmn.gen1.Species = @splat(.None);
@@ -661,6 +665,7 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
     for (0..6) |s| {
         const mon = &side.pokemon[s];
         if (mon.species == .None) continue;
+        const rs = slot_prng[s].random();
         if (!k.seen[q][s] and rest_i < n_rest) {
             mon.* = pkmn.gen1.helpers.Pokemon.init(rest[rest_i]);
             used[nu] = rest[rest_i].species;
@@ -671,8 +676,8 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
         if (!k.seen[q][s]) {
             var tries: usize = 0;
             while (tries < 64) : (tries += 1) {
-                const team = pickTeam(env, r);
-                const cand = team[r.uintLessThan(usize, team.len)];
+                const team = pickTeam(env, rs);
+                const cand = team[rs.uintLessThan(usize, team.len)];
                 if (std.mem.indexOfScalar(pkmn.gen1.Species, used[0..nu], cand.species) != null) continue;
                 mon.* = pkmn.gen1.helpers.Pokemon.init(cand);
                 used[nu] = cand.species;
@@ -694,7 +699,7 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
             const list = env.by_species[@intFromEnum(mon.species)];
             var tries: usize = 0;
             while (list.len > 0 and tries < 64) : (tries += 1) {
-                const cand = list[r.uintLessThan(usize, list.len)];
+                const cand = list[rs.uintLessThan(usize, list.len)];
                 if (hasAll(cand.moves, known)) {
                     pick = cand;
                     break;
@@ -705,12 +710,12 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
                 for (list) |cand| {
                     if (!hasAll(cand.moves, known)) continue;
                     count += 1;
-                    if (r.uintLessThan(usize, count) == 0) pick = cand;
+                    if (rs.uintLessThan(usize, count) == 0) pick = cand;
                 }
             }
         }
-        if (pick) |set| applySet(mon, set, known, r, fallbacks) else fallbacks.* += 1;
-        if (pkmn.gen1.Status.is(mon.status, .SLP) and !pkmn.gen1.Status.is(mon.status, .EXT)) mon.status = pkmn.gen1.Status.slp(1 + r.uintLessThan(u3, 7));
+        if (pick) |set| applySet(mon, set, known, rs, fallbacks) else fallbacks.* += 1;
+        if (pkmn.gen1.Status.is(mon.status, .SLP) and !pkmn.gen1.Status.is(mon.status, .EXT)) mon.status = pkmn.gen1.Status.slp(1 + rs.uintLessThan(u3, 7));
         if (s == active) {
             const a = &side.active;
             if (!a.volatiles.Transform) {
@@ -722,7 +727,7 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
                 if (pkmn.gen1.Status.is(mon.status, .BRN)) a.stats.atk = @max(1, a.stats.atk / 2);
                 if (pkmn.gen1.Status.is(mon.status, .PAR)) a.stats.spe = @max(1, a.stats.spe / 4);
             }
-            if (a.volatiles.Substitute) a.volatiles.substitute = 1 + r.uintLessThan(u8, @as(u8, @intCast(@max(1, @min(255, mon.stats.hp / 4)))));
+            if (a.volatiles.Substitute) a.volatiles.substitute = 1 + rs.uintLessThan(u8, @as(u8, @intCast(@max(1, @min(255, mon.stats.hp / 4)))));
         }
     }
 }

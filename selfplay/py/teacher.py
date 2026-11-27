@@ -21,6 +21,61 @@ import torch
 from model import trim_events
 
 
+class Particles:
+    """Persistent belief samples ("particles") for the teacher: per row (a player in a game), K determinization seeds fixed
+    for the game (env.zig determinize draws each slot from its own stream, so a seed's sample stays put wherever the
+    player's knowledge does: 89% of consecutive turns keep the same sampled team, against 53% for fresh seeds), and in each
+    the opponent's memory, built every turn from the opponent's view in that world and the public log. The search draws
+    its simulations' worlds from the particles and the opponent's reply from its policy there, with memory: a stable,
+    consistent picture of the opponent across the game instead of a fresh sample each turn. Unweighted (no likelihood
+    reweighting yet). Costs K evaluations per opponent decision; the search then needs no evaluations of its own for the
+    opponent's reply."""
+
+    def __init__(self, R: int, K: int, d: int, device, seed: int = 0):
+        self.K, self.d, self.device = K, d, device
+        self.gen = torch.Generator().manual_seed(seed * 31 + 5)
+        self.seeds = torch.randint(1, 2**62, (R, K), generator=self.gen)
+        self.h = torch.zeros(R, K, d, device=device)
+        self.probs = torch.zeros(R, K, 9, device=device)
+        self.probs[..., 0] = 1.0
+        self.evals = 0
+
+    @torch.no_grad()
+    def update(self, model, env, o: dict, rows: torch.Tensor, amp: bool) -> None:
+        """rows: the rows whose opponent (row ^ 1) has a decision now (o: every row's observation, between steps): each
+        particle's opponent policy now (for this step's searches) and its memory after this decision."""
+        if rows.numel() == 0:
+            return
+        dev, K = self.device, self.K
+        first = (o["first"].bool()[rows] | o["first"].bool()[rows ^ 1]).cpu()
+        rc = rows.cpu()
+        if bool(first.any()):  # (a new game: new particles)
+            fr = rc[first]
+            self.seeds[fr] = torch.randint(1, 2**62, (fr.numel(), K), generator=self.gen)
+            self.h[fr.to(dev)] = 0.0
+        n = rows.numel()
+        rr = rc.repeat_interleave(K)
+        me = rr % 2
+        zero = torch.zeros(rr.numel(), dtype=torch.long)
+        ob = env.branch(rr // 2, me, zero, zero, zero, det_seeds=self.seeds[rc].flatten(), det_for=me,
+                        observe=torch.ones(rr.numel(), dtype=torch.uint8))
+        ob = {k: v.to(dev) for k, v in ob.items()}
+        ov = ob["valid"].bool()
+        orow = (rows ^ 1).repeat_interleave(K)
+        ev, nev = trim_events(o["events"][orow], o["n_events"][orow])
+        lgl = ob["legal"].clone()
+        lgl[~ov, 0] = 1
+        h0 = self.h[rows].reshape(n * K, self.d)
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+            lo, _, hn = model.step(ob["ids"], ob["floats"], ev, nev, lgl, h0)
+        self.evals += int(rr.numel())
+        yo = torch.softmax(lo.float().masked_fill(lgl == 0, float("-inf")), -1).nan_to_num(0.0)
+        has = ov & ~ob["forced"].bool()
+        yo = torch.where(has[:, None], yo, torch.nn.functional.one_hot(lgl.float().argmax(-1), 9).float())
+        self.probs[rows] = yo.view(n, K, 9)
+        self.h[rows] = torch.where(ov[:, None], hn.float(), h0).view(n, K, self.d)
+
+
 class GumbelTeacher:
     def __init__(self, model, sims: int = 8, m: int = 4, cscale: float = 0.1, seed: int = 0, rescale: bool = True):
         self.model, self.sims, self.m, self.cscale, self.rescale = model, sims, m, cscale, rescale
@@ -50,10 +105,38 @@ class GumbelTeacher:
         return torch.where(ended, mine, v), ended | valid
 
     @torch.no_grad()
+    def _reply(self, env, o, rows, dets, S, amp):
+        """The opponent's reply in each simulation's determinized copy: its policy on its view there, no memory."""
+        dev = rows.device
+        n = rows.numel()
+        d = self.model.cfg.d
+        orow_all = rows ^ 1
+        # the opponent's view in each simulation's determinized copy, and its reply (no memory)
+        rr = rows.repeat_interleave(S)
+        me = rr % 2
+        zero = torch.zeros(rr.numel(), dtype=torch.long)
+        ob = env.branch(rr.cpu() // 2, me.cpu(), zero, zero, zero, det_seeds=dets.flatten(), det_for=me.cpu(),
+                        observe=torch.ones(rr.numel(), dtype=torch.uint8))
+        ob = {k: v.to(dev) for k, v in ob.items()}
+        ov = ob["valid"].bool()
+        orow = orow_all.repeat_interleave(S)
+        ev, nev = trim_events(o["events"][orow], o["n_events"][orow])
+        lgl = ob["legal"].clone()
+        lgl[~ov, 0] = 1
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+            lo, _, _ = self.model.step(ob["ids"], ob["floats"], ev, nev, lgl, torch.zeros(rr.numel(), d, device=dev))
+        self.evals += int(rr.numel())
+        yo = torch.softmax(lo.float().masked_fill(lgl == 0, float("-inf")), -1).nan_to_num(0.0)
+        has = ov & ~ob["forced"].bool()
+        yo = torch.where(has[:, None], yo, torch.nn.functional.one_hot(lgl.float().argmax(-1), 9).float())
+        return torch.multinomial(yo.cpu(), 1).view(n, S)
+
+    @torch.no_grad()
     def search(self, env, o: dict, rows: torch.Tensor, logits: torch.Tensor, value: torch.Tensor, h_lane: torch.Tensor,
-               amp: bool) -> dict:
+               amp: bool, belief: Particles | None = None) -> dict:
         """rows [n]: the searched rows of this environment (its local indices; between steps); logits [n, 9] their policy
-        logits, value [n] their P(win) - P(loss), h_lane [R, d] every row's state after its current decision."""
+        logits, value [n] their P(win) - P(loss), h_lane [R, d] every row's state after its current decision. belief: the
+        rows' particles, updated this step (each simulation's world and the opponent's reply from one of them)."""
         dev = logits.device
         n = rows.numel()
         d = h_lane.shape[1]
@@ -68,7 +151,6 @@ class GumbelTeacher:
         qsum = torch.zeros(n, 9, device=dev)
         visits = torch.zeros(n, 9, device=dev)
         phases = max(1, math.ceil(math.log2(m))) if m > 1 else 1
-        orow_all = rows ^ 1
 
         def sigma():
             sum_n = visits.sum(-1)
@@ -91,26 +173,15 @@ class GumbelTeacher:
             per = (self.sims // (phases * k_rem.clamp_min(1))).clamp_min(1)
             S = int(per.max())
             seeds = torch.randint(1, 2**62, (n, S), generator=self.gen)
-            dets = torch.randint(1, 2**62, (n, S), generator=self.gen)
-            # the opponent's view in each simulation's determinized copy, and its reply (no memory)
-            rr = rows.repeat_interleave(S)
-            me = rr % 2
-            zero = torch.zeros(rr.numel(), dtype=torch.long)
-            ob = env.branch(rr.cpu() // 2, me.cpu(), zero, zero, zero, det_seeds=dets.flatten(), det_for=me.cpu(),
-                            observe=torch.ones(rr.numel(), dtype=torch.uint8))
-            ob = {k: v.to(dev) for k, v in ob.items()}
-            ov = ob["valid"].bool()
-            orow = orow_all.repeat_interleave(S)
-            ev, nev = trim_events(o["events"][orow], o["n_events"][orow])
-            lgl = ob["legal"].clone()
-            lgl[~ov, 0] = 1
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
-                lo, _, _ = self.model.step(ob["ids"], ob["floats"], ev, nev, lgl, torch.zeros(rr.numel(), d, device=dev))
-            self.evals += int(rr.numel())
-            yo = torch.softmax(lo.float().masked_fill(lgl == 0, float("-inf")), -1).nan_to_num(0.0)
-            has = ov & ~ob["forced"].bool()
-            yo = torch.where(has[:, None], yo, torch.nn.functional.one_hot(lgl.float().argmax(-1), 9).float())
-            reply = torch.multinomial(yo.cpu(), 1).view(n, S)
+            if belief is not None:  # (each simulation in one of the row's particles, uniformly; its opponent with memory)
+                pk = torch.randint(0, belief.K, (n, S), generator=self.gen)
+                rcpu = rows.cpu()
+                dets = belief.seeds[rcpu[:, None], pk]
+                yo = belief.probs[rows[:, None], pk.to(dev)].view(n * S, 9)
+                reply = torch.multinomial(yo.cpu(), 1).view(n, S)
+            else:
+                dets = torch.randint(1, 2**62, (n, S), generator=self.gen)
+                reply = self._reply(env, o, rows, dets, S, amp)
             # the round's simulations: every surviving candidate under each of its simulations
             job = rem[:, :, None] & (torch.arange(S, device=dev)[None, None, :] < per[:, None, None])
             jr, jc, js = torch.nonzero(job, as_tuple=True)
