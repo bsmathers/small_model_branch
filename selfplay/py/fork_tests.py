@@ -19,6 +19,7 @@ The base flags are v1's final settings (--base-flags to change them); a variant'
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import re
 import shutil
@@ -177,6 +178,8 @@ def main() -> None:
     if results.exists():
         for line in results.read_text().splitlines():
             r = json.loads(line)
+            if r.get("error") and not (Path(work) / f"fork_{r['variant']}" / "latest.pt").exists():
+                continue  # (a run that failed before saving anything: run again)
             done[r["variant"]] = r
     how = "fresh runs from the weights at iteration 0" if fresh else f"continuing the run state from iteration {base_it}"
     print(f"forks of {base} ({how}) for {args.iterations} iterations each: {', '.join(names)}", flush=True)
@@ -196,6 +199,10 @@ def main() -> None:
                + (["--threads", str(args.threads)] if args.threads else []))
         t0 = time.time()
         print(f"{name}: training ({' '.join(flags.split()) or 'no change'}) -> {d}/train.log", flush=True)
+        # (this process's evaluations leave memory cached on the GPU: given back before a training needs the card)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         with open(d / "train.log", "a") as f:
             code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT).returncode
         rec = {"variant": name, "flags": flags, "hours": round((time.time() - t0) / 3600, 2), "run": run_log(d / "log.txt")}
