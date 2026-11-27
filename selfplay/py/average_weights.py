@@ -42,7 +42,8 @@ def main() -> None:
             acc = {k: v.double() * (wi / total) if v.is_floating_point() else v.clone() for k, v in sd.items()}
             continue
         if cfg != cfg0:
-            raise SystemExit(f"{path}: another architecture ({ {k: v for k, v in cfg.items() if cfg0.get(k) != v} })")
+            diff = {k: (cfg0.get(k), cfg.get(k)) for k in set(cfg0) | set(cfg) if cfg0.get(k) != cfg.get(k)}
+            raise SystemExit(f"{path}: another architecture (first input vs this one: {diff})")
         if set(sd) != set(acc):
             raise SystemExit(f"{path}: other parameters ({sorted(set(sd) ^ set(acc))[:5]})")
         for k, v in sd.items():
