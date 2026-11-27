@@ -174,6 +174,8 @@ pub const Env = struct {
     starts: []u32 = &.{},
     /// every pool Pokemon (both pools) by species: determinize's sets for a seen Pokemon's hidden moves and stats
     by_species: [][]pkmn.gen1.helpers.Pokemon = &.{},
+    /// determinize samples whole pool teams first (pkrl_set_team_det; off: Pokemon by Pokemon only)
+    team_det: bool = false,
 };
 
 var last_error: [256:0]u8 = @splat(0);
@@ -250,6 +252,10 @@ fn create(n_games: u32, threads: u32, seed: u64, tables_dir: []const u8, teams_a
 
 /// Evaluation mode (before pkrl_reset): games 2k and 2k+1 get the same two teams with the sides swapped, each time they
 /// start (their battles' random numbers differ). Needs an even number of games.
+pub export fn pkrl_set_team_det(env: *Env, on: u32) void {
+    env.team_det = on != 0;
+}
+
 pub export fn pkrl_set_paired(env: *Env, on: u32) void {
     env.paired = on != 0;
 }
@@ -572,8 +578,50 @@ fn sameBucketHp(r: std.Random, pct: u8, max: u16) u16 {
     return lo + r.uintLessThan(u16, hi - lo + 1);
 }
 
+const TEAM_PROBES = 256;
+
+/// Whether `team` holds every Pokemon of `side` that player 1 - q has seen, with all of its seen moves.
+fn teamFits(team: []const pkmn.gen1.helpers.Pokemon, side: anytype, k: *const know.Knowledge, q: usize) bool {
+    for (0..6) |s| {
+        const mon = &side.pokemon[s];
+        if (mon.species == .None or !k.seen[q][s]) continue;
+        var ok = false;
+        for (team) |cand| if (cand.species == mon.species and hasAll(cand.moves, k.moves[q][s][0..])) {
+            ok = true;
+        };
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// A seen Pokemon's unseen moves, stats and exact HP (within the same public percentage) from pool set `set`.
+fn applySet(mon: anytype, set: pkmn.gen1.helpers.Pokemon, known: []const pkmn.gen1.Move, r: std.Random, fallbacks: *u32) void {
+    const fresh = pkmn.gen1.helpers.Pokemon.init(set);
+    var extra: [4]pkmn.gen1.Move = undefined;
+    var ne: usize = 0;
+    for (set.moves) |m| if (!knownMove(m, known) and ne < 4) {
+        extra[ne] = m;
+        ne += 1;
+    };
+    var ei: usize = 0;
+    var short = false;
+    for (&mon.moves) |*ms| {
+        if (knownMove(ms.id, known)) continue;
+        if (ei < ne) {
+            ms.* = .{ .id = extra[ei], .pp = @intCast(@min(pkmn.gen1.Move.pp(extra[ei]) / 5 * 8, 61)) };
+            ei += 1;
+        } else if (ms.id != .None) short = true; // (the set has fewer moves: this slot's move is kept)
+    }
+    if (short) fallbacks.* += 1;
+    const pct = events.publicPct(mon.hp, mon.stats.hp);
+    mon.stats = fresh.stats;
+    mon.hp = sameBucketHp(r, pct, mon.stats.hp);
+}
+
 /// Replaces, in `game` (a copy), what player p cannot know about its opponent with a sample consistent with what p has
-/// seen: each unseen Pokemon by a random pool Pokemon of a species not on the side yet (full HP, no status); each seen
+/// seen. Whole teams first: a pool team holding every seen Pokemon with all of its seen moves (TEAM_PROBES random tries)
+/// gives the seen Pokemon's hidden parts and the unseen Pokemon. Otherwise Pokemon by Pokemon: each unseen Pokemon by a
+/// random pool Pokemon of a species not on the side yet (full HP, no status); each seen
 /// Pokemon's unseen moves, stats (DVs, stat experience) and exact HP (within the same public percentage) from a random pool
 /// set of its species that has every move p has seen (none: its moves and stats are kept; counted in `fallbacks`), its sleep
 /// counter resampled; the active's battle stats recomputed from its new stats (its boosts, burn, paralysis), its moves
@@ -589,9 +637,37 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
         used[nu] = side.pokemon[s].species;
         nu += 1;
     };
+    // whole teams first: a pool team that holds every seen Pokemon (its species, with all of its seen moves); its other
+    // Pokemon fill the unseen slots in a random order (none found in TEAM_PROBES random teams: Pokemon by Pokemon)
+    var team_pick: ?[]const pkmn.gen1.helpers.Pokemon = null;
+    var probes: usize = 0;
+    while (env.team_det and probes < TEAM_PROBES) : (probes += 1) {
+        const team = pickTeam(env, r);
+        if (teamFits(team, side, k, q)) {
+            team_pick = team;
+            break;
+        }
+    }
+    var rest: [6]pkmn.gen1.helpers.Pokemon = undefined;
+    var n_rest: usize = 0;
+    if (team_pick) |team| {
+        for (team) |cand| if (std.mem.indexOfScalar(pkmn.gen1.Species, used[0..nu], cand.species) == null) {
+            rest[n_rest] = cand;
+            n_rest += 1;
+        };
+        r.shuffle(pkmn.gen1.helpers.Pokemon, rest[0..n_rest]);
+    }
+    var rest_i: usize = 0;
     for (0..6) |s| {
         const mon = &side.pokemon[s];
         if (mon.species == .None) continue;
+        if (!k.seen[q][s] and rest_i < n_rest) {
+            mon.* = pkmn.gen1.helpers.Pokemon.init(rest[rest_i]);
+            used[nu] = rest[rest_i].species;
+            nu += 1;
+            rest_i += 1;
+            continue;
+        }
         if (!k.seen[q][s]) {
             var tries: usize = 0;
             while (tries < 64) : (tries += 1) {
@@ -606,36 +682,22 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
             continue;
         }
         const known = k.moves[q][s][0..];
-        const list = env.by_species[@intFromEnum(mon.species)];
         var pick: ?pkmn.gen1.helpers.Pokemon = null;
-        var count: usize = 0;
-        for (list) |cand| {
-            if (!hasAll(cand.moves, known)) continue;
-            count += 1;
-            if (r.uintLessThan(usize, count) == 0) pick = cand;
-        }
-        if (pick) |set| {
-            const fresh = pkmn.gen1.helpers.Pokemon.init(set);
-            var extra: [4]pkmn.gen1.Move = undefined;
-            var ne: usize = 0;
-            for (set.moves) |m| if (!knownMove(m, known) and ne < 4) {
-                extra[ne] = m;
-                ne += 1;
+        if (team_pick) |team| {
+            for (team) |cand| if (cand.species == mon.species) {
+                pick = cand;
             };
-            var ei: usize = 0;
-            var short = false;
-            for (&mon.moves) |*ms| {
-                if (knownMove(ms.id, known)) continue;
-                if (ei < ne) {
-                    ms.* = .{ .id = extra[ei], .pp = @intCast(@min(pkmn.gen1.Move.pp(extra[ei]) / 5 * 8, 61)) };
-                    ei += 1;
-                } else if (ms.id != .None) short = true; // (the set has fewer moves: this slot's move is kept)
+        }
+        if (pick == null) {
+            const list = env.by_species[@intFromEnum(mon.species)];
+            var count: usize = 0;
+            for (list) |cand| {
+                if (!hasAll(cand.moves, known)) continue;
+                count += 1;
+                if (r.uintLessThan(usize, count) == 0) pick = cand;
             }
-            if (short) fallbacks.* += 1;
-            const pct = events.publicPct(mon.hp, mon.stats.hp);
-            mon.stats = fresh.stats;
-            mon.hp = sameBucketHp(r, pct, mon.stats.hp);
-        } else fallbacks.* += 1;
+        }
+        if (pick) |set| applySet(mon, set, known, r, fallbacks) else fallbacks.* += 1;
         if (pkmn.gen1.Status.is(mon.status, .SLP) and !pkmn.gen1.Status.is(mon.status, .EXT)) mon.status = pkmn.gen1.Status.slp(1 + r.uintLessThan(u3, 7));
         if (s == active) {
             const a = &side.active;

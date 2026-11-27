@@ -55,6 +55,7 @@ def _load(path: Path) -> ctypes.CDLL:
     lib.pkrl_error.restype = ctypes.c_char_p
     lib.pkrl_pool_sizes.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32 * 2)]
     lib.pkrl_set_paired.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    lib.pkrl_set_team_det.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     lib.pkrl_branch.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 5 + [ctypes.POINTER(_Buffers)]
     lib.pkrl_branch.restype = ctypes.c_int32
     lib.pkrl_branch_det.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 8 + [ctypes.POINTER(_Buffers)]
@@ -150,6 +151,10 @@ class Env:
         if code != 0:
             raise RuntimeError(self.lib.pkrl_error().decode())
         return {k: v[:n] for k, v in br["obs"].items()}
+
+    def set_team_det(self, on: bool = True) -> None:
+        """Determinization (pkrl_branch_det) samples whole pool teams first (off: Pokemon by Pokemon only)."""
+        self.lib.pkrl_set_team_det(self.handle, 1 if on else 0)
 
     def set_paired(self, on: bool = True) -> None:
         """Evaluation mode (before reset): games 2k and 2k+1 play the same two teams with the sides swapped."""

@@ -78,14 +78,19 @@ def regret_matching(M: torch.Tensor, own_ok: torch.Tensor, opp_ok: torch.Tensor,
 
 class SearchPlayer:
     def __init__(self, model: SelfPlayModel, k: int = 4, mode: str = "nash", eta: float = 0.1, iters: int = 200, seed: int = 7,
-                 seeds: int = 1, sims: int = 16, m: int = 4, skip: float = 1.01, det: bool = False):
+                 seeds: int = 1, sims: int = 16, m: int = 4, skip: float = 1.01, det: bool = False, cscale: float = 0.1,
+                 opp_temp: float = 1.0, opp_mix: float = 0.0, two_sided: bool = False, opp_nomem: bool = False,
+                 opp_memory: bool = False, det_teams: bool = False):
         self.model, self.k, self.mode, self.eta, self.iters, self.seeds = model, k, mode, eta, iters, seeds
-        self.sims, self.m, self.skip, self.det = sims, m, skip, det
+        self.sims, self.m, self.skip, self.det, self.cscale = sims, m, skip, det, cscale
+        self.opp_temp, self.opp_mix, self.two_sided, self.opp_nomem = opp_temp, opp_mix, two_sided, opp_nomem
+        self.opp_memory, self.det_teams = opp_memory, det_teams
         self.tgen = torch.Generator().manual_seed(seed + 1)
         self.kl_target = 0.0  # (gumbel: KL(target || policy), summed over searched decisions)
         self.d = model.cfg.d
         self.gen = torch.Generator().manual_seed(seed)
         self.evals = 0
+        self.evals_model = 0  # (the opponent memory's per-turn evaluations, every row: reported apart)
         self.decisions = 0
         self.switch_mass = self.plain_switch_mass = self.agree = 0.0  # (the searched decisions' switch probability; argmax agreement)
 
@@ -94,6 +99,12 @@ class SearchPlayer:
         self.shadow = torch.zeros(R, self.d, device=device)  # (every row's recurrent state under this model)
         self.h_after = torch.zeros(R, self.d, device=device)
         self.logits_all = torch.zeros(R, 9, device=device)
+        # (--opp-memory: each row's memory as its opponent can model it: built turn by turn from the row's view in a
+        # determinized copy (from the opponent's side) and the public log; before and after the current decision)
+        self.opp_prev = torch.zeros(R, self.d, device=device)
+        self.opp_shadow = torch.zeros(R, self.d, device=device)
+        if self.det:
+            env.set_team_det(self.det_teams)
 
     def pre_step(self, o: dict, valid: torch.Tensor, amp: bool) -> None:
         """Every decision row this step through the network: its policy (the opponent's prior) and its state afterwards."""
@@ -107,6 +118,27 @@ class SearchPlayer:
         self.logits_all[rows] = logits.float()
         self.h_after[rows] = h_new.float()
         self.shadow[rows] = h_new.float()
+        if self.det and self.opp_memory:
+            me_view = (1 - rows % 2).cpu()  # (the modeller: the row's opponent)
+            zero = torch.zeros(rows.numel(), dtype=torch.long)
+            dets = torch.randint(1, 2**62, (rows.numel(),), generator=self.gen)
+            ob = self.env.branch(rows.cpu() // 2, me_view, zero, zero, zero, det_seeds=dets, det_for=me_view,
+                                 observe=torch.ones(rows.numel(), dtype=torch.uint8))
+            ob = {kk: v.to(self.device) for kk, v in ob.items()}
+            ov = ob["valid"].bool()
+            lgl = ob["legal"].clone()
+            lgl[~ov, 0] = 1
+            hm = torch.where(o["first"].bool()[rows, None], torch.zeros_like(self.opp_shadow[rows]), self.opp_shadow[rows])
+            with torch.no_grad(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=amp):
+                _, _, hn = self.model.step(ob["ids"], ob["floats"], o["events"][rows], o["n_events"][rows], lgl, hm)
+            self.evals_model += int(rows.numel())
+            self.opp_prev[rows] = hm.float()
+            self.opp_shadow[rows] = torch.where(ov[:, None], hn.float(), hm.float())
+        if self.opp_nomem:  # (ablation: the opponent model on the opponent's true view, without its memory)
+            with torch.no_grad(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=amp):
+                l0, _, _ = self.model.step(o["ids"][rows], o["floats"][rows], o["events"][rows], o["n_events"][rows],
+                                           o["legal"][rows], torch.zeros_like(hp))
+            self.logits_all[rows] = l0.float()
 
     def _values(self, rows: torch.Tensor, own: torch.Tensor, opp: torch.Tensor, players: torch.Tensor, amp: bool,
                 seeds: torch.Tensor | None = None, dets: torch.Tensor | None = None):
@@ -136,9 +168,14 @@ class SearchPlayer:
 
     def _sim(self, rows, own, opp, amp, seeds, dets=None):
         """One simulation per job: the branch's value from the row's player's side (the opponent's value, negated, when the
-        next decision is the opponent's alone)."""
+        next decision is the opponent's alone; with two_sided, the mean of both where both have one)."""
         me = rows % 2
         val, ok, _ = self._values(rows, own, opp, me, amp, seeds, dets)
+        if self.two_sided:
+            vo, oko = self._values_with(rows, own, opp, 1 - me, seeds, amp, dets)
+            both = ok & oko
+            val = torch.where(both, 0.5 * (val - vo), torch.where(oko & ~ok, -vo, val))
+            return torch.where(ok | oko, val, torch.zeros_like(val))
         miss = ~ok
         if bool(miss.any()):
             vo, oko = self._values_with(rows[miss], own[miss], opp[miss], 1 - me[miss], seeds[miss], amp,
@@ -180,7 +217,7 @@ class SearchPlayer:
             lo = qc.masked_fill(~legal, float("inf")).min(-1, keepdim=True).values
             hi = qc.masked_fill(~legal, float("-inf")).max(-1, keepdim=True).values
             qh = ((qc - lo) / (hi - lo).clamp_min(1e-8)).masked_fill(~legal, 0.0)
-            return (50 + visits.max(-1, keepdim=True).values) * 0.1 * qh
+            return (50 + visits.max(-1, keepdim=True).values) * self.cscale * qh
 
         for ph in range(phases):
             k_rem = rem.sum(-1)
@@ -202,9 +239,13 @@ class SearchPlayer:
                 lgl = ob["legal"].clone()
                 lgl[~ov, 0] = 1
                 with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
-                    lo, _, _ = self.model.step(ob["ids"], ob["floats"], ev, nev, lgl, torch.zeros(rr.numel(), self.d, device=dev))
+                    hopp = self.opp_prev[orow] if self.opp_memory else torch.zeros(rr.numel(), self.d, device=dev)
+                    lo, _, _ = self.model.step(ob["ids"], ob["floats"], ev, nev, lgl, hopp)
                 self.evals += int(rr.numel())
-                yo = torch.softmax(lo.float().masked_fill(lgl == 0, float("-inf")), -1).nan_to_num(0.0)
+                yo = torch.softmax((lo.float() / self.opp_temp).masked_fill(lgl == 0, float("-inf")), -1).nan_to_num(0.0)
+                if self.opp_mix > 0:
+                    uni = lgl.float() / lgl.float().sum(-1, keepdim=True).clamp_min(1)
+                    yo = (1 - self.opp_mix) * yo + self.opp_mix * uni
                 has = ov & ~ob["forced"].bool()
                 yo = torch.where(has[:, None], yo, torch.nn.functional.one_hot(lgl.float().argmax(-1), 9).float())
                 reply = torch.multinomial(yo.cpu(), 1).view(n, S)
@@ -325,7 +366,10 @@ class SearchPlayer:
         legal = ob["legal"].clone()
         legal[~valid, 0] = 1
         prow = rows.to(self.device) - (rows.to(self.device) % 2) + players.to(self.device)
-        hstate = torch.zeros_like(self.h_after[prow]) if dets is not None else self.h_after[prow]
+        if dets is None:
+            hstate = self.h_after[prow]
+        else:
+            hstate = self.opp_shadow[prow] if self.opp_memory else torch.zeros_like(self.h_after[prow])
         with torch.no_grad(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=amp):
             _, value, _ = self.model.step(ob["ids"], ob["floats"], ev, nev, legal, hstate)
         p = torch.softmax(value.float(), -1)
@@ -345,6 +389,13 @@ def main() -> None:
     ap.add_argument("--mode", choices=("nash", "prior", "rnash", "gumbel"), default="prior")
     ap.add_argument("--sims", type=int, default=16, help="gumbel: simulations per decision")
     ap.add_argument("--m", type=int, default=4, help="gumbel: own candidates (Gumbel-top-m)")
+    ap.add_argument("--cscale", type=float, default=0.1, help="gumbel: sigma's value scale (mctx's 0.1): how far Q moves the prior")
+    ap.add_argument("--opp-temp", type=float, default=1.0, help="the opponent model's temperature (> 1: less sure of its reply)")
+    ap.add_argument("--opp-mix", type=float, default=0.0, help="the opponent model mixed with uniform over its legal slots")
+    ap.add_argument("--two-sided", action="store_true", help="each simulation's value: the player's and minus the opponent's, averaged")
+    ap.add_argument("--opp-nomem", action="store_true", help="ablation (phase 0): the opponent model without its memory")
+    ap.add_argument("--opp-memory", action="store_true", help="phase 1: the opponent model with a memory built from determinized views")
+    ap.add_argument("--det-teams", action="store_true", help="phase 1: determinize whole pool teams first")
     ap.add_argument("--det", action="store_true", help="phase 1: determinized simulations (gumbel mode; no hidden information)")
     ap.add_argument("--skip", type=float, default=1.01, help="no search where the network's top move has probability >= this")
     ap.add_argument("--seeds", type=int, default=1, help="dice seeds per (own, opponent) pair")
@@ -361,15 +412,20 @@ def main() -> None:
     device = torch.device(args.device)
     model = load_weights_only(args.checkpoint, device)
     searcher = SearchPlayer(model, k=args.k, mode=args.mode, eta=args.eta, iters=args.iters if args.mode == "nash" else 50,
-                            seeds=args.seeds, sims=args.sims, m=args.m, skip=args.skip, det=args.det)
+                            seeds=args.seeds, sims=args.sims, m=args.m, skip=args.skip, det=args.det, cscale=args.cscale,
+                            opp_temp=args.opp_temp, opp_mix=args.opp_mix, two_sided=args.two_sided, opp_nomem=args.opp_nomem,
+                            opp_memory=args.opp_memory, det_teams=args.det_teams)
     searcher.temperature = 1.0  # (sample the search's distribution as it is)
     plain = evalmod.SelfPlayPlayer(model)
     plain.temperature = args.temperature
     t0 = time.time()
     r = evalmod.play(searcher, plain, games=args.games, tables=args.tables, teams=(args.teams_a, args.teams_b), threads=args.threads,
                      seed=args.seed, device=device)
-    per = searcher.evals / max(searcher.decisions, 1)
-    desc = (f"gumbel, sims={args.sims}, m={args.m}{', determinized' if args.det else ''}" if args.mode == "gumbel" else f"{args.mode}, k={args.k}, eta={args.eta}, seeds={args.seeds}") + \
+    per = (searcher.evals + searcher.evals_model) / max(searcher.decisions, 1)
+    desc = (f"gumbel, sims={args.sims}, m={args.m}, cscale={args.cscale}, opp_temp={args.opp_temp}, opp_mix={args.opp_mix}"
+            f"{', two-sided' if args.two_sided else ''}{', opponent without memory' if args.opp_nomem else ''}"
+            f"{', opponent memory' if args.opp_memory else ''}{', whole teams' if args.det_teams else ''}"
+            f"{', determinized' if args.det else ''}" if args.mode == "gumbel" else f"{args.mode}, k={args.k}, eta={args.eta}, seeds={args.seeds}") + \
         (f", skip={args.skip}" if args.skip <= 1 else "")
     print(f"search ({desc}) vs the plain network: {100 * r['score']:.1f}% +- {100 * r['se']:.1f} over {r['games']} "
           f"games ({r['wins']}-{r['losses']}-{r['ties']}); {per:.1f} evaluations per searched decision; {time.time() - t0:.0f} s")
