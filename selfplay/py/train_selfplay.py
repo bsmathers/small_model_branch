@@ -154,7 +154,7 @@ class Collector:
             self.buf["exit_v"] = torch.zeros(T, R, dtype=torch.float32, device=dev)
             self.buf["exit_ok"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
             self.buf["exit_acted"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
-            self.teacher = GumbelTeacher(None, sims=v.exit_sims, m=v.exit_m, cscale=v.exit_cscale, seed=v.seed)
+            self.teacher = GumbelTeacher(None, sims=v.exit_sims, m=v.exit_m, cscale=v.exit_cscale, seed=v.seed, rescale=v.exit_rescale)
         self.cpu_gen = torch.Generator().manual_seed(v.seed)
         self.branch_rows = 0  # (counterfactual steps taken, for the log)
         # (game ends, gathered on the host while playing and sent once per iteration)
@@ -413,6 +413,7 @@ class V2Options:
     exit_sims: int = 8
     exit_m: int = 4
     exit_cscale: float = 0.1
+    exit_rescale: bool = True  # (mctx's min-max of the completed Q; off: the values' own scale)
     exit_lambda: dict = field(default_factory=dict)  # (runtime: the calibrated lambdas, per term)
     exit_scale: float = 1.0  # (runtime: the decay's factor this iteration)
 
@@ -1133,6 +1134,8 @@ def main() -> None:
     ap.add_argument("--exit-sims", type=int, default=8)
     ap.add_argument("--exit-m", type=int, default=4)
     ap.add_argument("--exit-cscale", type=float, default=0.1)
+    ap.add_argument("--exit-no-rescale", action="store_true",
+                    help="the teacher's sigma on the values' own scale instead of min-max rescaled (smaller noise in the target)")
     ap.add_argument("--cumulant-weight", type=float, default=0.0, help="K: the expected-cumulant heads' loss weight (0: off)")
     ap.add_argument("--new-value-head", action="store_true", help="V: a new, bigger value head in place of the starting model's "
                                                                    "(freshly initialized; use --value-warmup)")
@@ -1208,7 +1211,7 @@ def main() -> None:
                    aux_warmup=args.aux_warmup, seed=args.seed, cumulant_weight=args.cumulant_weight, exit_frac=args.exit_frac,
                    exit_kl=args.exit_kl, exit_rkl=args.exit_rkl, exit_epg=args.exit_epg, exit_value=args.exit_value,
                    exit_act=args.exit_act, exit_decay=args.exit_decay, exit_sims=args.exit_sims, exit_m=args.exit_m,
-                   exit_cscale=args.exit_cscale)
+                   exit_cscale=args.exit_cscale, exit_rescale=not args.exit_no_rescale)
     latest = out / "latest.pt"
     ck = torch.load(latest, map_location=device, weights_only=False) if latest.exists() else None
     init_ck = torch.load(os.path.expanduser(args.init), map_location="cpu", weights_only=False) if (args.init and ck is None) else None

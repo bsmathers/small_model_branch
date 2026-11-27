@@ -51,13 +51,17 @@ VARIANTS = {
     "M_damage": "--damage-matrix",
     "V_newvalue": "--new-value-head --value-warmup 30 --warmup-lr-mult 10",
     # v3: the search teacher (ExIt) on 20% of decisions; lambdas calibrated to the PPO term's gradient at the start
-    "X1_kl": "--exit-frac 0.2 --exit-kl 1",  # imitation KL(target || pi) (Muesli, ExIt)
-    "X2_kl2": "--exit-frac 0.2 --exit-kl 2",  # the same, twice as strong
-    "X3_act": "--exit-frac 0.2 --exit-kl 1 --exit-act",  # and the search plays the searched moves (out of PPO) (ExIt)
-    "X4_decay": "--exit-frac 0.2 --exit-kl 2 --exit-decay 250",  # 2 lambda falling to 0 over the run (kickstarting)
-    "X5_value": "--exit-frac 0.2 --exit-kl 1 --exit-value 1",  # and the value toward the search's value (MuZero)
+    # (X1-X5, X7 with the forward KL(target || pi): stopped; it raises the entropy without bound: the policy is pulled
+    # toward the mean of noisy softmax targets, broader than any one, and each iteration's target starts from the new policy)
+    "X1_kl": "--exit-frac 0.2 --exit-kl 1",
     "X6_epg": "--exit-frac 0.2 --exit-epg 1",  # the search's Q as a critic: an expected policy gradient (EPG, Muesli)
-    "X7_rkl": "--exit-frac 0.2 --exit-rkl 1",  # reverse KL(pi || target): mode-seeking (MMD / R-NaD-style)
+    # v3 imitation by the reverse KL(pi || target): the policy goes toward softmax(logits + E[sigma]); noise averages out
+    "R1_rkl": "--exit-frac 0.2 --exit-rkl 1",  # (Muesli's CMPO / MPO direction; MMD / R-NaD)
+    "R2_rkl2": "--exit-frac 0.2 --exit-rkl 2",  # twice as strong
+    "R3_half": "--exit-frac 0.2 --exit-rkl 0.5",  # half as strong
+    "R4_act": "--exit-frac 0.2 --exit-rkl 1 --exit-act",  # and the search plays the searched moves (out of PPO) (ExIt)
+    "R5_decay": "--exit-frac 0.2 --exit-rkl 2 --exit-decay 250",  # 2 lambda falling to 0 over the run (kickstarting)
+    "R6_value": "--exit-frac 0.2 --exit-rkl 1 --exit-value 1",  # and the value toward the search's value (MuZero)
     # E: flags
     "E_lr1": "--lr-scale 1",
     "E_filter75": "--filter-quantile 0.75",
