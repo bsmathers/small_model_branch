@@ -45,7 +45,8 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from teacher import GumbelTeacher, Particles  # noqa: E402
+from teacher import GumbelTeacher, Particles
+import luck as luckmod  # noqa: E402
 from model import CUM_GAMMAS, CUM_NAMES, EVENT_CAP, Config, SelfPlayModel, board_quantities, count_parameters, trim_events  # noqa: E402
 from pkrl import Env  # noqa: E402
 import evaluate as evalmod  # noqa: E402
@@ -111,6 +112,7 @@ class Collector:
         self.R, self.G = R, G
         self.obs = [e.reset() for e in self.envs]
         self.h = torch.zeros(R, d, device=device)
+        self.frozen = None  # (set_frozen: an exploiter's fixed opponent)
         T = turns
         dev = device
         self.buf = {
@@ -142,6 +144,9 @@ class Collector:
             self.buf["cum"] = torch.zeros(T, R, n_cum, dtype=torch.float32, device=dev)
             self.buf["cum_t"] = torch.zeros(T, R, n_cum, dtype=torch.float16, device=dev)
             self.buf["cum_ok"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
+        if v.luck_k:  # (the luck correction: the mean chance events of the turn re-run under luck_k fresh dice seeds)
+            self.buf["luck_xbar"] = torch.zeros(T, R, luckmod.N_OUT, dtype=torch.float16, device=dev)
+            self.buf["luck_nb"] = torch.zeros(T, R, dtype=torch.uint8, device=dev)
         if v.dice_k:
             self.buf["dice_v"] = torch.zeros(T, R, dtype=torch.float32, device=dev)
             self.buf["dice_ok"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
@@ -174,6 +179,29 @@ class Collector:
     def close(self) -> None:
         for e in self.envs:
             e.close()
+
+    def set_frozen(self, model) -> None:
+        """Exploiter training: in every game one player is `model`, fixed (P2 in even games, P1 in odd ones, so the learner
+        plays both sides); its decisions are played but left out of the buffer (not trained on, not bootstrapped)."""
+        self.frozen = model
+        rows = torch.arange(self.R, device=self.device)
+        self.frozen_side = (rows % 2) == ((rows // 2 + 1) % 2)
+        self.h_frozen = torch.zeros(self.R, model.cfg.d, device=self.device)
+        self.frozen_games, self.frozen_score = 0, 0.0
+
+    def _frozen_logits(self, o, valid, first, logits, r0, r1, amp):
+        """The frozen player's rows of this lane: its own policy (its own recurrent state), in place of the learner's."""
+        fr = torch.nonzero(self.frozen_side[r0:r1] & valid).squeeze(1)
+        if fr.numel() == 0:
+            return logits
+        g = fr + r0
+        hp = torch.where(first[fr, None], torch.zeros_like(self.h_frozen[g]), self.h_frozen[g])
+        legal = o["legal"][fr]
+        lf, _, hn = act_step(self.frozen, o["ids"][fr], o["floats"][fr], o["events"][fr], o["n_events"][fr], legal, hp, amp=amp)
+        self.h_frozen[g] = hn.float()
+        logits = logits.clone()
+        logits[fr] = lf.float().to(logits.dtype)
+        return logits
 
     def _forward(self, model, obs: dict, h: torch.Tensor, amp: bool):
         o = {k: (v.to(self.device, non_blocking=True) if self.device.type != "cpu" else v.clone()) for k, v in obs.items()}
@@ -218,7 +246,7 @@ class Collector:
     def run(self, model, amp: bool, generator: torch.Generator) -> dict:
         model.eval()
         b = self.buf
-        for key in ("dice_ok", "q_ok", "exit_ok", "exit_acted"):
+        for key in ("dice_ok", "q_ok", "exit_ok", "exit_acted", "luck_nb"):
             if key in b:
                 b[key].zero_()
         pending = [None] * len(self.envs)
@@ -239,6 +267,8 @@ class Collector:
                 value = torch.where(bad[:, None], torch.zeros_like(value), value)
                 h_new = torch.where(bad[:, None], torch.zeros_like(h_new), h_new)
                 self.bad_rows = self.bad_rows + (bad & valid).sum()
+                if self.frozen is not None:  # (exploiter: the frozen opponent's rows play its policy)
+                    logits = self._frozen_logits(o, valid, first, logits, r0, r1, amp)
                 logp = torch.log_softmax(logits, -1)
                 action = torch.multinomial(logp.exp(), 1, generator=generator).squeeze(-1)
                 if self.v2.exit_frac > 0:  # (v3: the teacher searches a share of the decisions, between steps)
@@ -254,6 +284,8 @@ class Collector:
                 if "priv_ids" in b:
                     b["priv_ids"][t, r0:r1] = o["priv_ids"]
                     b["priv_floats"][t, r0:r1] = o["priv_floats"].half()
+                if self.v2.luck_k:  # (the turn re-run with fresh dice: its expected chance events, for the luck correction)
+                    self._luck_branches(env, t, r0, valid, act_host)
                 if self.v2.dice_k or self.v2.look_frac > 0:  # (counterfactual steps of this turn, before the real one)
                     self._counterfactuals(model, env, t, r0, o, valid, act_host, h_new, amp)
                 pending[i] = _Stepper(env, act_host)
@@ -262,7 +294,7 @@ class Collector:
                 b["events"][t, r0:r1] = o["events"]
                 b["n_events"][t, r0:r1] = o["n_events"]
                 b["legal"][t, r0:r1] = o["legal"]
-                b["valid"][t, r0:r1] = valid
+                b["valid"][t, r0:r1] = valid if self.frozen is None else valid & ~self.frozen_side[r0:r1]
                 b["forced"][t, r0:r1] = o["forced"].bool()
                 b["first"][t, r0:r1] = first
                 b["h"][t, r0:r1] = h_prev.half()
@@ -277,6 +309,12 @@ class Collector:
             self._outcome[self.turns - 1, g0:g1] = self.obs[i]["outcome"]
         b["ended"].copy_(self._ended)
         b["outcome"].copy_(self._outcome)
+        if self.frozen is not None:  # (the learner's score against the frozen opponent in the games that ended)
+            learner_p1 = ~self.frozen_side[0::2]  # (per game: the learner is P1)
+            out = self._outcome.float()
+            score = (torch.where(learner_p1[None, :], out, -out) + 1) / 2
+            self.frozen_games += int(self._ended.sum())
+            self.frozen_score += float((score * self._ended).sum())
         # the next decisions' predictions, to bootstrap the games still running
         vs, fs, ps, cs, ks, qs = [], [], [], [], [], []
         for i in range(len(self.envs)):
@@ -291,6 +329,8 @@ class Collector:
                 ks.append(torch.nan_to_num(model.cumulant.returns(self.feat).float()))
                 qs.append(board_quantities(o["ids"], o["floats"]))
         self.boot = {"valid": torch.cat(vs), "first": torch.cat(fs), "probs": torch.cat(ps)}
+        if self.frozen is not None:
+            self.boot["valid"] = self.boot["valid"] & ~self.frozen_side
         if cs:
             self.boot["cprobs"] = torch.cat(cs)
         if ks:
@@ -342,6 +382,28 @@ class Collector:
             action[srows] = res["action"]
             b["exit_acted"][t, dv] = True
         return action
+
+    def _luck_branches(self, env, t: int, r0: int, valid: torch.Tensor, act_host: torch.Tensor) -> None:
+        """Every decision's turn re-run with both players' actual choices under luck_k fresh dice seeds (the engine only, no
+        network): the mean chance events over the re-runs where the player decides again at the very next step (as the
+        correction requires of the real turn), and their number. Unbiased for the real turn's expected events."""
+        K = self.v2.luck_k
+        vrows = torch.nonzero(valid.cpu()).squeeze(1)
+        if vrows.numel() == 0:
+            return
+        acts = act_host.long()
+        rows = vrows.repeat_interleave(K)
+        seeds = torch.randint(1, 2**62, (rows.numel(),), generator=self.cpu_gen)
+        ob = env.branch(rows // 2, rows % 2, acts[rows], acts[rows ^ 1], seeds)
+        n = rows.numel()
+        ok = ob["valid"][:n].bool() & ~ob["ended"][:n].bool() & (ob["n_events"][:n].long() <= EVENT_CAP)
+        x = luckmod.event_counts(ob["events"][:n], ob["n_events"][:n]) * ok[:, None]
+        nb = ok.view(-1, K).sum(1)
+        xbar = x.view(-1, K, luckmod.N_OUT).sum(1) / nb.clamp_min(1)[:, None]
+        dv = (vrows + r0).to(self.device)
+        self.buf["luck_xbar"][t, dv] = xbar.half().to(self.device)
+        self.buf["luck_nb"][t, dv] = nb.to(torch.uint8).to(self.device)
+        self.branch_rows += n
 
     def _counterfactuals(self, model, env, t: int, r0: int, o: dict, valid: torch.Tensor, act_host: torch.Tensor,
                          h_new: torch.Tensor, amp: bool) -> None:
@@ -436,6 +498,7 @@ class V2Options:
     exit_sims: int = 8
     exit_m: int = 4
     exit_cscale: float = 0.1
+    luck_k: int = 0  # (the luck correction's re-runs of each turn with fresh dice; 0: off)
     exit_particles: int = 0  # (the teacher's persistent belief samples per player and game; 0: a fresh sample per simulation)
     exit_select: str = "random"  # which decisions are searched: "random", or "entropy" (the most uncertain policy first)
     exit_rescale: bool = True  # (mctx's min-max of the completed Q; off: the values' own scale)
@@ -1159,6 +1222,15 @@ def main() -> None:
     ap.add_argument("--exit-sims", type=int, default=8)
     ap.add_argument("--exit-m", type=int, default=4)
     ap.add_argument("--exit-cscale", type=float, default=0.1)
+    ap.add_argument("--frozen-opponent", default=None,
+                    help="exploiter training: one player of every game is this fixed {cfg, model} checkpoint (read with "
+                         "weights_only=True); only the learner's decisions are trained on")
+    ap.add_argument("--luck", action="store_true",
+                    help="AIVAT-style luck correction of the advantages (luck.py): the turn's chance events minus their "
+                         "expectation, scaled, subtracted from each one-step error; fitted online, out of sample")
+    ap.add_argument("--luck-k", type=int, default=4, help="--luck: re-runs of each turn with fresh dice (the engine only)")
+    ap.add_argument("--luck-epochs", type=float, default=1.0, help="--luck: g's passes over each iteration's data")
+    ap.add_argument("--luck-warmup", type=int, default=10, help="--luck: iterations of fitting before the correction is applied")
     ap.add_argument("--exit-particles", type=int, default=0,
                     help="the teacher's K persistent belief samples per player and game, each with the opponent's memory "
                          "(K evaluations per decision, every decision)")
@@ -1241,7 +1313,8 @@ def main() -> None:
                    aux_warmup=args.aux_warmup, seed=args.seed, cumulant_weight=args.cumulant_weight, exit_frac=args.exit_frac,
                    exit_kl=args.exit_kl, exit_rkl=args.exit_rkl, exit_epg=args.exit_epg, exit_value=args.exit_value,
                    exit_act=args.exit_act, exit_decay=args.exit_decay, exit_sims=args.exit_sims, exit_m=args.exit_m,
-                   exit_cscale=args.exit_cscale, exit_rescale=not args.exit_no_rescale, exit_select=args.exit_select, exit_particles=args.exit_particles)
+                   exit_cscale=args.exit_cscale, exit_rescale=not args.exit_no_rescale, exit_select=args.exit_select, exit_particles=args.exit_particles,
+                   luck_k=args.luck_k if args.luck else 0)
     latest = out / "latest.pt"
     ck = torch.load(latest, map_location=device, weights_only=False) if latest.exists() else None
     init_ck = torch.load(os.path.expanduser(args.init), map_location="cpu", weights_only=False) if (args.init and ck is None) else None
@@ -1280,6 +1353,10 @@ def main() -> None:
     if fused:
         opt.found_inf = found_inf
     state = {"iteration": 0, "seen": 0, "lr_mult": 1.0}
+    corrector = (luckmod.LuckCorrector(model.cfg.d, model.cfg.n_moves, device, epochs=args.luck_epochs, warmup=args.luck_warmup,
+                                       seed=args.seed) if args.luck else None)
+    if corrector is not None and ck is not None and "luck" in ck:
+        corrector.load_state_dict(ck["luck"])
     if ck is not None:
         added = load_weights(model, ck["model"], latest)
         load_weights(ema, ck["ema"], latest)
@@ -1339,7 +1416,8 @@ def main() -> None:
             log(out, "not saving: the weights are not finite (latest.pt keeps the last good state)")
             return
         torch.save({"cfg": asdict(model.cfg), "model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(), "state": state,
-                    "args": vars(args)}, latest.with_suffix(".tmp"))
+                    "args": vars(args), **({"luck": corrector.state_dict()} if corrector is not None else {})},
+                   latest.with_suffix(".tmp"))
         os.replace(latest.with_suffix(".tmp"), latest)
     say = lambda text: log(out, text)  # noqa: E731
     if args.accum > 1 or args.lr_scale != 1.0:
@@ -1348,6 +1426,14 @@ def main() -> None:
     train_step = FastStep(compiling, say)
     act = FastStep(compiling, say, fn=act_step)
     collector = Collector(envs, device, model.cfg.d, args.turns, step=act, v2=v2, cfg=model.cfg)
+    if args.frozen_opponent:  # (exploiter: weights only, never run state or pickled objects)
+        fck = torch.load(args.frozen_opponent, map_location="cpu", weights_only=True)
+        frozen = SelfPlayModel(Config(**fck["cfg"]))
+        frozen.load_state_dict(fck.get("ema") or fck["model"])
+        frozen = frozen.to(device).eval().requires_grad_(False)
+        collector.set_frozen(frozen)
+        del fck
+        log(out, f"exploiter: the opponent in every game is {args.frozen_opponent}, fixed (the learner plays P1 in half the games)")
     gpu = GpuMonitor(device)
     m_params, e_params = list(model.parameters()), list(ema.parameters())
     base_params = [p for p in m_params if id(p) not in head_params]
@@ -1368,6 +1454,7 @@ def main() -> None:
             stats0 = collector.stats()
             branch0 = collector.branch_rows
             exit0 = ((collector.teacher.searched, collector.teacher.kl_sum, collector.teacher.evals) if v2.exit_frac > 0 else None)
+            fz0 = (collector.frozen_games, collector.frozen_score) if collector.frozen is not None else None
             b = collector.run(model, amp, gen)
             t_act = time.time() - t0
             if not chunks_per_step:
@@ -1376,7 +1463,23 @@ def main() -> None:
             if not checked:
                 check_compiled(model, collector, b, args, amp, train_step, act, chunks_per_step, say, v2=v2)
                 checked = True
-            adv, tgt = targets(b, collector.boot, args.lambda_adv, args.lambda_value, dice=bool(v2.dice_k))
+            luck_note = ""
+            if corrector is not None:  # (the luck correction: the models fitted on earlier iterations, then fitted on this one)
+                tl0 = time.time()
+                D_luck = luckmod.decisions(b, luckmod.value_features(model, b, amp), EVENT_CAP)
+                delta1, _ = targets(b, collector.boot, 0.0, args.lambda_value)  # (lambda 0: the one-step errors)
+                luck_b, lst = corrector.correct(delta1, D_luck)
+                corrector.fit(delta1, D_luck)
+                luck_note = (f" | luck: {'applied' if luck_b is not None else 'not applied'}"
+                             + (f", one-step errors' variance x{lst['ratio']:.3f} (unseen data), mean {lst['mean']:+.4f}"
+                                + (f", per-move mean max {lst['bias_max']:.4f} ({lst['bias_z']:.1f} s.e., {lst['bias_moves']} moves)"
+                                   if "bias_z" in lst else "") if "ratio" in lst
+                                else f", fitting ({lst['fitted']}/{corrector.warmup} iterations)")
+                             + f", {lst['n']:,} decisions, {time.time() - tl0:.1f}s")
+                del D_luck
+            else:
+                luck_b = None
+            adv, tgt = targets(b, collector.boot, args.lambda_adv, args.lambda_value, dice=bool(v2.dice_k), luck=luck_b)
             cum_stats = set_cumulant_targets(b, collector.boot, (model, ema)) if v2.cumulant_weight else None
             tgt_c, adv_from = None, "value"
             if v2.critic:
@@ -1520,7 +1623,9 @@ def main() -> None:
                          + (f" | rows with non-finite outputs so far {int(collector.bad_rows)}" if int(collector.bad_rows) else "")
                          + (f" | decisions over {EVENT_CAP} events so far {int(collector.truncated)} (the latest {EVENT_CAP} read)"
                             if int(collector.truncated) else "")
-                         + (f" | engine errors so far {s1['engine_errors']}" if s1["engine_errors"] else "") + v2_note)
+                         + (f" | engine errors so far {s1['engine_errors']}" if s1["engine_errors"] else "") + v2_note + luck_note
+                         + (f" | vs the frozen opponent: {collector.frozen_score - fz0[1]:.0f} of {collector.frozen_games - fz0[0]} games "
+                            f"({(collector.frozen_score - fz0[1]) / max(collector.frozen_games - fz0[0], 1):.1%})" if collector.frozen is not None else ""))
             # (a full checkpoint is ~16 bytes a parameter: written every --save-minutes, not every iteration)
             if time.time() - last_save >= 60 * args.save_minutes or state["iteration"] >= args.iterations:
                 save_latest()

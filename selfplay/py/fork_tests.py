@@ -65,7 +65,11 @@ VARIANTS = {
     "R7_select": "--exit-frac 0.2 --exit-rkl 1 --exit-select entropy",  # R1, the most uncertain 20% searched (same compute)
     # v3, batch 2: the search as a critic only (the imitation variants all lost to the control: imitating a best response to
     # the current policy sharpens it toward an exploitable one); and the run-to-run noise of a 250-iteration run
-    "control_s2": "--seed 1",  # the control with other games and sampling: how far two identical runs differ
+    "control_s2": "--seed 1",
+    # the exploiter: a best response to the frozen base (its 'vs base' score: how exploitable the base is), no magnet
+    "XP_exploit": "--frozen-opponent {base} --magnet-scale 0",
+    # the luck correction (luck.py): each turn re-run 4 times with fresh dice by the engine, g fitted online
+    "L1_luck": "--luck",  # the control with other games and sampling: how far two identical runs differ
     "E1_sel": "--exit-frac 0.2 --exit-epg 1 --exit-select entropy",  # X6, the most uncertain 20% searched (same compute)
     "E2_part": "--exit-frac 0.2 --exit-epg 1 --exit-particles 4",  # X6, the search's worlds from 4 persistent particles
     "E3_epg2": "--exit-frac 0.2 --exit-epg 2",  # X6 at 2 lambda
@@ -203,7 +207,7 @@ def main() -> None:
         d.mkdir(exist_ok=True)
         if not fresh and not (d / "latest.pt").exists():
             shutil.copy2(base, d / "latest.pt")
-        flags = variants[name]
+        flags = variants[name].replace("{base}", str(base))  # ({base}: the base weights, e.g. an exploiter's frozen opponent)
         cmd = ([sys.executable, str(HERE / "train_selfplay.py"), str(d)] + args.base_flags.split() + flags.split()
                + (["--init", str(base)] if fresh else [])
                + ["--iterations", str(target), "--eval-opponent", "none", "--eval-every", "0", "--eval-minutes", "0",
