@@ -150,10 +150,22 @@ const Player = struct {
     first: bool = true,
 };
 
+/// Public tick counts of the hidden random durations: how many times each counter has visibly ticked down since it was
+/// drawn (each tick is public: a "fast asleep" / "is confused" message, a turn locked into Thrash, Bide or a binding
+/// move, a turn the Disabled Pokemon acts). determinize resamples every hidden duration from its prior conditioned on
+/// these (resampleDurations): the true remaining counters are information neither player has.
+const Elapsed = struct {
+    sleep: [2][6]u8 = .{ @splat(0), @splat(0) }, // (per side, per party slot: a benched sleeper keeps its count)
+    confusion: [2]u8 = .{ 0, 0 },
+    disable: [2]u8 = .{ 0, 0 },
+    attacks: [2]u8 = .{ 0, 0 }, // (Thrash / Petal Dance, Bide or a binding move: whichever is running)
+};
+
 const Game = struct {
     battle: Battle = undefined,
     result: pkmn.Result = .{},
     knowledge: know.Knowledge = .{},
+    elapsed: Elapsed = .{},
     rng: std.Random.DefaultPrng = undefined,
     players: [2]Player = .{ .{}, .{} },
     log: [LOG_BYTES]u8 = undefined,
@@ -362,7 +374,7 @@ fn stepGame(job: *Job, g: usize) !void {
     }
     const before = game.battle;
     var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
-    var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
+    var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
     const result = game.battle.update(c[0], c[1], &options) catch {
         job.stats.engine_errors += 1;
         try finish(job, game, g, 0, false);
@@ -426,6 +438,7 @@ fn startGame(job: *Job, game: *Game, g: usize) !void {
     var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
     game.result = try game.battle.update(.{}, .{}, &options);
     game.knowledge = know.initial(&game.battle);
+    game.elapsed = .{};
     readLog(job, game, writer.buffer[0..writer.pos]);
     try observeBoth(job, game, g, .{ .{}, .{} }, .{ .{}, .{} });
 }
@@ -623,9 +636,11 @@ fn applySet(mon: anytype, set: pkmn.gen1.helpers.Pokemon, known: []const pkmn.ge
 /// gives the seen Pokemon's hidden parts and the unseen Pokemon. Otherwise Pokemon by Pokemon: each unseen Pokemon by a
 /// random pool Pokemon of a species not on the side yet (full HP, no status); each seen
 /// Pokemon's unseen moves, stats (DVs, stat experience) and exact HP (within the same public percentage) from a random pool
-/// set of its species that has every move p has seen (none: its moves and stats are kept; counted in `fallbacks`), its sleep
-/// counter resampled; the active's battle stats recomputed from its new stats (its boosts, burn, paralysis), its moves
-/// mirrored (unless transformed), a Substitute's HP resampled. Depends on p's knowledge and the public state only.
+/// set of its species that has every move p has seen (none: its moves and stats are kept; counted in `fallbacks`); the
+/// active's battle stats recomputed from its new stats (its boosts, burn, paralysis), its moves mirrored (unless
+/// transformed), a Substitute's HP resampled. Then, on both sides, every hidden random duration (sleep, confusion,
+/// Thrash, Bide, binding, Disable) resampled from its prior given its public tick count (resampleDurations). Depends on
+/// p's knowledge and the public state only.
 fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks: *u32) void {
     const q = 1 - p;
     const k = &game.knowledge;
@@ -633,6 +648,7 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
     // slot's knowledge is unchanged, whatever the other slots draw: the persistent particles of the search's belief)
     var slot_prng: [6]std.Random.DefaultPrng = undefined;
     for (&slot_prng) |*sp| sp.* = std.Random.DefaultPrng.init(r.int(u64));
+    var dur_prng = std.Random.DefaultPrng.init(r.int(u64)); // (the hidden durations' own stream: resampleDurations)
     const side = &game.battle.sides[q];
     const active: usize = if (side.order[0] > 0) side.order[0] - 1 else 6;
     var used: [6]pkmn.gen1.Species = @splat(.None);
@@ -715,7 +731,6 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
             }
         }
         if (pick) |set| applySet(mon, set, known, rs, fallbacks) else fallbacks.* += 1;
-        if (pkmn.gen1.Status.is(mon.status, .SLP) and !pkmn.gen1.Status.is(mon.status, .EXT)) mon.status = pkmn.gen1.Status.slp(1 + rs.uintLessThan(u3, 7));
         if (s == active) {
             const a = &side.active;
             if (!a.volatiles.Transform) {
@@ -730,7 +745,137 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
             if (a.volatiles.Substitute) a.volatiles.substitute = 1 + rs.uintLessThan(u8, @as(u8, @intCast(@max(1, @min(255, mon.stats.hp / 4)))));
         }
     }
+    resampleDurations(game, dur_prng.random());
 }
+
+/// Every hidden random duration, on BOTH sides (a player sees neither its own nor its opponent's remaining sleep,
+/// confusion, Thrash, Bide, binding or Disable turns), resampled from the engine's prior (Rolls in gen1/mechanics.zig,
+/// Pokemon Showdown mode) conditioned on the public tick count (Elapsed): the initial draw d, then d - k left after k
+/// ticks, consistent with the effect still running. Rest's sleep (EXT) is known and kept. Uses public state only (which
+/// effects are running and their tick counts), never the true remaining counters.
+fn resampleDurations(game: *Game, r: std.Random) void {
+    const Status = pkmn.gen1.Status;
+    const el = &game.elapsed;
+    for (0..2) |s| {
+        const side = &game.battle.sides[s];
+        for (&side.pokemon, 0..) |*mon, i| {
+            if (mon.species == .None or !Status.is(mon.status, .SLP) or Status.is(mon.status, .EXT)) continue;
+            mon.status = Status.slp(@intCast(uniformLeft(r, 1, 7, el.sleep[s][i], 1))); // (1-7; wakes at 0)
+        }
+        const v = &side.active.volatiles;
+        if (v.Confusion) v.confusion = @intCast(uniformLeft(r, 2, 5, el.confusion[s], 1)); // (2-5; ends at 0)
+        if (v.disable_duration > 0) v.disable_duration = @intCast(uniformLeft(r, 1, 8, el.disable[s], 1)); // (1-8)
+        if (v.Thrashing or v.Bide) {
+            v.attacks = @intCast(uniformLeft(r, 2, 3, el.attacks[s], 1)); // (2-3; ends at 0)
+        } else if (v.Binding) {
+            // (cleared at the end of the turn once 0: 0 left only at a mid-turn decision, a fainted Pokemon's replacement)
+            const mid_turn = game.battle.sides[0].stored().hp == 0 or game.battle.sides[1].stored().hp == 0;
+            v.attacks = @intCast(bindingLeft(r, el.attacks[s], if (mid_turn) 0 else 1));
+        }
+    }
+}
+
+/// The remaining count of a duration drawn uniformly from [lo, hi], after k public ticks, given it has min_left or more
+/// left (it is still running): uniform on [max(lo, k + min_left) - k, hi - k]. A history the prior cannot produce (a
+/// fixture's edited state) gives min_left.
+fn uniformLeft(r: std.Random, lo: u8, hi: u8, k: u8, min_left: u8) u8 {
+    const a = @max(lo, k +| min_left);
+    if (a > hi) return min_left;
+    return a + r.uintLessThan(u8, hi - a + 1) - k;
+}
+
+/// Binding moves: n in {2, 2, 2, 3, 3, 3, 4, 5} (Rolls.distribution), stored as n - 1 and decremented each later turn.
+/// After k ticks, n - 1 - k >= min_left, n drawn with those weights (min_left when the history is impossible).
+fn bindingLeft(r: std.Random, k: u8, min_left: u8) u8 {
+    const weights = [_]u8{ 3, 3, 1, 1 }; // (n = j + 2: n - 1 - k = j + 1 - k)
+    var total: u8 = 0;
+    for (weights, 0..) |w, j| total += if (j + 1 >= k + min_left) w else 0;
+    if (total == 0) return min_left;
+    var x = r.uintLessThan(u8, total);
+    for (weights, 0..) |w, j| {
+        if (j + 1 < k + min_left) continue;
+        if (x < w) return @intCast(j + 1 - k);
+        x -= w;
+    }
+    unreachable;
+}
+
+/// The public tick counts, kept as the engine's chance interface sees them (otherwise a no-op, as chance.NULL): every
+/// new draw of a duration calls observe(field, holder, ...) (a start, an overwrite, or a clear: Haze, a switch), every
+/// tick calls the field's own callback (.continuing, or .ended when it runs out), in the order they happen, so a duration
+/// drawn and ticked in the same turn counts that tick. All of these events are in the public log.
+const DurationTicks = struct {
+    el: *Elapsed,
+    battle: *const Battle,
+    pub const Error = error{};
+    /// (the engine's Optional(Observation(field)) tags: its enum literals coerce to this)
+    const Obs = enum { None, started, continuing, ended, overwritten, unused1, unused2, unused3, unused4 };
+
+    fn side(player: anytype) usize {
+        return @intFromEnum(player);
+    }
+    fn count(self: DurationTicks, comptime field: anytype, player: anytype) *u8 {
+        const s = side(player);
+        return switch (field) {
+            .sleep => &self.el.sleep[s][self.battle.sides[s].order[0] -| 1],
+            .confusion => &self.el.confusion[s],
+            .disable => &self.el.disable[s],
+            .attacking, .binding => &self.el.attacks[s],
+            else => unreachable,
+        };
+    }
+    fn tickOn(self: DurationTicks, comptime field: anytype, player: anytype, obs: Obs) void {
+        const k = self.count(field, player);
+        switch (obs) {
+            .continuing => k.* +|= 1,
+            .None => {}, // (Rest's known sleep: not counted; it is not resampled)
+            else => k.* = 0, // (ended)
+        }
+    }
+
+    pub fn observe(self: DurationTicks, comptime field: anytype, player: anytype, obs: Obs) void {
+        _ = obs; // (every observe is a new draw or a clear: the count restarts)
+        switch (field) {
+            .sleep, .confusion, .disable, .attacking, .binding => self.count(field, player).* = 0,
+            else => {},
+        }
+    }
+    pub fn sleep(self: DurationTicks, player: anytype, obs: Obs) Error!void {
+        self.tickOn(.sleep, player, obs);
+    }
+    pub fn confusion(self: DurationTicks, player: anytype, obs: Obs) Error!void {
+        self.tickOn(.confusion, player, obs);
+    }
+    pub fn disable(self: DurationTicks, player: anytype, obs: Obs) Error!void {
+        self.tickOn(.disable, player, obs);
+    }
+    pub fn attacking(self: DurationTicks, player: anytype, obs: Obs) Error!void {
+        self.tickOn(.attacking, player, obs);
+    }
+    pub fn binding(self: DurationTicks, player: anytype, obs: Obs) Error!void {
+        self.tickOn(.binding, player, obs);
+    }
+
+    pub fn commit(_: DurationTicks, _: anytype, _: anytype) Error!void {}
+    pub fn glitch(_: DurationTicks) void {}
+    pub fn clearPending(_: DurationTicks) void {}
+    pub fn switched(_: DurationTicks, _: anytype, _: u8) void {}
+    pub fn speedTie(_: DurationTicks, _: bool) Error!void {}
+    pub fn hit(_: DurationTicks, _: anytype, _: bool, _: anytype) Error!void {}
+    pub fn criticalHit(_: DurationTicks, _: anytype, _: bool, _: u8) Error!void {}
+    pub fn damage(_: DurationTicks, _: anytype, _: u8) Error!void {}
+    pub fn confused(_: DurationTicks, _: anytype, _: bool) Error!void {}
+    pub fn paralyzed(_: DurationTicks, _: anytype, _: bool) Error!void {}
+    pub fn secondaryChance(_: DurationTicks, _: anytype, _: bool, _: u8) Error!void {}
+    pub fn moveSlot(_: DurationTicks, _: anytype, _: u4, _: anytype, _: u4) Error!void {}
+    pub fn multiHit(_: DurationTicks, _: anytype, _: u3) Error!void {}
+    pub fn duration(_: DurationTicks, _: anytype, _: u4) void {}
+    pub fn psywave(_: DurationTicks, _: anytype, _: u8, _: u8) Error!void {}
+    pub fn metronome(_: DurationTicks, _: anytype, _: anytype) Error!void {}
+    pub fn pp(_: DurationTicks, _: anytype, _: u4) bool {
+        return true;
+    }
+};
 
 /// Player q's observation of the current decision in `game` (e.g. a determinized copy), recomputed from its previous
 /// node as hiddenInfoCheck does: its legal options and slot mapping are set in the copy's player; with `write`, its board
@@ -886,7 +1031,7 @@ fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8
     if (seed != 0) game.battle.rng = @TypeOf(game.battle.rng).init(seed);
     const before = game.battle;
     var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
-    var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
+    var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
     const result = game.battle.update(c[0], c[1], &options) catch {
         bufs.ended[i] = 1;
         return;
