@@ -1279,6 +1279,9 @@ def main() -> None:
                          "every step's weights until its horizon 1/(1 - decay) is reached (decay min(d, 1 - 1/(n+1)) at step "
                          "n: the starting weights do not dominate it); saved every 100 iterations as ema<d>_<it>.pt and in "
                          "latest.pt. The --ema one (ema_<it>.pt, the in-loop evaluations) is unchanged")
+    ap.add_argument("--ema-extra-start", type=int, default=0,
+                    help="the --ema-extra averages ignore the run's first N iterations (e.g. a recovery after "
+                         "--shrink-perturb) and start from iteration N + 1")
     ap.add_argument("--max-turns", type=int, default=1000)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -1591,7 +1594,11 @@ def main() -> None:
                     opt.step()
                 with torch.no_grad():  # (EMA; after a skipped step the weights did not move)
                     torch._foreach_lerp_(e_params, m_params, 1 - args.ema)
-                    if ema_extra:  # (the plain average of every step's weights until each horizon, then an EMA)
+                    if ema_extra and it > args.ema_extra_start:  # (the plain average of every step's weights until each
+                        # horizon, then an EMA; from iteration ema_extra_start + 1: an average begun earlier (a resumed run)
+                        # starts again from the current weights)
+                        if state.get("ema_extra_from", 0) <= args.ema_extra_start:
+                            state["ema_extra_steps"], state["ema_extra_from"] = 0, it
                         n_ = state.get("ema_extra_steps", 0)
                         for d_, ps_ in ema_extra_params.items():
                             torch._foreach_lerp_(ps_, m_params, max(1.0 - d_, 1.0 / (n_ + 1)))
@@ -1669,7 +1676,7 @@ def main() -> None:
                 last_save = time.time()
             if it % 100 == 0:
                 torch.save({"cfg": asdict(model.cfg), "model": ema.state_dict()}, out / f"ema_{it}.pt")
-                for d_, m_ in ema_extra.items():
+                for d_, m_ in (ema_extra.items() if it > args.ema_extra_start else ()):
                     torch.save({"cfg": asdict(model.cfg), "model": m_.state_dict()}, out / f"ema{d_:g}_{it}.pt")
             due = (it % args.eval_every == 0) if args.eval_every else (args.eval_minutes > 0 and time.time() - last_eval >= 60 * args.eval_minutes)
             if evaluating and due:
