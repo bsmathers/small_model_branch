@@ -72,6 +72,12 @@ VARIANTS = {
     "L1_luck": "--luck",
     # regularization: the magnet x10 v2b's (0.5 -> 5: ~0.04, the 0.05-0.2 range of Rudolph et al. 2025's tuned PG methods)
     "M10_magnet": "--magnet-scale 5",
+    # ExIt on top of the luck correction: full-width expectimax Q (unbiased, every move) as a critic on the 1% most
+    # uncertain decisions; compare with L1_luck (the same, without search)
+    # (~300 network evaluations a search: about +5 s an iteration at 1% of a fork's 124,000 decisions)
+    "F1_fw": "--luck --exit-frac 0.01 --exit-select entropy --exit-epg 1 --exit-teacher fullwidth --exit-worlds 2 --exit-chance 2",
+    # (~1,200 a search, 4 worlds x 4 dice: about +19 s an iteration: does the label quality matter?)
+    "F2_fw44": "--luck --exit-frac 0.01 --exit-select entropy --exit-epg 1 --exit-teacher fullwidth --exit-worlds 4 --exit-chance 4",
     # plateau breakers (the Discord archive; mewstruck-vgc; Ash & Adams 2020): the learning rate down, up; plasticity
     "C1_cool": "--lr-cooldown 750",  # v2b's constant lr falling linearly to 5% over the 750 iterations
     "LR2_up": "--lr-scale 1.0",  # twice v2b's (the schedule's cap, 1e-4 at this batch): 'cutting the lr caused plateaus'

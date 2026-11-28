@@ -217,3 +217,40 @@ class GumbelTeacher:
         self.h_pi = getattr(self, "h_pi", 0.0) + ent(pi)
         self.h_target = getattr(self, "h_target", 0.0) + ent(target)
         return {"action": action, "target": target, "q": qc, "value": (target * qc).sum(-1)}
+
+
+class FullWidthTeacher:
+    """chatgpt/fullwidth_search.py's full-width search as a training critic (--exit-teacher fullwidth). Per searched
+    decision: W determinized worlds (env.zig determinize: both sides' hidden durations resampled from public counts),
+    in each EVERY legal own move x EVERY legal opponent reply, K fresh dice per pair; the opponent's replies weighted by
+    the network's own (memoryless) policy for it there, q0 (expectimax: nothing fitted). Q(a) = mean over worlds of
+    sum_b q0(b) M(a, b), with M the leaf values (the network's value at our next decision, or the result).
+    Unbiased: the search's own policy is never played and nothing is chosen from these dice, so Q is an unbiased
+    estimate of each move's value under the sampled worlds and opponent model (no fit / evaluation split needed).
+    Returns the same keys as GumbelTeacher.search: target (the search's expectimax policy, for the log), q, value."""
+
+    def __init__(self, worlds: int = 4, chance: int = 4, seed: int = 0, branch_batch: int = 1024, whole_teams: bool = False):
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "chatgpt"))
+        from fullwidth_search import FullWidthSearch, SearchConfig
+        self._FW = FullWidthSearch
+        self.cfg = SearchConfig(mode="expectimax", worlds=worlds, chance_samples=chance, validation_samples=0, tau=0.1,
+                                branch_batch=branch_batch, position_batch=64, whole_teams=whole_teams)
+        self.seed, self.fw, self.model = seed, None, None
+        self.evals, self.searched, self.kl_sum = 0, 0, 0.0
+
+    @torch.no_grad()
+    def search(self, env, o: dict, rows: torch.Tensor, logits: torch.Tensor, value: torch.Tensor, h_lane: torch.Tensor,
+               amp: bool, belief=None) -> dict:
+        if self.fw is None:
+            self.fw = self._FW(self.model, self.cfg, self.seed)
+        self.fw.model = self.model
+        ev0 = self.fw.stats["network_evals"]
+        out = self.fw.search(env, o, rows, logits, h_lane[rows].float(), amp)
+        self.evals += self.fw.stats["network_evals"] - ev0
+        legal = o["legal"][rows].bool()
+        q = out["q"].float().masked_fill(~legal, 0.0)
+        self.searched += rows.numel()
+        self.kl_sum += float(out["kl"].sum())
+        return {"target": out["policy"].float(), "q": q, "value": out["value"].float(), "action": out["policy"].argmax(-1)}

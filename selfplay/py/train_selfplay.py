@@ -45,7 +45,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from teacher import GumbelTeacher, Particles
+from teacher import FullWidthTeacher, GumbelTeacher, Particles
 import luck as luckmod  # noqa: E402
 from model import CUM_GAMMAS, CUM_NAMES, EVENT_CAP, Config, SelfPlayModel, board_quantities, count_parameters, trim_events  # noqa: E402
 from pkrl import Env  # noqa: E402
@@ -159,7 +159,9 @@ class Collector:
             self.buf["exit_v"] = torch.zeros(T, R, dtype=torch.float32, device=dev)
             self.buf["exit_ok"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
             self.buf["exit_acted"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
-            self.teacher = GumbelTeacher(None, sims=v.exit_sims, m=v.exit_m, cscale=v.exit_cscale, seed=v.seed, rescale=v.exit_rescale)
+            self.teacher = (FullWidthTeacher(worlds=v.exit_worlds, chance=v.exit_chance, seed=v.seed, whole_teams=v.exit_whole_teams)
+                            if v.exit_teacher == "fullwidth" else
+                            GumbelTeacher(None, sims=v.exit_sims, m=v.exit_m, cscale=v.exit_cscale, seed=v.seed, rescale=v.exit_rescale))
         self.cpu_gen = torch.Generator().manual_seed(v.seed)
         self.branch_rows = 0  # (counterfactual steps taken, for the log)
         # (game ends, gathered on the host while playing and sent once per iteration)
@@ -499,6 +501,10 @@ class V2Options:
     exit_m: int = 4
     exit_cscale: float = 0.1
     luck_k: int = 0  # (the luck correction's re-runs of each turn with fresh dice; 0: off)
+    exit_teacher: str = "gumbel"  # (gumbel: GumbelTeacher; fullwidth: FullWidthTeacher, every own move's Q, unbiased)
+    exit_worlds: int = 4
+    exit_chance: int = 4
+    exit_whole_teams: bool = False
     exit_particles: int = 0  # (the teacher's persistent belief samples per player and game; 0: a fresh sample per simulation)
     exit_select: str = "random"  # which decisions are searched: "random", or "entropy" (the most uncertain policy first)
     exit_rescale: bool = True  # (mctx's min-max of the completed Q; off: the values' own scale)
@@ -998,7 +1004,9 @@ def calibrate_exit(model, b: dict, idx: torch.Tensor, adv, tgt, keep, args, magn
         if getattr(v2, key) > 0:
             only = V2Options(exit_frac=v2.exit_frac, **{key: 1.0})
             g = norm(only, 0.0)
-            lam[key] = g_pol / max(g, 1e-12)
+            if not g > 1e-9:  # (no searched decision in the batch: no gradient to match; tried again next iteration)
+                return None
+            lam[key] = g_pol / g
             lam[key + "_grad_norm"] = g
     return lam
 
@@ -1237,6 +1245,13 @@ def main() -> None:
     ap.add_argument("--luck-k", type=int, default=4, help="--luck: re-runs of each turn with fresh dice (the engine only)")
     ap.add_argument("--luck-epochs", type=float, default=1.0, help="--luck: g's passes over each iteration's data")
     ap.add_argument("--luck-warmup", type=int, default=10, help="--luck: iterations of fitting before the correction is applied")
+    ap.add_argument("--exit-teacher", choices=("gumbel", "fullwidth"), default="gumbel",
+                    help="fullwidth: chatgpt/fullwidth_search.py, expectimax: every legal own move against every legal "
+                         "reply (weighted by the network's opponent policy) in --exit-worlds worlds x --exit-chance dice: an "
+                         "unbiased Q of every move (use with --exit-epg; ~W x K x legal pairs evaluations a search)")
+    ap.add_argument("--exit-worlds", type=int, default=4)
+    ap.add_argument("--exit-chance", type=int, default=4)
+    ap.add_argument("--exit-whole-teams", action="store_true", help="fullwidth: determinize whole pool teams first")
     ap.add_argument("--exit-particles", type=int, default=0,
                     help="the teacher's K persistent belief samples per player and game, each with the opponent's memory "
                          "(K evaluations per decision, every decision)")
@@ -1328,6 +1343,8 @@ def main() -> None:
                    exit_kl=args.exit_kl, exit_rkl=args.exit_rkl, exit_epg=args.exit_epg, exit_value=args.exit_value,
                    exit_act=args.exit_act, exit_decay=args.exit_decay, exit_sims=args.exit_sims, exit_m=args.exit_m,
                    exit_cscale=args.exit_cscale, exit_rescale=not args.exit_no_rescale, exit_select=args.exit_select, exit_particles=args.exit_particles,
+                   exit_teacher=args.exit_teacher, exit_worlds=args.exit_worlds, exit_chance=args.exit_chance,
+                   exit_whole_teams=args.exit_whole_teams,
                    luck_k=args.luck_k if args.luck else 0)
     latest = out / "latest.pt"
     ck = torch.load(latest, map_location=device, weights_only=False) if latest.exists() else None
@@ -1555,11 +1572,20 @@ def main() -> None:
             sums = {"loss": zero, "clip_frac": zero, "kl_behavior": zero, "entropy": zero, "value_ce": zero, "skipped": zero}
             aux_sums: dict = {}
             if v2.exit_frac > 0 and (v2.exit_kl or v2.exit_rkl or v2.exit_epg) and not v2.exit_lambda:
-                lam = calibrate_exit(model, b, padded[:chunks_per_step], adv, tgt, keep, args, magnet, amp, v2)
-                v2.exit_lambda = {k: v for k, v in lam.items() if not k.endswith("grad_norm")}
-                state["exit_lambda"] = v2.exit_lambda
-                log(out, "v3: the teacher terms' lambdas (their gradient's norm = the PPO policy term's on one batch): "
-                    + ", ".join(f"{k} {v:.4g}" for k, v in lam.items()))
+                # (the calibration batch: the chunks holding the most searched decisions, so the teacher term has a
+                # gradient to measure even when few decisions are searched)
+                ct, cr = padded[..., 0], padded[..., 1]
+                n_lab = (b["exit_ok"][ct.clamp_min(0), cr.clamp_min(0)] & (ct >= 0)).sum(1)
+                cal = padded[torch.argsort(n_lab, descending=True)[:chunks_per_step]]
+                lam = calibrate_exit(model, b, cal, adv, tgt, keep, args, magnet, amp, v2)
+                if lam is None:
+                    log(out, "v3: no searched decision in the calibration batch: the lambdas are calibrated next iteration")
+                else:
+                    v2.exit_lambda = {k: v for k, v in lam.items() if not k.endswith("grad_norm")}
+                    state["exit_lambda"] = v2.exit_lambda
+                    log(out, f"v3: the teacher terms' lambdas (their gradient's norm = the PPO policy term's on one batch, "
+                        f"{int(n_lab.sort(descending=True).values[:chunks_per_step].sum())} searched decisions): "
+                        + ", ".join(f"{k} {v:.4g}" for k, v in lam.items()))
             for s in range(n_steps):
                 opt.zero_grad(set_to_none=True)
                 first_b = s * args.accum
