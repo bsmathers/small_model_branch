@@ -74,15 +74,19 @@ def make_envs(games: int, threads: int, seed: int, tables: str, teams: tuple, la
 
 
 class _Stepper(threading.Thread):
-    """One lane's environment step in the background (the library releases the GIL; its threads do the work)."""
+    """One lane's environment step in the background (the library releases the GIL; its threads do the work). `pre`: work on
+    the same environment before its step (the luck correction's re-runs of the turn), also in the background: its result is
+    `self.result` (host tensors only: this thread never waits on the GPU)."""
 
-    def __init__(self, env: Env, actions: torch.Tensor):
+    def __init__(self, env: Env, actions: torch.Tensor, pre=None):
         super().__init__(daemon=True)
-        self.env, self.actions, self.error = env, actions, None
+        self.env, self.actions, self.pre, self.error, self.result = env, actions, pre, None, None
         self.start()
 
     def run(self):
         try:
+            if self.pre is not None:
+                self.result = self.pre()
             self.env.step(self.actions)
         except BaseException as e:  # noqa: BLE001 (re-raised in the main thread)
             self.error = e
@@ -91,6 +95,44 @@ class _Stepper(threading.Thread):
         self.join()
         if self.error is not None:
             raise self.error
+        return self.result
+
+
+class _Actor(threading.Thread):
+    """--overlap: one iteration's games played in the background by `model` (a copy of the learner's weights) while the learner
+    trains on the previous iteration's. On CUDA it runs on its own high-priority stream: its small acting kernels go ahead of
+    the learner's queued ones, and the learner's fill the GPU whenever the actor waits for the environments."""
+
+    def __init__(self, collector, model, amp: bool, generator: torch.Generator, stream):
+        super().__init__(daemon=True)
+        self.collector, self.model, self.amp, self.generator, self.stream = collector, model, amp, generator, stream
+        self.error, self.b, self.boot = None, None, None
+        self.start()
+
+    def run(self):
+        try:
+            if self.stream is not None:
+                self.stream.wait_stream(torch.cuda.default_stream(self.stream.device))  # (the weights were copied there)
+                with torch.cuda.stream(self.stream):
+                    self.b = self.collector.run(self.model, self.amp, self.generator, publish=False)
+            else:
+                self.b = self.collector.run(self.model, self.amp, self.generator, publish=False)
+            self.boot = self.collector.pending_boot
+        except BaseException as e:  # noqa: BLE001 (re-raised in the main thread)
+            self.error = e
+
+    def wait(self) -> tuple[dict, dict]:
+        """The buffer and its bootstrap predictions, ready for the learner's stream."""
+        self.join()
+        if self.error is not None:
+            raise self.error
+        if self.stream is not None:
+            cur = torch.cuda.current_stream(self.stream.device)
+            cur.wait_stream(self.stream)
+            for v in self.boot.values():  # (made on the actor's stream, used and freed on the learner's)
+                if isinstance(v, torch.Tensor):
+                    v.record_stream(cur)
+        return self.b, self.boot
 
 
 class Collector:
@@ -171,6 +213,12 @@ class Collector:
         self.bad_rows = torch.zeros((), dtype=torch.long, device=device)
         self.truncated = torch.zeros((), dtype=torch.long, device=device)  # (decisions with more events than the model reads)
 
+    def swap_buffer(self) -> None:
+        """--overlap: the next run fills the other of two buffers (the learner trains on one while the actor fills the other)."""
+        if not hasattr(self, "_bufs"):
+            self._bufs = [self.buf, {k: torch.zeros_like(v) for k, v in self.buf.items()}]
+        self.buf = self._bufs[1] if self.buf is self._bufs[0] else self._bufs[0]
+
     def stats(self) -> dict:
         out = {}
         for e in self.envs:
@@ -245,7 +293,10 @@ class Collector:
         return torch.where(ok, val, torch.zeros_like(val)), ok
 
     @torch.no_grad()
-    def run(self, model, amp: bool, generator: torch.Generator) -> dict:
+    def run(self, model, amp: bool, generator: torch.Generator, publish: bool = True) -> dict:
+        """Plays `turns` turns of every game into the buffer and returns it; the predictions that bootstrap the games still
+        running go to self.boot (publish) or, for --overlap's background actor, to self.pending_boot (the learner takes them
+        with the buffer)."""
         model.eval()
         b = self.buf
         for key in ("dice_ok", "q_ok", "exit_ok", "exit_acted", "luck_nb"):
@@ -256,7 +307,7 @@ class Collector:
             for i, env in enumerate(self.envs):
                 (r0, r1), (g0, g1) = self.rows[i], self.gm[i]
                 if pending[i] is not None:  # (this lane's previous step, run while the other lanes' forwards ran)
-                    pending[i].wait()
+                    self._luck_store(b, pending[i].wait())
                     pending[i] = None
                     self._ended[t - 1, g0:g1] = self.obs[i]["ended"].bool()
                     self._outcome[t - 1, g0:g1] = self.obs[i]["outcome"]
@@ -286,11 +337,12 @@ class Collector:
                 if "priv_ids" in b:
                     b["priv_ids"][t, r0:r1] = o["priv_ids"]
                     b["priv_floats"][t, r0:r1] = o["priv_floats"].half()
-                if self.v2.luck_k:  # (the turn re-run with fresh dice: its expected chance events, for the luck correction)
-                    self._luck_branches(env, t, r0, valid, act_host)
+                # (the luck correction: the turn re-run with fresh dice, its expected chance events; in the lane's background
+                # step, before the real one, so the GPU keeps running the other lanes' forwards meanwhile)
+                luck_job = self._luck_job(env, t, r0, valid, act_host) if self.v2.luck_k else None
                 if self.v2.dice_k or self.v2.look_frac > 0:  # (counterfactual steps of this turn, before the real one)
                     self._counterfactuals(model, env, t, r0, o, valid, act_host, h_new, amp)
-                pending[i] = _Stepper(env, act_host)
+                pending[i] = _Stepper(env, act_host, pre=luck_job)
                 b["ids"][t, r0:r1] = o["ids"]
                 b["floats"][t, r0:r1] = o["floats"].half()
                 b["events"][t, r0:r1] = o["events"]
@@ -306,7 +358,7 @@ class Collector:
                 self.h[r0:r1] = torch.where(valid[:, None], h_new, h_prev)
         for i in range(len(self.envs)):
             g0, g1 = self.gm[i]
-            pending[i].wait()
+            self._luck_store(b, pending[i].wait())
             self._ended[self.turns - 1, g0:g1] = self.obs[i]["ended"].bool()
             self._outcome[self.turns - 1, g0:g1] = self.obs[i]["outcome"]
         b["ended"].copy_(self._ended)
@@ -330,13 +382,17 @@ class Collector:
             if self.v2.cumulant_weight:
                 ks.append(torch.nan_to_num(model.cumulant.returns(self.feat).float()))
                 qs.append(board_quantities(o["ids"], o["floats"]))
-        self.boot = {"valid": torch.cat(vs), "first": torch.cat(fs), "probs": torch.cat(ps)}
+        boot = {"valid": torch.cat(vs), "first": torch.cat(fs), "probs": torch.cat(ps)}
         if self.frozen is not None:
-            self.boot["valid"] = self.boot["valid"] & ~self.frozen_side
+            boot["valid"] = boot["valid"] & ~self.frozen_side
         if cs:
-            self.boot["cprobs"] = torch.cat(cs)
+            boot["cprobs"] = torch.cat(cs)
         if ks:
-            self.boot["cum"], self.boot["q"] = torch.cat(ks), torch.cat(qs)
+            boot["cum"], boot["q"] = torch.cat(ks), torch.cat(qs)
+        if publish:
+            self.boot = boot
+        else:
+            self.pending_boot = boot
         return b
 
     def _exit(self, model, env, t, r0, o, valid, bad, logits, value, h_new, action, amp):
@@ -385,26 +441,38 @@ class Collector:
             b["exit_acted"][t, dv] = True
         return action
 
-    def _luck_branches(self, env, t: int, r0: int, valid: torch.Tensor, act_host: torch.Tensor) -> None:
+    def _luck_job(self, env, t: int, r0: int, valid: torch.Tensor, act_host: torch.Tensor):
         """Every decision's turn re-run with both players' actual choices under luck_k fresh dice seeds (the engine only, no
         network): the mean chance events over the re-runs where the player decides again at the very next step (as the
-        correction requires of the real turn), and their number. Unbiased for the real turn's expected events."""
+        correction requires of the real turn), and their number. Unbiased for the real turn's expected events.
+        Returns the work as a function for the lane's background step (it runs on the environment before the real step;
+        the seeds are drawn here, on the calling thread), or None; its result goes to _luck_store."""
         K = self.v2.luck_k
         vrows = torch.nonzero(valid.cpu()).squeeze(1)
         if vrows.numel() == 0:
-            return
+            return None
         acts = act_host.long()
         rows = vrows.repeat_interleave(K)
         seeds = torch.randint(1, 2**62, (rows.numel(),), generator=self.cpu_gen)
-        ob = env.branch(rows // 2, rows % 2, acts[rows], acts[rows ^ 1], seeds)
-        n = rows.numel()
-        ok = ob["valid"][:n].bool() & ~ob["ended"][:n].bool() & (ob["n_events"][:n].long() <= EVENT_CAP)
-        x = luckmod.event_counts(ob["events"][:n], ob["n_events"][:n]) * ok[:, None]
-        nb = ok.view(-1, K).sum(1)
-        xbar = x.view(-1, K, luckmod.N_OUT).sum(1) / nb.clamp_min(1)[:, None]
-        dv = (vrows + r0).to(self.device)
-        self.buf["luck_xbar"][t, dv] = xbar.half().to(self.device)
-        self.buf["luck_nb"][t, dv] = nb.to(torch.uint8).to(self.device)
+
+        def job():
+            ob = env.branch(rows // 2, rows % 2, acts[rows], acts[rows ^ 1], seeds)
+            n = rows.numel()
+            ok = ob["valid"][:n].bool() & ~ob["ended"][:n].bool() & (ob["n_events"][:n].long() <= EVENT_CAP)
+            x = luckmod.event_counts(ob["events"][:n], ob["n_events"][:n]) * ok[:, None]
+            nb = ok.view(-1, K).sum(1)
+            xbar = x.view(-1, K, luckmod.N_OUT).sum(1) / nb.clamp_min(1)[:, None]
+            return t, vrows + r0, xbar.half(), nb.to(torch.uint8), n
+        return job
+
+    def _luck_store(self, b: dict, result) -> None:
+        """A finished _luck_job's result into the buffer (on the collecting thread)."""
+        if result is None:
+            return
+        t, dv, xbar, nb, n = result
+        dv = dv.to(self.device)
+        b["luck_xbar"][t, dv] = xbar.to(self.device)
+        b["luck_nb"][t, dv] = nb.to(self.device)
         self.branch_rows += n
 
     def _counterfactuals(self, model, env, t: int, r0: int, o: dict, valid: torch.Tensor, act_host: torch.Tensor,
@@ -1319,6 +1387,15 @@ def main() -> None:
     ap.add_argument("--eval-games", type=int, default=1000)
     ap.add_argument("--eval-temperature", type=float, default=1.0, help="0: argmax")
     ap.add_argument("--eval-seed", type=int, default=12345, help="the same seed plays the same team pairs every time")
+    ap.add_argument("--no-eval-init", action="store_true", help="do not evaluate against --init (e.g. a grown model's random start)")
+    ap.add_argument("--stop-at-score", default=None, help="NAME=X: stop (saving, and writing gate_passed.json) once the EMA scores "
+                                                         ">= X against the evaluation opponent NAME in --stop-confirm evaluations in a row")
+    ap.add_argument("--stop-confirm", type=int, default=2, help="--stop-at-score: evaluations in a row at or above the score")
+    ap.add_argument("--train-blocks-from", type=int, default=-1, help="train only the trunk blocks from this index on (a grown "
+                                                                     "model's new blocks: grow_depth.py); every other parameter is frozen (-1: all train)")
+    ap.add_argument("--overlap", action="store_true", help="play the next iteration's games while this one trains (CUDA: on a "
+                                                           "high-priority stream): the GPU never waits for the environments. The games are played by the "
+                                                           "weights one update older (PPO's importance ratio covers it)")
     args = ap.parse_args()
     if args.start_iteration is None:
         args.start_iteration = 50.0 if args.init else 1.0
@@ -1415,6 +1492,18 @@ def main() -> None:
         log(out, f"resumed at iteration {state['iteration']} ({state['seen']:,} decisions)"
                  + (f"; new heads added: {sorted({k.split('.')[0] for k in added})}" if added else ""))
     it0 = state["iteration"]  # (the v2 warm-ups count from this process's start)
+    if args.train_blocks_from >= 0:  # (a grown model's first stage: only its new trunk blocks learn; frozen parameters get no
+        # gradient, so the clipping and the fused Adam skip them, and the EMA keeps them as they are)
+        if not args.train_blocks_from < model.cfg.layers:
+            raise SystemExit(f"--train-blocks-from {args.train_blocks_from}: the model has {model.cfg.layers} trunk blocks")
+        for n_, p_ in model.named_parameters():
+            p_.requires_grad_(n_.startswith("blocks.") and int(n_.split(".")[1]) >= args.train_blocks_from)
+        n_train = sum(p_.numel() for p_ in model.parameters() if p_.requires_grad)
+        log(out, f"training only trunk blocks {args.train_blocks_from}-{model.cfg.layers - 1}: {n_train:,} of "
+                 f"{count_parameters(model):,} parameters; the rest frozen")
+        if args.value_warmup:
+            log(out, "(no value warm-up: the value head is frozen)")
+            args.value_warmup = 0
     if v2.heads() or v2.dice_k or v2.burn_in:
         log(out, f"v2: {v2}")
     log(out, f"model {count_parameters(model):,} parameters{' from ' + args.init if args.init else ''}; {args.games} games x {args.turns} turns "
@@ -1423,7 +1512,7 @@ def main() -> None:
     # evaluation opponents (built once) and the log they write to
     opponents = []
     chosen = [] if args.eval_opponent == ["none"] else (args.eval_opponent or [f"w10000=pv:{evalmod.REFERENCE}"])
-    specs = chosen + ([f"init=sp:{args.init}"] if args.init else [])
+    specs = chosen + ([f"init=sp:{args.init}"] if args.init and not args.no_eval_init else [])
     for spec in specs:
         name, _, player = spec.partition("=")
         if not player:
@@ -1431,9 +1520,11 @@ def main() -> None:
         opponents.append((name, evalmod.make_player(player, device)))
     teams = (args.teams_a, args.teams_b)
 
-    def run_eval(it: int) -> None:
+    def run_eval(it: int) -> dict:
+        """The EMA against every evaluation opponent; their scores by name."""
+        scores = {}
         if not opponents:
-            return
+            return scores
         ema.eval()
         cand = evalmod.SelfPlayPlayer(ema)
         for name, opp in opponents:
@@ -1443,6 +1534,27 @@ def main() -> None:
                      f"{r['games']}, {r['seconds']} s)")
             with open(out / "eval.jsonl", "a") as f:
                 f.write(json.dumps({"iteration": it, "seen": state["seen"], "opponent": name, **r}) + "\n")
+            scores[name] = r["score"]
+        return scores
+
+    gate = None
+    if args.stop_at_score:
+        g_name, _, g_score = args.stop_at_score.partition("=")
+        if g_name not in [n for n, _ in opponents] or not g_score:
+            raise SystemExit(f"--stop-at-score {args.stop_at_score}: NAME=X with NAME an evaluation opponent ({[n for n, _ in opponents]})")
+        gate = (g_name, float(g_score))
+
+    def gate_passed(scores: dict) -> bool:
+        """--stop-at-score: counts the evaluations in a row at or above the score (kept in the run state across restarts)."""
+        if gate is None or gate[0] not in scores:
+            return False
+        state["gate_hits"] = state.get("gate_hits", 0) + 1 if scores[gate[0]] >= gate[1] else 0
+        if state["gate_hits"] < args.stop_confirm:
+            return False
+        (out / "gate_passed.json").write_text(json.dumps({"iteration": state["iteration"], "opponent": gate[0],
+                                                          "score": scores[gate[0]], "threshold": gate[1]}) + "\n")
+        log(out, f"stopping: {gate[0]} scored >= {gate[1]:g} in {args.stop_confirm} evaluations in a row (gate_passed.json)")
+        return True
 
     # (the value head only: the value token is an input of every attention layer, so moving it would move the policy too)
     head_params = {id(p) for p in model.new_head_parameters()}  # (clipped on their own)
@@ -1453,8 +1565,8 @@ def main() -> None:
     warm_aux_params = head_params - input_params
     value_params = {id(p) for p in model.value_head.parameters()} | warm_aux_params
     evaluating = bool(args.eval_every or args.eval_minutes)
-    if evaluating and state["iteration"] == 0:
-        run_eval(0)
+    if evaluating and state["iteration"] == 0 and gate_passed(run_eval(0)):
+        args.iterations = 0  # (already there: the starting weights are saved as latest.pt below)
     last_eval = last_save = time.time()
     dead = 0  # (iterations in a row whose every update was skipped)
     checked = False  # (the compiled steps checked against eager, on the first iteration's data)
@@ -1490,6 +1602,21 @@ def main() -> None:
     new_params = [p for p in m_params if id(p) in head_params]
     gen = torch.Generator(device=device).manual_seed(args.seed)
     chunks_per_step = args.batch_chunks or (64 if device.type != "cuda" else 0)
+    overlap = args.overlap
+    if overlap and (v2.exit_frac > 0 or args.frozen_opponent or v2.dice_k or v2.look_frac > 0 or v2.critic or v2.cumulant_weight):
+        log(out, "--overlap off: the search teacher, an exploiter's frozen opponent and the v2 counterfactuals, critic and cumulants "
+                 "play with the learner's own model")
+        overlap = False
+    actor = None  # (--overlap: the thread playing the next iteration's games)
+    if overlap:
+        actor_model = SelfPlayModel(model.cfg).to(device)
+        actor_model.load_state_dict(model.state_dict())
+        actor_model.requires_grad_(False)
+        actor_params = list(actor_model.parameters())
+        actor_gen = torch.Generator(device=device).manual_seed(args.seed + 7)
+        actor_stream = torch.cuda.Stream(device=device, priority=-1) if device.type == "cuda" else None
+        log(out, "overlap: each iteration's games are played while the previous iteration trains, by the weights one update "
+                 "older than the learner's" + (" (on a high-priority CUDA stream)" if actor_stream is not None else ""))
     # a stop (SIGTERM from the host, or Ctrl-C) saves the latest state first: checkpoints are otherwise minutes apart
     import signal
 
@@ -1505,14 +1632,24 @@ def main() -> None:
             branch0 = collector.branch_rows
             exit0 = ((collector.teacher.searched, collector.teacher.kl_sum, collector.teacher.evals) if v2.exit_frac > 0 else None)
             fz0 = (collector.frozen_games, collector.frozen_score) if collector.frozen is not None else None
-            b = collector.run(model, amp, gen)
+            if actor is not None:  # (--overlap: this iteration's games were played during the last one)
+                b, collector.boot = actor.wait()
+                actor = None
+            else:
+                b = collector.run(model, amp, gen)
             t_act = time.time() - t0
+            bad_n, trunc_n = int(collector.bad_rows), int(collector.truncated)  # (read here: no actor is running)
             if not chunks_per_step:
                 chunks_per_step = probe_chunks(model, collector, args, device, amp, v2=v2)
                 log(out, f"batch: {chunks_per_step} chunks of {args.chunk} decisions per step (measured)")
             if not checked:
                 check_compiled(model, collector, b, args, amp, train_step, act, chunks_per_step, say, v2=v2)
                 checked = True
+            if overlap:  # (the next iteration's games, played meanwhile by the current weights, into the other buffer)
+                with torch.no_grad():
+                    torch._foreach_copy_(actor_params, m_params)
+                collector.swap_buffer()
+                actor = _Actor(collector, actor_model, amp, actor_gen, actor_stream)
             luck_note = ""
             if corrector is not None:  # (the luck correction: the models fitted on earlier iterations, then fitted on this one)
                 tl0 = time.time()
@@ -1690,9 +1827,9 @@ def main() -> None:
                      f"steps {steps}{f' (skipped {skipped}: not finite)' if skipped else ''} | act {t_act:.1f}s train {t_train:.1f}s "
                      f"other {t_end - t0 - t_act - t_train:.1f}s ({n_dec / (t_end - t0):,.0f} decisions/s) mem {mem:.1f} GiB"
                      + gpu.report(((t0, t0 + t_act, "act"), (t1, t1 + t_train, "train"), (t0, t_end, "iteration")))
-                         + (f" | rows with non-finite outputs so far {int(collector.bad_rows)}" if int(collector.bad_rows) else "")
-                         + (f" | decisions over {EVENT_CAP} events so far {int(collector.truncated)} (the latest {EVENT_CAP} read)"
-                            if int(collector.truncated) else "")
+                         + (f" | rows with non-finite outputs so far {bad_n}" if bad_n else "")
+                         + (f" | decisions over {EVENT_CAP} events so far {trunc_n} (the latest {EVENT_CAP} read)"
+                            if trunc_n else "")
                          + (f" | engine errors so far {s1['engine_errors']}" if s1["engine_errors"] else "") + v2_note + luck_note
                          + (f" | vs the frozen opponent: {collector.frozen_score - fz0[1]:.0f} of {collector.frozen_games - fz0[0]} games "
                             f"({(collector.frozen_score - fz0[1]) / max(collector.frozen_games - fz0[0], 1):.1%})" if collector.frozen is not None else ""))
@@ -1706,13 +1843,15 @@ def main() -> None:
                     torch.save({"cfg": asdict(model.cfg), "model": m_.state_dict()}, out / f"ema{d_:g}_{it}.pt")
             due = (it % args.eval_every == 0) if args.eval_every else (args.eval_minutes > 0 and time.time() - last_eval >= 60 * args.eval_minutes)
             if evaluating and due:
-                run_eval(it)
+                scores = run_eval(it)
                 last_eval = time.time()
+                if gate_passed(scores):
+                    break
 
     except KeyboardInterrupt:
         log(out, f"stopped at iteration {state['iteration']}: saving latest.pt")
     finally:
-        if state["iteration"] > 0:
+        if state["iteration"] > 0 or (out / "gate_passed.json").exists():
             save_latest()
 
 if __name__ == "__main__":
