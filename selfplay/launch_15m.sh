@@ -10,7 +10,7 @@
 # Both stages play the next iteration's games while the current one trains (--overlap); if that ever fails, the stage
 # resumes without it. Follow: tail -f /root/work/m15.log; the stages' own logs: $OUT/stage{1,2}/log.txt
 # Settings (override like: GATE=0.5 ./selfplay/launch_15m.sh):
-BASE=${BASE:-$(ls -d /root/work/soup_* 2>/dev/null | sort -V | tail -1)/soup_second_half.pt}   # the 7.5M model
+BASE=/root/work/soup_13000/soup_second_half.pt   # the 7.5M model
 OUT=${OUT:-/root/work/m15}
 LAYERS=${LAYERS:-15}          # trunk blocks of the grown model (7 trained + 8 new: 14.9M parameters)
 GATE=${GATE:-0.50}            # stage 1 ends at this score against BASE (the random start already scores ~46%: 0.50 = the new
