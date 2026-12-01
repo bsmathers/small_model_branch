@@ -38,10 +38,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-# the environment's row layout (env.zig `flatten`: rmodel.Input order)
+# the environment's row layout (env.zig `flatten`: rmodel.Input order, then damage matrix, then v4 public extra features)
 ID_SPLITS = (("own_species", 6), ("own_status", 6), ("own_moves", 24), ("opp_species", 6), ("opp_status", 6), ("opp_moves", 24), ("last", 6))
-FLOAT_SPLITS = (("own", 60), ("opp", 42), ("last", 34), ("field", 39), ("damage", 288))
-BOARD_FLOATS = 175  # (the 1.3M model's board floats; then the environment's damage matrix, env.zig damageMatrix)
+DAMAGE_FLOATS = 288
+EXTRA_FLOATS = 63
+FLOAT_SPLITS = (("own", 60), ("opp", 42), ("last", 34), ("field", 39), ("damage", DAMAGE_FLOATS), ("extra", EXTRA_FLOATS))
+BOARD_FLOATS = 175  # (the 1.3M model's board floats; then damageMatrix [288] and extraFeatures [63] in env.zig)
 N_EVENT_FIELDS = 12
 MAX_EVENTS = 32
 # event fields (events.zig F): which embedding table each uses
@@ -69,6 +71,8 @@ class Config:
     damage_matrix: bool = False
     new_value_head: bool = False
     value_layers: int = 3  # (the new value head's hidden layers, 512 wide)
+    extra_features: bool = False  # (v4 public features: opponent revealed move PP, sleep/Rest/confusion/bind/disable durations, speed)
+    gated_memory: bool = False  # (v4 GRU-style residual update gate on carried state h)
 
     @property
     def n_oppact(self) -> int:
@@ -91,10 +95,13 @@ def split_ids(ids: torch.Tensor) -> dict:
 
 
 def split_floats(x: torch.Tensor) -> dict:
-    out, i = {}, 0
+    out, i, total = {}, 0, x.shape[-1]
     for name, n in FLOAT_SPLITS:
-        out[name] = x[..., i:i + n]
-        i += n
+        if i + n <= total:
+            out[name] = x[..., i:i + n]
+            i += n
+        elif name in ("damage", "extra"):
+            out[name] = x.new_zeros(*x.shape[:-1], n)
     out["own"] = out["own"].unflatten(-1, (6, 10))
     out["opp"] = out["opp"].unflatten(-1, (6, 7))
     return out
@@ -263,11 +270,34 @@ class SelfPlayModel(nn.Module):
             for lin in (self.dmg_own_in, self.dmg_opp_in):
                 nn.init.zeros_(lin.weight)
                 nn.init.zeros_(lin.bias)
+        if cfg.extra_features:
+            self.extra_own_in = nn.Linear(2, d)
+            self.extra_opp_in = nn.Linear(6, d)
+            self.extra_field_in = nn.Linear(15, d)
+            for lin in (self.extra_own_in, self.extra_opp_in, self.extra_field_in):
+                nn.init.zeros_(lin.weight)
+                nn.init.zeros_(lin.bias)
+        if cfg.gated_memory:
+            # GRU-style residual update gate: h = (1 - z) * h_prev + z * h_raw.
+            # Zero weight + high bias starts near z = 1 for safe checkpoint upgrades; call reset_v4_inputs() for fresh models.
+            self.mem_gate = nn.Linear(2 * d, d)
+            nn.init.zeros_(self.mem_gate.weight)
+            nn.init.constant_(self.mem_gate.bias, 3.0)
+
+    def reset_v4_inputs(self) -> None:
+        """Standard init for input projections & memory gate on freshly initialized (non-warm-started) v4 models."""
+        for name in ("dmg_own_in", "dmg_opp_in", "extra_own_in", "extra_opp_in", "extra_field_in"):
+            if hasattr(self, name):
+                getattr(self, name).reset_parameters()
+        if hasattr(self, "mem_gate"):
+            nn.init.xavier_uniform_(self.mem_gate.weight, gain=0.2)
+            nn.init.constant_(self.mem_gate.bias, 1.0)
 
     def new_head_parameters(self) -> list:
-        """The v2 heads' parameters (absent from v1 checkpoints)."""
+        """The v2/v4 heads' parameters (absent from v1 checkpoints)."""
         out = []
-        for name in ("oppact", "belief_species", "belief_moves", "critic", "cumulant", "dmg_own_in", "dmg_opp_in"):
+        for name in ("oppact", "belief_species", "belief_moves", "critic", "cumulant", "dmg_own_in", "dmg_opp_in",
+                     "extra_own_in", "extra_opp_in", "extra_field_in", "mem_gate"):
             if hasattr(self, name):
                 out += list(getattr(self, name).parameters())
         if self.cfg.new_value_head:  # (a new value head: also clipped on its own, and trained in the value warm-up)
@@ -275,10 +305,10 @@ class SelfPlayModel(nn.Module):
         return out
 
     def input_parameters(self) -> list:
-        """The new parameters on the input side (they change what the network computes, so the policy too): the damage
-        matrix's projections. The warm-ups do not train them (only output heads train while the policy is held fixed)."""
+        """The new parameters on the input/state side (they change what the network computes, so the policy too).
+        The warm-ups do not train them (only output heads train while the policy is held fixed)."""
         out = []
-        for name in ("dmg_own_in", "dmg_opp_in"):
+        for name in ("dmg_own_in", "dmg_opp_in", "extra_own_in", "extra_opp_in", "extra_field_in", "mem_gate"):
             if hasattr(self, name):
                 out += list(getattr(self, name).parameters())
         return out
@@ -294,11 +324,17 @@ class SelfPlayModel(nn.Module):
             floats["opp"][..., 3:7], mv(ids["opp_moves"]).flatten(-2),
         ], dim=-1)
         own_t, opp_t = self.own_in(own), self.opp_in(opp)
+        field_t = self.field_in(floats["field"])
         if self.cfg.damage_matrix:
             dm = floats["damage"].unflatten(-1, (6, 6, 8))  # [B, own i, opp j, (i's moves vs j, j's moves vs i)]
             own_t = own_t + self.dmg_own_in(dm.flatten(-2))  # (row i: per opponent j, 8 values)
             opp_t = opp_t + self.dmg_opp_in(dm.transpose(-3, -2).flatten(-2))  # (column j: per own i, 8 values)
-        return torch.cat([own_t, opp_t, self.field_in(floats["field"])[..., None, :]], dim=-2)  # [B, 13, d]
+        if self.cfg.extra_features:
+            ex = floats["extra"]
+            own_t = own_t + self.extra_own_in(ex[..., 0:12].unflatten(-1, (6, 2)))
+            opp_t = opp_t + self.extra_opp_in(ex[..., 12:48].unflatten(-1, (6, 6)))
+            field_t = field_t + self.extra_field_in(ex[..., 48:63])
+        return torch.cat([own_t, opp_t, field_t[..., None, :]], dim=-2)  # [B, 13, d]
 
     def step(self, ids: torch.Tensor, floats: torch.Tensor, events: torch.Tensor, n_events: torch.Tensor, legal: torch.Tensor,
              h_prev: torch.Tensor, features: bool = False):
@@ -313,6 +349,10 @@ class SelfPlayModel(nn.Module):
             x = block(x)
         x = self.final_norm(x)
         h = x[:, 0]
+        if self.cfg.gated_memory:
+            hp = h_prev.to(h.dtype)
+            z = torch.sigmoid(self.mem_gate(torch.cat([hp, h], dim=-1)))
+            h = (1.0 - z) * hp + z * h
         vx = x[:, -1]
         if self.value_trunk_scale != 1.0:
             vx = vx * self.value_trunk_scale + vx.detach() * (1.0 - self.value_trunk_scale)

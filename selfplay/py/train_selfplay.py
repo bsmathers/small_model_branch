@@ -186,9 +186,14 @@ class Collector:
             self.buf["cum"] = torch.zeros(T, R, n_cum, dtype=torch.float32, device=dev)
             self.buf["cum_t"] = torch.zeros(T, R, n_cum, dtype=torch.float16, device=dev)
             self.buf["cum_ok"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
-        if v.luck_k:  # (the luck correction: the mean chance events of the turn re-run under luck_k fresh dice seeds)
-            self.buf["luck_xbar"] = torch.zeros(T, R, luckmod.N_OUT, dtype=torch.float16, device=dev)
+        if v.luck_k:  # (the luck correction: the mean chance events [+ HP/faint deltas] of the turn re-run under luck_k fresh dice seeds)
+            luck_dim = luckmod.N_OUT_HP if v.luck_hp else luckmod.N_OUT
+            self.buf["luck_xbar"] = torch.zeros(T, R, luck_dim, dtype=torch.float16, device=dev)
             self.buf["luck_nb"] = torch.zeros(T, R, dtype=torch.uint8, device=dev)
+        if v.ref_kl > 0:  # (v4 R-NaD: frozen moving-reference policy log-probs, rolled forward with its own memory)
+            self.buf["ref_logp"] = torch.zeros(T, R, e0.SLOTS, dtype=torch.float16, device=dev)
+        self.ref_model = None
+        self.h_ref = torch.zeros(R, d, device=device) if v.ref_kl > 0 else None
         if v.dice_k:
             self.buf["dice_v"] = torch.zeros(T, R, dtype=torch.float32, device=dev)
             self.buf["dice_ok"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
@@ -238,6 +243,29 @@ class Collector:
         self.frozen_side = (rows % 2) == ((rows // 2 + 1) % 2)
         self.h_frozen = torch.zeros(self.R, model.cfg.d, device=self.device)
         self.frozen_games, self.frozen_score = 0, 0.0
+
+    def set_pool(self, model, frac: float) -> None:
+        """v4 PFSP opponent pool: a `frac` share of games in each lane plays against `model` (one side frozen, alternating
+        P2/P1 across games); the remaining games are pure self-play. Only the frozen side's rows are excluded from training."""
+        self.frozen = model
+        side = torch.zeros(self.R, dtype=torch.bool, device=self.device)
+        for (r0, r1), (g0, g1) in zip(self.rows, self.gm):
+            ng = g1 - g0
+            npool = max(1, min(ng, round(ng * frac)))
+            for g in range(npool):
+                opp_p = (g + 1) % 2  # even pool games: learner P1, pool P2; odd: learner P2, pool P1
+                side[r0 + 2 * g + opp_p] = True
+        self.frozen_side = side
+        self.h_frozen = torch.zeros(self.R, model.cfg.d, device=self.device)
+        self.frozen_games, self.frozen_score = 0, 0.0
+
+    def set_ref(self, model) -> None:
+        """v4 R-NaD moving reference policy: tracked alongside the learner with its own recurrent state."""
+        self.ref_model = model
+        if self.h_ref is None:
+            self.h_ref = torch.zeros(self.R, model.cfg.d, device=self.device)
+        else:
+            self.h_ref.copy_(self.h)
 
     def _frozen_logits(self, o, valid, first, logits, r0, r1, amp):
         """The frozen player's rows of this lane: its own policy (its own recurrent state), in place of the learner's."""
@@ -320,8 +348,18 @@ class Collector:
                 value = torch.where(bad[:, None], torch.zeros_like(value), value)
                 h_new = torch.where(bad[:, None], torch.zeros_like(h_new), h_new)
                 self.bad_rows = self.bad_rows + (bad & valid).sum()
-                if self.frozen is not None:  # (exploiter: the frozen opponent's rows play its policy)
+                if self.frozen is not None:  # (exploiter / pool: the frozen opponent's rows play its policy)
                     logits = self._frozen_logits(o, valid, first, logits, r0, r1, amp)
+                if self.ref_model is not None:  # (v4 R-NaD: reference policy log-probs with its own recurrent state)
+                    hp_ref = torch.where(first[:, None], torch.zeros_like(self.h_ref[r0:r1]), self.h_ref[r0:r1])
+                    lref = o["legal"].clone()
+                    lref[~valid, 0] = 1
+                    rl, _, hr_new = act_step(self.ref_model, o["ids"], o["floats"], o["events"], o["n_events"], lref, hp_ref, amp=amp)
+                    bad_r = torch.isnan(rl).any(-1) | ~torch.isfinite(rl).any(-1) | ~torch.isfinite(hr_new).all(-1)
+                    rl = torch.where(bad_r[:, None], torch.where(legal_m, 0.0, float("-inf")), rl)
+                    hr_new = torch.where(bad_r[:, None], torch.zeros_like(hr_new), hr_new)
+                    b["ref_logp"][t, r0:r1] = torch.log_softmax(rl, -1).clamp_min(NEG).half()
+                    self.h_ref[r0:r1] = torch.where(valid[:, None], hr_new, hp_ref)
                 logp = torch.log_softmax(logits, -1)
                 action = torch.multinomial(logp.exp(), 1, generator=generator).squeeze(-1)
                 if self.v2.exit_frac > 0:  # (v3: the teacher searches a share of the decisions, between steps)
@@ -339,7 +377,8 @@ class Collector:
                     b["priv_floats"][t, r0:r1] = o["priv_floats"].half()
                 # (the luck correction: the turn re-run with fresh dice, its expected chance events; in the lane's background
                 # step, before the real one, so the GPU keeps running the other lanes' forwards meanwhile)
-                luck_job = self._luck_job(env, t, r0, valid, act_host) if self.v2.luck_k else None
+                train_valid = valid if self.frozen is None else valid & ~self.frozen_side[r0:r1]
+                luck_job = self._luck_job(env, t, r0, self.obs[i], train_valid, act_host) if self.v2.luck_k else None
                 if self.v2.dice_k or self.v2.look_frac > 0:  # (counterfactual steps of this turn, before the real one)
                     self._counterfactuals(model, env, t, r0, o, valid, act_host, h_new, amp)
                 pending[i] = _Stepper(env, act_host, pre=luck_job)
@@ -348,7 +387,7 @@ class Collector:
                 b["events"][t, r0:r1] = o["events"]
                 b["n_events"][t, r0:r1] = o["n_events"]
                 b["legal"][t, r0:r1] = o["legal"]
-                b["valid"][t, r0:r1] = valid if self.frozen is None else valid & ~self.frozen_side[r0:r1]
+                b["valid"][t, r0:r1] = train_valid
                 b["forced"][t, r0:r1] = o["forced"].bool()
                 b["first"][t, r0:r1] = first
                 b["h"][t, r0:r1] = h_prev.half()
@@ -363,12 +402,14 @@ class Collector:
             self._outcome[self.turns - 1, g0:g1] = self.obs[i]["outcome"]
         b["ended"].copy_(self._ended)
         b["outcome"].copy_(self._outcome)
-        if self.frozen is not None:  # (the learner's score against the frozen opponent in the games that ended)
+        if self.frozen is not None:  # (the learner's score against the frozen/pool opponent in the games that ended)
+            pool_game = (self.frozen_side[0::2] | self.frozen_side[1::2]).cpu()
+            ended_pool = self._ended & pool_game[None, :]
             learner_p1 = (~self.frozen_side[0::2]).cpu()  # (per game: the learner is P1; the results are on the host)
             out = self._outcome.float()
             score = (torch.where(learner_p1[None, :], out, -out) + 1) / 2
-            self.frozen_games += int(self._ended.sum())
-            self.frozen_score += float((score * self._ended).sum())
+            self.frozen_games += int(ended_pool.sum())
+            self.frozen_score += float((score * ended_pool).sum())
         # the next decisions' predictions, to bootstrap the games still running
         vs, fs, ps, cs, ks, qs = [], [], [], [], [], []
         for i in range(len(self.envs)):
@@ -382,7 +423,8 @@ class Collector:
             if self.v2.cumulant_weight:
                 ks.append(torch.nan_to_num(model.cumulant.returns(self.feat).float()))
                 qs.append(board_quantities(o["ids"], o["floats"]))
-        boot = {"valid": torch.cat(vs), "first": torch.cat(fs), "probs": torch.cat(ps)}
+        raw_valid = torch.cat(vs)
+        boot = {"valid": raw_valid, "raw_valid": raw_valid, "first": torch.cat(fs), "probs": torch.cat(ps)}
         if self.frozen is not None:
             boot["valid"] = boot["valid"] & ~self.frozen_side
         if cs:
@@ -441,12 +483,11 @@ class Collector:
             b["exit_acted"][t, dv] = True
         return action
 
-    def _luck_job(self, env, t: int, r0: int, valid: torch.Tensor, act_host: torch.Tensor):
+    def _luck_job(self, env, t: int, r0: int, obs_i: dict, valid: torch.Tensor, act_host: torch.Tensor):
         """Every decision's turn re-run with both players' actual choices under luck_k fresh dice seeds (the engine only, no
-        network): the mean chance events over the re-runs where the player decides again at the very next step (as the
-        correction requires of the real turn), and their number. Unbiased for the real turn's expected events.
-        Returns the work as a function for the lane's background step (it runs on the environment before the real step;
-        the seeds are drawn here, on the calling thread), or None; its result goes to _luck_store."""
+        network): the mean chance events (and optionally HP/faint deltas) over the re-runs where the player decides again at
+        the very next step (as the correction requires of the real turn), and their number. Unbiased for the real turn's
+        expected outcomes. Returns the work as a function for the lane's background step, or None."""
         K = self.v2.luck_k
         vrows = torch.nonzero(valid.cpu()).squeeze(1)
         if vrows.numel() == 0:
@@ -454,14 +495,19 @@ class Collector:
         acts = act_host.long()
         rows = vrows.repeat_interleave(K)
         seeds = torch.randint(1, 2**62, (rows.numel(),), generator=self.cpu_gen)
+        q0 = luckmod.hp_state(obs_i["ids"][vrows], obs_i["floats"][vrows]) if self.v2.luck_hp else None
 
         def job():
             ob = env.branch(rows // 2, rows % 2, acts[rows], acts[rows ^ 1], seeds)
             n = rows.numel()
             ok = ob["valid"][:n].bool() & ~ob["ended"][:n].bool() & (ob["n_events"][:n].long() <= EVENT_CAP)
-            x = luckmod.event_counts(ob["events"][:n], ob["n_events"][:n]) * ok[:, None]
+            x = luckmod.event_counts(ob["events"][:n], ob["n_events"][:n])
+            if q0 is not None:
+                q1 = luckmod.hp_state(ob["ids"][:n], ob["floats"][:n])
+                x = torch.cat([x, q0.repeat_interleave(K, dim=0) - q1], dim=-1)
+            x = x * ok[:, None]
             nb = ok.view(-1, K).sum(1)
-            xbar = x.view(-1, K, luckmod.N_OUT).sum(1) / nb.clamp_min(1)[:, None]
+            xbar = x.view(-1, K, x.shape[-1]).sum(1) / nb.clamp_min(1)[:, None]
             return t, vrows + r0, xbar.half(), nb.to(torch.uint8), n
         return job
 
@@ -569,6 +615,8 @@ class V2Options:
     exit_m: int = 4
     exit_cscale: float = 0.1
     luck_k: int = 0  # (the luck correction's re-runs of each turn with fresh dice; 0: off)
+    luck_hp: bool = False  # (v4: include HP-lost and faint deltas alongside event counts in AIVAT luck correction)
+    ref_kl: float = 0.0  # (v4 R-NaD: KL(pi || pi_ref) coefficient toward a periodically updated moving reference EMA)
     exit_teacher: str = "gumbel"  # (gumbel: GumbelTeacher; fullwidth: FullWidthTeacher, every own move's Q, unbiased)
     exit_worlds: int = 4
     exit_chance: int = 4
@@ -583,6 +631,7 @@ class V2Options:
         x = self.exit_frac > 0
         return tuple(n for n, on in (("oppact", self.oppact_weight > 0), ("belief", self.belief_weight > 0), ("critic", self.critic),
                                      ("look", self.look_frac > 0), ("cumulant", self.cumulant_weight > 0),
+                                     ("ref_kl", self.ref_kl > 0),
                                      ("exit_kl", x and self.exit_kl > 0), ("exit_rkl", x and self.exit_rkl > 0),
                                      ("exit_epg", x and self.exit_epg > 0), ("exit_value", x and self.exit_value > 0)) if on)
 
@@ -610,11 +659,21 @@ def targets(b: dict, boot: dict, lam_adv: float, lam_val: float, probs_key: str 
     game = torch.arange(R, device=dev) // 2
     adv = torch.zeros(T, R, device=dev)
     tgt = torch.zeros(T, R, 3, device=dev)
-    # the successor of each row's latest decision: the bootstrap (a running game), or nothing (own value: no signal)
+    # the successor of each row's latest decision: the bootstrap (a running game), or nothing (own value: no signal).
+    # When row r is waiting on an opponent's forced switch after a KO at the iteration boundary, opponent r^1 has a valid
+    # non-first decision in the same game: bootstrap r from 1 - P_opp (win/loss swapped) so the KO signal is not dropped.
     has = boot["valid"] & ~boot["first"]
     bp = boot[probs_key].float()
-    next_v = torch.where(has, bp[:, 0] - bp[:, 1], torch.full((R,), float("nan"), device=dev))
-    next_p = torch.where(has[:, None], bp, torch.full((R, 3), float("nan"), device=dev))
+    if probs_key == "probs":
+        opp = torch.arange(R, device=dev) ^ 1
+        opp_has = boot.get("raw_valid", boot["valid"])[opp] & ~boot["first"][opp]
+        use_opp = ~has & opp_has
+        bp_eff = torch.where(use_opp[:, None], bp[opp][:, [1, 0, 2]], bp)
+        has_eff = has | use_opp
+    else:
+        bp_eff, has_eff = bp, has
+    next_v = torch.where(has_eff, bp_eff[:, 0] - bp_eff[:, 1], torch.full((R,), float("nan"), device=dev))
+    next_p = torch.where(has_eff[:, None], bp_eff, torch.full((R, 3), float("nan"), device=dev))
     next_g = next_p.clone()
     next_a = torch.zeros(R, device=dev)
     for t in range(T - 1, -1, -1):
@@ -709,13 +768,13 @@ def set_cumulant_targets(b: dict, boot: dict, models: tuple) -> dict:
 
 
 def cap_and_filter(adv: torch.Tensor, eligible: torch.Tensor, cap_quantile: float, filter_quantile: float, filter_min: float,
-                   rescale: str = "none"):
-    """Winsorizes the advantages and selects the decisions to train on. cap_quantile < 1: each |A| is capped at that quantile
-    of the eligible decisions' |A| (sign kept; the largest advantages are mostly luck: luck_diagnostics.py). Then keeps the
-    eligible decisions whose capped |A| is at least the filter_quantile of the capped values and at least filter_min.
-    rescale "rms": the capped advantages are multiplied by sqrt(mean A^2 / mean capped A^2) over the kept decisions, so the
-    policy term's gradient keeps its size (the gradient's norm is noise-dominated: it scales with the advantages' RMS) and
-    the magnet and KL terms keep their weight relative to it (at most x2); "none": no rescaling.
+                   rescale: str = "none", adv_norm: bool = False, adv_z_clip: float = 4.0, adv_target_rms: float = 0.25):
+    """Winsorizes/standardizes the advantages and selects the decisions to train on.
+    cap_quantile < 1: each |A| is capped at that quantile of the eligible decisions' |A| (sign kept).
+    adv_norm (v4): standardizes eligible advantages to zero mean / unit std, clamps to [-adv_z_clip, adv_z_clip],
+      selects `keep` by filter_quantile, and rescales kept advantages to fixed RMS `adv_target_rms` (default 0.25,
+      matching raw win-rate advantage scale) so policy-vs-magnet and policy-vs-KL balance stays invariant across both
+      iterations and filter_quantile choices.
     Returns (advantages to train on, keep mask, threshold, cap, scale; cap is inf when not capping)."""
     absadv = adv.abs()[eligible].float()
     if absadv.numel() == 0:
@@ -726,6 +785,26 @@ def cap_and_filter(adv: torch.Tensor, eligible: torch.Tensor, cap_quantile: floa
     if cap < float("inf"):
         adv = adv.clamp(-cap, cap)
         sample = sample.clamp_max(cap)
+    if adv_norm:
+        vals = adv[eligible].float()
+        mu, sd = vals.mean(), vals.std().clamp_min(1e-6)
+        adv = (adv - mu) / sd
+        if adv_z_clip > 0:
+            adv = adv.clamp(-adv_z_clip, adv_z_clip)
+        if filter_quantile > 0.0:
+            zabs = adv.abs()[eligible].float()
+            zsample = zabs[torch.randperm(zabs.numel(), device=adv.device)[:1_000_000]]
+            thr = max(float(torch.quantile(zsample, filter_quantile)), filter_min)
+            keep = eligible & (adv.abs() >= thr)
+        else:
+            thr = 0.0
+            keep = eligible.clone()
+        scale = 1.0
+        if bool(keep.any()) and adv_target_rms > 0:
+            rms_k = float((adv[keep].float() ** 2).mean().clamp_min(1e-12).sqrt())
+            scale = adv_target_rms / rms_k
+            adv = adv * scale
+        return adv, keep, thr, cap, scale
     thr = max(float(torch.quantile(sample, filter_quantile)), filter_min)
     keep = eligible & (adv.abs() >= thr)
     scale = 1.0
@@ -872,6 +951,10 @@ def decision_terms(model, h, ids, floats, events, n_events, legal_u8, m, first, 
             kl = (tp * (torch.log_softmax(tl, -1) - logp)).masked_fill(~legal, 0).sum(-1)
             extra["look"] = (kl * ok.float()).sum()
             extra["look_n"] = ok.float().sum()
+        if "ref_kl" in heads:  # v4 R-NaD: KL(pi || pi_ref) on kept decisions
+            kl_r = (p * (logp - aux["ref_logp"])).masked_fill(~legal, 0).sum(-1)
+            extra["ref_kl"] = (kl_r * fsel).sum()
+            extra["ref_kl_n"] = fsel.sum()
     return (h, (term * fsel).sum(), fsel.sum(), (vt * fv).sum(), fv.sum(), clip_c, (kl_b.detach() * fsel).sum(),
             (-neg_ent.detach() * fsel).sum(), extra)
 
@@ -955,6 +1038,8 @@ def aux_inputs(b: dict, tt: torch.Tensor, rr: torch.Tensor, real: torch.Tensor, 
     if "look" in heads:
         aux["q"] = b["q"][tt, rr].float()
         aux["q_ok"] = b["q_ok"][tt, rr] & real
+    if "ref_kl" in heads:
+        aux["ref_logp"] = b["ref_logp"][tt, rr].float()
     if any(hd.startswith("exit_") for hd in heads):
         aux["exit_t"] = b["exit_t"][tt, rr].float()
         aux["exit_q"] = b["exit_q"][tt, rr].float()
@@ -1000,7 +1085,8 @@ def chunk_loss(model, b: dict, idx: torch.Tensor, adv: torch.Tensor, tgt: torch.
     v2 = v2 or V2Options()
     heads = tuple(hd for hd in v2.heads() if (hd != "critic" or hasattr(model, "critic")) and (hd != "look" or "q" in b)
                   and (hd != "oppact" or hasattr(model, "oppact")) and (hd != "belief" or hasattr(model, "belief_species"))
-                  and (hd != "cumulant" or hasattr(model, "cumulant")) and (not hd.startswith("exit_") or "exit_t" in b))
+                  and (hd != "cumulant" or hasattr(model, "cumulant")) and (hd != "ref_kl" or "ref_logp" in b)
+                  and (not hd.startswith("exit_") or "exit_t" in b))
     B, L, _ = idx.shape
     t, r = idx[..., 0], idx[..., 1]
     real = t >= 0
@@ -1035,10 +1121,10 @@ def chunk_loss(model, b: dict, idx: torch.Tensor, adv: torch.Tensor, tgt: torch.
     stats = {"clip_frac": clip_sum.detach() / d, "kl_behavior": kl_sum.detach() / d, "entropy": ent_sum.detach() / d, "n": n_pol + n_val,
              "value_ce": val_sum.detach() / n_val.clamp_min(1)}
     weights = {"oppact": v2.oppact_weight, "belief": v2.belief_weight, "critic": v2.critic_weight, "look": v2.look_weight,
-               "cumulant": v2.cumulant_weight, "exit_value": v2.exit_value}
+               "cumulant": v2.cumulant_weight, "ref_kl": v2.ref_kl * policy_weight, "exit_value": v2.exit_value}
     for key in ("exit_kl", "exit_rkl", "exit_epg"):
         weights[key] = getattr(v2, key) * v2.exit_lambda.get(key, 1.0) * v2.exit_scale
-    for key in ("oppact", "belief", "critic", "look", "cumulant", "exit_kl", "exit_rkl", "exit_epg", "exit_value"):
+    for key in ("oppact", "belief", "critic", "look", "cumulant", "ref_kl", "exit_kl", "exit_rkl", "exit_epg", "exit_value"):
         if key in extra:
             mean = extra[key] / extra[key + "_n"].clamp_min(1)
             loss = loss + weights[key] * mean
@@ -1196,34 +1282,107 @@ class GpuMonitor:
         return (" | GPU busy " + " ".join(parts)) if parts else ""
 
 
-def load_optimizer(opt, saved: dict, params: list) -> None:
-    """The optimizer state of a checkpoint. This optimizer keeps its own implementation settings (fused, foreach...: the
-    checkpoint may come from a run with others); when the model has gained the v2 heads (registered after every v1 module),
-    the saved state covers its first parameters, which keep their moments, and the new heads start fresh."""
+def load_optimizer(opt, saved: dict, params: list) -> bool:
+    """The optimizer state of a checkpoint. This optimizer keeps its own implementation settings (fused, foreach,
+    weight_decay...: the checkpoint may come from a run with others); when the model has gained the v2/v4 heads (registered
+    after every v1 module), the saved state covers its first parameters, which keep their moments, and the new heads start
+    fresh. Returns False if param group layout changed (e.g. switching Adam <-> AdamW), leaving optimizer moments fresh."""
+    own = opt.state_dict()
+    if len(own["param_groups"]) != len(saved["param_groups"]):
+        return False
     n_saved = sum(len(g["params"]) for g in saved["param_groups"])
     if n_saved > len(params):
         raise SystemExit(f"the checkpoint's optimizer covers {n_saved} parameters, this model has {len(params)}")
-    own = opt.state_dict()
     for i, st in saved["state"].items():
         i = int(i)
         if "exp_avg" in st and st["exp_avg"].shape != params[i].shape:
             raise SystemExit(f"the checkpoint's optimizer state does not line up with parameter {i}")
         own["state"][i] = st
-    keep = ("params", "fused", "foreach", "capturable", "differentiable", "maximize")
+    keep = ("params", "fused", "foreach", "capturable", "differentiable", "maximize", "weight_decay", "decoupled_weight_decay")
     for g_own, g_saved in zip(own["param_groups"], saved["param_groups"]):
         for k, v in g_saved.items():
             if k not in keep:
                 g_own[k] = v
     opt.load_state_dict(own)
+    return True
 
 
-def lr_schedule(seen: float, decisions_per_step: int, start_iteration: float = 1.0) -> tuple[float, float]:
-    """Ataraxos's schedules at its equivalent iteration i (5M decisions each, from `start_iteration`)."""
+def lr_schedule(seen: float, decisions_per_step: int, start_iteration: float = 1.0, schedule: str = "ataraxos",
+                lr_max: float = 5e-5, lr_min: float = 3e-6, lr_warmup_iters: int = 50,
+                lr_total_decisions: float = 30e9, iteration: int = 1) -> tuple[float, float]:
+    """Learning rate and magnet schedules.
+    ataraxos: Ataraxos's power-law schedules at its equivalent iteration i (5M decisions each, from `start_iteration`).
+    cosine (v4): linear warmup over `lr_warmup_iters` from 0.1*lr_max to lr_max, then cosine decay over `lr_total_decisions`
+      down to lr_min (scaled by sqrt(decisions_per_step / 24576)); magnet uses the standard 0.05 / i^0.3 base."""
     i = start_iteration + seen / 5e6
     scale = math.sqrt(decisions_per_step / 24576)
-    lr = min(max(0.5 / i ** 1.1, 5e-6), 1e-4) * scale
     magnet = 0.05 / i ** 0.3
+    if schedule == "cosine":
+        prog = min(1.0, max(0.0, seen / max(lr_total_decisions, 1.0)))
+        lr = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * prog))
+        if lr_warmup_iters > 0 and iteration <= lr_warmup_iters:
+            w = 0.1 + 0.9 * (iteration / lr_warmup_iters)
+            lr *= w
+        return lr * scale, magnet
+    lr = min(max(0.5 / i ** 1.1, 5e-6), 1e-4) * scale
     return lr, magnet
+
+
+class OpponentPool:
+    """v4 PFSP historical EMA pool: keeps up to `max_size` past EMA snapshots (snapshot 0 is always retained as the anchor),
+    samples one per iteration weighted by (1 - wr)^2 + 0.05, and updates its win-rate EMA after each iteration."""
+
+    def __init__(self, out_dir: Path, max_size: int = 16, seed: int = 0):
+        self.dir = out_dir / "pool"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.max_size = max(1, max_size)
+        self.gen = torch.Generator().manual_seed(seed * 31 + 17)
+        self.entries: list[dict] = []  # [{"iter": int, "path": str, "wr": float, "games": int}]
+        self._cache: dict[str, dict] = {}
+        self.active_idx: int = -1
+
+    def add(self, it: int, ema_model: SelfPlayModel) -> None:
+        path = self.dir / f"snap_{it}.pt"
+        sd = {k: v.detach().cpu().clone() for k, v in ema_model.state_dict().items()}
+        torch.save(sd, path.with_suffix(".tmp"))
+        os.replace(path.with_suffix(".tmp"), path)
+        self._cache[str(path)] = sd
+        self.entries.append({"iter": int(it), "path": str(path), "wr": 0.5, "games": 0})
+        if len(self.entries) > self.max_size:
+            # Always keep entry 0 (initial anchor) and drop the oldest non-anchor snapshot
+            dropped = self.entries.pop(1)
+            self._cache.pop(dropped["path"], None)
+
+    def sample(self, target_model: SelfPlayModel) -> dict:
+        assert self.entries, "OpponentPool is empty"
+        weights = torch.tensor([(1.0 - e["wr"]) ** 2 + 0.05 for e in self.entries], dtype=torch.float64)
+        idx = int(torch.multinomial(weights / weights.sum(), 1, generator=self.gen).item())
+        self.active_idx = idx
+        e = self.entries[idx]
+        p = e["path"]
+        sd = self._cache.get(p)
+        if sd is None:
+            sd = torch.load(p, map_location="cpu", weights_only=True)
+            self._cache[p] = sd
+        target_model.load_state_dict(sd)
+        return e
+
+    def update(self, games: int, score: float) -> None:
+        if self.active_idx < 0 or self.active_idx >= len(self.entries) or games <= 0:
+            return
+        e = self.entries[self.active_idx]
+        wr = score / games
+        alpha = 0.25 if e["games"] > 0 else 1.0
+        e["wr"] = (1.0 - alpha) * e["wr"] + alpha * wr
+        e["games"] += int(games)
+
+    def state_dict(self) -> list[dict]:
+        return [dict(e) for e in self.entries]
+
+    def load_state_dict(self, saved: list[dict]) -> None:
+        self.entries = [dict(e) for e in saved if os.path.exists(e["path"])]
+        self._cache.clear()
+        self.active_idx = -1
 
 
 def probe_chunks(model, collector, args, device, amp: bool, v2=None) -> int:
@@ -1275,6 +1434,8 @@ def main() -> None:
     ap.add_argument("--compile", choices=("auto", "on", "off"), default="auto", help="torch.compile the network's steps, checked against "
                                                                                     "eager on the first iteration (auto: on CUDA)")
     ap.add_argument("--fused-adam", choices=("auto", "on", "off"), default="auto", help="auto: on CUDA")
+    ap.add_argument("--weight-decay", type=float, default=0.0,
+                    help="v4: decoupled AdamW weight decay on 2D+ weights (e.g. 1e-4 to preserve plasticity; 0: plain Adam)")
     # v2 (V2_PLAN.md; all off by default: v1)
     ap.add_argument("--oppact-weight", type=float, default=0.0, help="H: predict the opponent's action this turn (loss weight; 0: off)")
     ap.add_argument("--belief-weight", type=float, default=0.0, help="C: predict the opponent's hidden team (loss weight; 0: off)")
@@ -1311,6 +1472,8 @@ def main() -> None:
                     help="AIVAT-style luck correction of the advantages (luck.py): the turn's chance events minus their "
                          "expectation, scaled, subtracted from each one-step error; fitted online, out of sample")
     ap.add_argument("--luck-k", type=int, default=4, help="--luck: re-runs of each turn with fresh dice (the engine only)")
+    ap.add_argument("--luck-hp", action="store_true",
+                    help="v4 --luck: also include HP-lost and faint deltas alongside chance events (14-dim unbiased residual)")
     ap.add_argument("--luck-epochs", type=float, default=1.0, help="--luck: g's passes over each iteration's data")
     ap.add_argument("--luck-warmup", type=int, default=10, help="--luck: iterations of fitting before the correction is applied")
     ap.add_argument("--exit-teacher", choices=("gumbel", "fullwidth"), default="gumbel",
@@ -1355,6 +1518,23 @@ def main() -> None:
                                                                        "(winsorizing; the largest are mostly luck); 1: no cap")
     ap.add_argument("--adv-rescale", choices=("none", "rms"), default="none", help="with a cap: rms rescales the capped advantages to "
                                                                                     "the uncapped RMS (the policy gradient keeps its size)")
+    ap.add_argument("--adv-norm", action="store_true",
+                    help="v4: standardize eligible advantages (zero mean, unit std), clamp to +-adv-z-clip, filter, and rescale kept RMS to --adv-target-rms")
+    ap.add_argument("--adv-z-clip", type=float, default=4.0, help="v4 --adv-norm: z-score clip (0: no clip)")
+    ap.add_argument("--adv-target-rms", type=float, default=0.25, help="v4 --adv-norm: target RMS of kept advantages (keeps magnet/KL balance invariant)")
+    ap.add_argument("--lr-schedule", choices=("ataraxos", "cosine"), default="ataraxos", help="v4: learning rate schedule")
+    ap.add_argument("--lr-max", type=float, default=5e-5, help="v4 --lr-schedule cosine: peak LR at 24576 decisions/step")
+    ap.add_argument("--lr-min", type=float, default=3e-6, help="v4 --lr-schedule cosine: floor LR at --lr-total-decisions")
+    ap.add_argument("--lr-warmup-iters", type=int, default=50, help="v4 --lr-schedule cosine: linear warmup iterations")
+    ap.add_argument("--lr-total-decisions", type=float, default=30e9, help="v4 --lr-schedule cosine: cosine horizon in decisions")
+    ap.add_argument("--ref-kl", type=float, default=0.0, help="v4 R-NaD: KL(pi || pi_ref) weight toward moving reference EMA (0: off)")
+    ap.add_argument("--ref-every", type=int, default=500, help="v4 R-NaD: iterations between updating pi_ref from ema")
+    ap.add_argument("--target-entropy", type=float, default=0.0, help="v4: adapt magnet multiplier to keep mean entropy near this (nats; 0: off)")
+    ap.add_argument("--pool-frac", type=float, default=0.0, help="v4 PFSP: fraction of games played against historical EMA pool (0: off)")
+    ap.add_argument("--pool-size", type=int, default=16, help="v4 PFSP: max snapshots retained in pool (anchor 0 always kept)")
+    ap.add_argument("--pool-every", type=int, default=200, help="v4 PFSP: iterations between adding ema to the pool")
+    ap.add_argument("--pool-switch-every", type=int, default=0,
+                    help="v4 PFSP: iterations to hold each sampled pool opponent before resampling (0: auto ~64 turns)")
     ap.add_argument("--target-kl", type=float, default=0.01, help="the policy's change per iteration the adaptive learning rate aims at")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--ema-extra", default="",
@@ -1371,6 +1551,9 @@ def main() -> None:
     ap.add_argument("--layers", type=int, default=7)
     ap.add_argument("--width", type=int, default=288)
     ap.add_argument("--ff", type=int, default=864)
+    ap.add_argument("--emb", type=int, default=16, help="species/move embedding dim (v1-v3: 16; v4: 32)")
+    ap.add_argument("--extra-features", action="store_true", help="v4: read env.zig's 56 public extra features (opp PP, durations, speed)")
+    ap.add_argument("--gated-memory", action="store_true", help="v4: GRU-style residual update gate on carried state h")
     ap.add_argument("--init", default=None, help="start from a SelfPlayModel checkpoint (distill_selfplay.py's, or an ema_*.pt): its size "
                                                  "and weights (its EMA when it has one)")
     ap.add_argument("--start-iteration", type=float, default=None, help="the Ataraxos iteration the learning-rate and magnet schedules "
@@ -1422,21 +1605,30 @@ def main() -> None:
                    exit_cscale=args.exit_cscale, exit_rescale=not args.exit_no_rescale, exit_select=args.exit_select, exit_particles=args.exit_particles,
                    exit_teacher=args.exit_teacher, exit_worlds=args.exit_worlds, exit_chance=args.exit_chance,
                    exit_whole_teams=args.exit_whole_teams,
-                   luck_k=args.luck_k if args.luck else 0)
+                   luck_k=args.luck_k if args.luck else 0,
+                   luck_hp=bool(args.luck and args.luck_hp),
+                   ref_kl=args.ref_kl)
+    if args.frozen_opponent and args.pool_frac > 0:
+        raise SystemExit("--frozen-opponent and --pool-frac cannot both be enabled")
     latest = out / "latest.pt"
     ck = torch.load(latest, map_location=device, weights_only=False) if latest.exists() else None
     init_ck = torch.load(os.path.expanduser(args.init), map_location="cpu", weights_only=False) if (args.init and ck is None) else None
-    base = (ck or init_ck or {}).get("cfg") or {"d": args.width, "layers": args.layers, "ff": args.ff}
+    base = (ck or init_ck or {}).get("cfg") or {"d": args.width, "layers": args.layers, "ff": args.ff, "emb": args.emb}
     # (a checkpoint's own heads are kept, whatever the flags, so its weights load; the flags add heads)
     cfg = Config(**{**base, "oppact_head": base.get("oppact_head", False) or v2.oppact_weight > 0,
                     "belief_heads": base.get("belief_heads", False) or v2.belief_weight > 0, "critic": base.get("critic", False) or v2.critic,
                     "cumulants": base.get("cumulants", False) or v2.cumulant_weight > 0,
                     "damage_matrix": base.get("damage_matrix", False) or args.damage_matrix,
+                    "extra_features": base.get("extra_features", False) or args.extra_features,
+                    "gated_memory": base.get("gated_memory", False) or args.gated_memory,
                     "new_value_head": base.get("new_value_head", False) or args.new_value_head,
                     "value_layers": base.get("value_layers", args.value_layers) if base.get("new_value_head") else args.value_layers})
-    args.width, args.layers, args.ff = cfg.d, cfg.layers, cfg.ff
+    args.width, args.layers, args.ff, args.emb = cfg.d, cfg.layers, cfg.ff, cfg.emb
     model = SelfPlayModel(cfg).to(device)
-    head_names = ("oppact.", "belief_species.", "belief_moves.", "critic.", "cumulant.", "dmg_own_in.", "dmg_opp_in.")
+    if ck is None and init_ck is None and (cfg.damage_matrix or cfg.extra_features or cfg.gated_memory):
+        model.reset_v4_inputs()
+    head_names = ("oppact.", "belief_species.", "belief_moves.", "critic.", "cumulant.", "dmg_own_in.", "dmg_opp_in.",
+                  "extra_own_in.", "extra_opp_in.", "extra_field_in.", "mem_gate.")
     if cfg.new_value_head:
         head_names = head_names + ("value_head.",)
 
@@ -1470,26 +1662,47 @@ def main() -> None:
         ema_extra[d_] = m_.requires_grad_(False)
     # (fused: one kernel for every parameter, and it skips a step whose gradient is not finite on the GPU, without a host read)
     fused = args.fused_adam == "on" or (args.fused_adam == "auto" and device.type == "cuda")
-    opt = torch.optim.Adam(model.parameters(), lr=1e-4, fused=fused)
+    if args.weight_decay > 0:
+        decay_p = [p for p in model.parameters() if p.ndim >= 2]
+        nodecay_p = [p for p in model.parameters() if p.ndim < 2]
+        opt = torch.optim.AdamW([{"params": decay_p, "weight_decay": args.weight_decay},
+                                 {"params": nodecay_p, "weight_decay": 0.0}], lr=1e-4, fused=fused)
+        opt_params = decay_p + nodecay_p
+    else:
+        opt = torch.optim.Adam(model.parameters(), lr=1e-4, fused=fused)
+        opt_params = list(model.parameters())
     found_inf = torch.zeros((), device=device)
     if fused:
         opt.found_inf = found_inf
-    state = {"iteration": 0, "seen": 0, "lr_mult": 1.0}
+    state = {"iteration": 0, "seen": 0, "lr_mult": 1.0, "magnet_mult": 1.0}
+    luck_n_out = luckmod.N_OUT_HP if (args.luck and args.luck_hp) else luckmod.N_OUT
     corrector = (luckmod.LuckCorrector(model.cfg.d, model.cfg.n_moves, device, epochs=args.luck_epochs, warmup=args.luck_warmup,
-                                       seed=args.seed) if args.luck else None)
+                                       seed=args.seed, n_out=luck_n_out) if args.luck else None)
     if corrector is not None and ck is not None and "luck" in ck:
         corrector.load_state_dict(ck["luck"])
+    ref_model = None
+    if args.ref_kl > 0:
+        ref_model = SelfPlayModel(model.cfg).to(device)
+        ref_model.load_state_dict(ema.state_dict())
+        ref_model.eval().requires_grad_(False)
     if ck is not None:
         added = load_weights(model, ck["model"], latest)
         load_weights(ema, ck["ema"], latest)
         for d_, m_ in ema_extra.items():  # (a decay new to this run starts from the current weights)
             if str(d_) in ck.get("ema_extra", {}):
                 load_weights(m_, ck["ema_extra"][str(d_)], latest)
-        load_optimizer(opt, ck["opt"], list(model.parameters()))
+        if ref_model is not None:
+            if "ref" in ck:
+                load_weights(ref_model, ck["ref"], latest)
+            else:
+                ref_model.load_state_dict(ema.state_dict())
+        opt_loaded = load_optimizer(opt, ck["opt"], opt_params)
         state = ck["state"]
+        state.setdefault("magnet_mult", 1.0)
         if state.get("exit_lambda"):
             v2.exit_lambda = dict(state["exit_lambda"])
         log(out, f"resumed at iteration {state['iteration']} ({state['seen']:,} decisions)"
+                 + ("" if opt_loaded else "; optimizer moments reset (param group layout changed)")
                  + (f"; new heads added: {sorted({k.split('.')[0] for k in added})}" if added else ""))
     it0 = state["iteration"]  # (the v2 warm-ups count from this process's start)
     if args.train_blocks_from >= 0:  # (a grown model's first stage: only its new trunk blocks learn; frozen parameters get no
@@ -1575,10 +1788,16 @@ def main() -> None:
         if not all(bool(torch.isfinite(p).all()) for p in model.parameters()):
             log(out, "not saving: the weights are not finite (latest.pt keeps the last good state)")
             return
-        torch.save({"cfg": asdict(model.cfg), "model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(), "state": state,
-                    "ema_extra": {str(d_): m_.state_dict() for d_, m_ in ema_extra.items()},
-                    "args": vars(args), **({"luck": corrector.state_dict()} if corrector is not None else {})},
-                   latest.with_suffix(".tmp"))
+        payload = {"cfg": asdict(model.cfg), "model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(), "state": state,
+                   "ema_extra": {str(d_): m_.state_dict() for d_, m_ in ema_extra.items()},
+                   "args": vars(args)}
+        if corrector is not None:
+            payload["luck"] = corrector.state_dict()
+        if ref_model is not None:
+            payload["ref"] = ref_model.state_dict()
+        if pool is not None:
+            payload["pool"] = pool.state_dict()
+        torch.save(payload, latest.with_suffix(".tmp"))
         os.replace(latest.with_suffix(".tmp"), latest)
     say = lambda text: log(out, text)  # noqa: E731
     if args.accum > 1 or args.lr_scale != 1.0:
@@ -1587,6 +1806,23 @@ def main() -> None:
     train_step = FastStep(compiling, say)
     act = FastStep(compiling, say, fn=act_step)
     collector = Collector(envs, device, model.cfg.d, args.turns, step=act, v2=v2, cfg=model.cfg)
+    if ref_model is not None:
+        collector.set_ref(ref_model)
+        log(out, f"v4 R-NaD moving reference: ref_kl {args.ref_kl:g}, refreshed from ema every {args.ref_every} iterations")
+    pool, pool_model = None, None
+    pool_switch_every = args.pool_switch_every or max(1, round(64 / max(args.turns, 1)))
+    pool_entry = None
+    pool_iters_left = 0
+    if args.pool_frac > 0:
+        pool = OpponentPool(out, max_size=args.pool_size, seed=args.seed)
+        if ck is not None and "pool" in ck:
+            pool.load_state_dict(ck["pool"])
+        if not pool.entries:
+            pool.add(state["iteration"], ema)
+        pool_model = SelfPlayModel(model.cfg).to(device).eval().requires_grad_(False)
+        collector.set_pool(pool_model, args.pool_frac)
+        log(out, f"v4 PFSP opponent pool: {args.pool_frac:.0%} of games vs historical EMA (size <= {args.pool_size}, "
+                 f"add every {args.pool_every} iters, switch every {pool_switch_every} iters; {len(pool.entries)} snapshot(s) loaded)")
     if args.frozen_opponent:  # (exploiter: weights only, never run state or pickled objects)
         fck = torch.load(args.frozen_opponent, map_location="cpu", weights_only=True)
         frozen = SelfPlayModel(Config(**fck["cfg"]))
@@ -1603,8 +1839,8 @@ def main() -> None:
     gen = torch.Generator(device=device).manual_seed(args.seed)
     chunks_per_step = args.batch_chunks or (64 if device.type != "cuda" else 0)
     overlap = args.overlap
-    if overlap and (v2.exit_frac > 0 or args.frozen_opponent or v2.dice_k or v2.look_frac > 0 or v2.critic or v2.cumulant_weight):
-        log(out, "--overlap off: the search teacher, an exploiter's frozen opponent and the v2 counterfactuals, critic and cumulants "
+    if overlap and (v2.exit_frac > 0 or args.frozen_opponent or args.pool_frac > 0 or v2.dice_k or v2.look_frac > 0 or v2.critic or v2.cumulant_weight):
+        log(out, "--overlap off: the search teacher, a frozen/pool opponent and the v2 counterfactuals, critic and cumulants "
                  "play with the learner's own model")
         overlap = False
     actor = None  # (--overlap: the thread playing the next iteration's games)
@@ -1632,11 +1868,19 @@ def main() -> None:
             branch0 = collector.branch_rows
             exit0 = ((collector.teacher.searched, collector.teacher.kl_sum, collector.teacher.evals) if v2.exit_frac > 0 else None)
             fz0 = (collector.frozen_games, collector.frozen_score) if collector.frozen is not None else None
+            if pool is not None:
+                if pool_iters_left <= 0 or pool_entry is None:
+                    pool_entry = pool.sample(pool_model)
+                    collector.h_frozen.zero_()
+                    pool_iters_left = pool_switch_every
+                pool_iters_left -= 1
             if actor is not None:  # (--overlap: this iteration's games were played during the last one)
                 b, collector.boot = actor.wait()
                 actor = None
             else:
                 b = collector.run(model, amp, gen)
+            if pool is not None:
+                pool.update(collector.frozen_games - fz0[0], collector.frozen_score - fz0[1])
             t_act = time.time() - t0
             bad_n, trunc_n = int(collector.bad_rows), int(collector.truncated)  # (read here: no actor is running)
             if not chunks_per_step:
@@ -1645,6 +1889,10 @@ def main() -> None:
             if not checked:
                 check_compiled(model, collector, b, args, amp, train_step, act, chunks_per_step, say, v2=v2)
                 checked = True
+            if ref_model is not None and args.ref_every > 0 and it > 1 and (it - 1) % args.ref_every == 0:
+                ref_model.load_state_dict(ema.state_dict())
+                collector.h_ref.copy_(collector.h)
+                log(out, f"v4 R-NaD: updated reference policy from ema at iteration {it - 1}")
             if overlap:  # (the next iteration's games, played meanwhile by the current weights, into the other buffer)
                 with torch.no_grad():
                     torch._foreach_copy_(actor_params, m_params)
@@ -1653,11 +1901,11 @@ def main() -> None:
             luck_note = ""
             if corrector is not None:  # (the luck correction: the models fitted on earlier iterations, then fitted on this one)
                 tl0 = time.time()
-                D_luck = luckmod.decisions(b, luckmod.value_features(model, b, amp), EVENT_CAP)
+                D_luck = luckmod.decisions(b, luckmod.value_features(model, b, amp), EVENT_CAP, include_hp=v2.luck_hp)
                 delta1, _ = targets(b, collector.boot, 0.0, args.lambda_value)  # (lambda 0: the one-step errors)
                 luck_b, lst = corrector.correct(delta1, D_luck)
                 corrector.fit(delta1, D_luck)
-                luck_note = (f" | luck: {'applied' if luck_b is not None else 'not applied'}"
+                luck_note = (f" | luck{'+hp' if v2.luck_hp else ''}: {'applied' if luck_b is not None else 'not applied'}"
                              + (f", one-step errors' variance x{lst['ratio']:.3f} (unseen data), mean {lst['mean']:+.4f}"
                                 + (f", per-move mean max {lst['bias_max']:.4f} ({lst['bias_z']:.1f} s.e., {lst['bias_moves']} moves)"
                                    if "bias_z" in lst else "") if "ratio" in lst
@@ -1682,7 +1930,8 @@ def main() -> None:
             if v2.exit_decay:
                 v2.exit_scale = max(0.0, 1.0 - (it - it0 - 1) / v2.exit_decay)
             adv, keep, thr, cap, adv_scale = cap_and_filter(adv, eligible, args.adv_cap_quantile, args.filter_quantile, args.filter_min,
-                                                            args.adv_rescale)
+                                                            args.adv_rescale, adv_norm=args.adv_norm, adv_z_clip=args.adv_z_clip,
+                                                            adv_target_rms=args.adv_target_rms)
             chunks = make_chunks_gpu(b["valid"], b["first"], args.chunk)
             chunks = chunks[torch.randperm(len(chunks), device=device)]
             # a gradient step: --accum batches of chunks_per_step chunks (their gradients added; memory of one batch)
@@ -1693,8 +1942,10 @@ def main() -> None:
             padded = torch.full((n_batches * chunks_per_step, args.chunk, 2), -1, dtype=torch.long, device=device)
             padded[: len(chunks)] = chunks
             n_dec = int(b["valid"].sum())
-            lr, magnet = lr_schedule(state["seen"], group * args.chunk, args.start_iteration)
-            magnet *= args.magnet_scale
+            lr, magnet = lr_schedule(state["seen"], group * args.chunk, args.start_iteration, schedule=args.lr_schedule,
+                                     lr_max=args.lr_max, lr_min=args.lr_min, lr_warmup_iters=args.lr_warmup_iters,
+                                     lr_total_decisions=args.lr_total_decisions, iteration=it)
+            magnet *= args.magnet_scale * state.get("magnet_mult", 1.0)
             warm = it <= args.value_warmup
             lr *= state["lr_mult"] * args.lr_scale
             if args.lr_cooldown:  # (a linear cooldown over the run's last lr_cooldown iterations, to lr_cooldown_floor)
@@ -1792,6 +2043,14 @@ def main() -> None:
                 state["lr_mult"] = max(0.05, state["lr_mult"] / 1.5)
             elif kl_iter < 0.5 * args.target_kl:
                 state["lr_mult"] = min(1.0, state["lr_mult"] * 1.5)
+            if not warm and args.target_entropy > 0 and steps > 0:
+                ent_iter = sums["entropy"] / steps
+                if ent_iter < 0.85 * args.target_entropy:
+                    state["magnet_mult"] = min(20.0, state.get("magnet_mult", 1.0) * 1.15)
+                elif ent_iter > 1.15 * args.target_entropy:
+                    state["magnet_mult"] = max(0.05, state.get("magnet_mult", 1.0) / 1.15)
+            if pool is not None and args.pool_every > 0 and it % args.pool_every == 0:
+                pool.add(it, ema)
             state["iteration"] = it
             state["seen"] += n_dec
             s1 = collector.stats()
@@ -1801,8 +2060,8 @@ def main() -> None:
             mem = torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0.0
             v2_note = ""
             if aux_sums or v2.dice_k or v2.look_frac or v2.exit_frac:
-                parts_ = [f"{k} {aux_sums[k]:.4f}" for k in ("oppact", "oppact_acc", "belief", "critic", "look", "cumulant", "exit_kl",
-                                                             "exit_rkl", "exit_epg", "exit_value") if k in aux_sums]
+                parts_ = [f"{k} {aux_sums[k]:.4f}" for k in ("oppact", "oppact_acc", "belief", "critic", "look", "cumulant", "ref_kl",
+                                                             "exit_kl", "exit_rkl", "exit_epg", "exit_value") if k in aux_sums]
                 if v2.exit_frac > 0:
                     tch = collector.teacher
                     ns = tch.searched - exit0[0]
@@ -1821,18 +2080,27 @@ def main() -> None:
                 if aux_warm:
                     parts_.append("aux warm-up")
                 v2_note = " | v2: " + ", ".join(parts_)
+            opp_note = ""
+            if pool is not None and pool_entry is not None:
+                pg = collector.frozen_games - fz0[0]
+                ps = collector.frozen_score - fz0[1]
+                opp_note = (f" | pool(snap_{pool_entry['iter']}, n={len(pool.entries)}): {ps:.0f}/{pg} "
+                            f"({ps / max(pg, 1):.1%}, ema {pool_entry['wr']:.1%})")
+            elif collector.frozen is not None:
+                opp_note = (f" | vs the frozen opponent: {collector.frozen_score - fz0[1]:.0f} of {collector.frozen_games - fz0[0]} games "
+                            f"({(collector.frozen_score - fz0[1]) / max(collector.frozen_games - fz0[0], 1):.1%})")
+            mag_note = f" (x{state['magnet_mult']:.2f})" if args.target_entropy > 0 else ""
             log(out, f"iter {it}{' (value warm-up)' if warm else ''} decisions {n_dec:,} (kept {int(keep.sum()):,}, |A| >= {thr:.4f}{f', capped at {cap:.4f}' if cap < float('inf') else ''}{f' x{adv_scale:.3f}' if adv_scale != 1.0 else ''}) games {games} P1 {p1:.3f} | "
                      f"loss {sums['loss'] / max(steps, 1):.4f} value CE {sums['value_ce'] / max(steps, 1):.4f} entropy {sums['entropy'] / max(steps, 1):.3f} clip {sums['clip_frac'] / max(steps, 1):.3f} "
-                     f"KL(step) {sums['kl_behavior'] / max(steps, 1):.4f} KL(iter) {kl_iter:.4f} | lr {lr:.2e} (x{state['lr_mult']:.2f}) magnet {magnet:.4f} "
+                     f"KL(step) {sums['kl_behavior'] / max(steps, 1):.4f} KL(iter) {kl_iter:.4f} | lr {lr:.2e} (x{state['lr_mult']:.2f}) "
+                     f"magnet {magnet:.4f}{mag_note} "
                      f"steps {steps}{f' (skipped {skipped}: not finite)' if skipped else ''} | act {t_act:.1f}s train {t_train:.1f}s "
                      f"other {t_end - t0 - t_act - t_train:.1f}s ({n_dec / (t_end - t0):,.0f} decisions/s) mem {mem:.1f} GiB"
                      + gpu.report(((t0, t0 + t_act, "act"), (t1, t1 + t_train, "train"), (t0, t_end, "iteration")))
                          + (f" | rows with non-finite outputs so far {bad_n}" if bad_n else "")
                          + (f" | decisions over {EVENT_CAP} events so far {trunc_n} (the latest {EVENT_CAP} read)"
                             if trunc_n else "")
-                         + (f" | engine errors so far {s1['engine_errors']}" if s1["engine_errors"] else "") + v2_note + luck_note
-                         + (f" | vs the frozen opponent: {collector.frozen_score - fz0[1]:.0f} of {collector.frozen_games - fz0[0]} games "
-                            f"({(collector.frozen_score - fz0[1]) / max(collector.frozen_games - fz0[0], 1):.1%})" if collector.frozen is not None else ""))
+                         + (f" | engine errors so far {s1['engine_errors']}" if s1["engine_errors"] else "") + v2_note + luck_note + opp_note)
             # (a full checkpoint is ~16 bytes a parameter: written every --save-minutes, not every iteration)
             if time.time() - last_save >= 60 * args.save_minutes or state["iteration"] >= args.iterations:
                 save_latest()

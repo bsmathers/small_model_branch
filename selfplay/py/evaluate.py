@@ -117,10 +117,10 @@ class Ablated:
             o = dict(o)
             o["events"] = torch.zeros_like(o["events"])
             o["n_events"] = torch.zeros_like(o["n_events"])
-        if self.nodmg:  # (the damage matrix zeroed: floats after the 175 board floats)
+        if self.nodmg:  # (the damage matrix zeroed: 288 floats after the 175 board floats)
             o = dict(o)
             o["floats"] = o["floats"].clone()
-            o["floats"][:, 175:] = 0
+            o["floats"][:, 175:175 + 288] = 0
         if self.nomem:
             h = torch.zeros_like(h)
         return self.player(o, rows, h, amp)

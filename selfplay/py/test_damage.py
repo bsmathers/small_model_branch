@@ -16,7 +16,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import evaluate as ev  # noqa: E402
 import train_selfplay as ts  # noqa: E402
-from model import BOARD_FLOATS, Config, SelfPlayModel  # noqa: E402
+from model import BOARD_FLOATS, DAMAGE_FLOATS, EXTRA_FLOATS, Config, SelfPlayModel  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -30,12 +30,12 @@ def main():
     dev = torch.device("cpu")
     base = ev.load_selfplay(MODEL, dev)
     envs = ts.make_envs(128, 6, 9, TABLES, TEAMS, lanes=1)
-    assert envs[0].FLOATS == BOARD_FLOATS + 288, envs[0].FLOATS
+    assert envs[0].FLOATS == BOARD_FLOATS + DAMAGE_FLOATS + EXTRA_FLOATS, envs[0].FLOATS
     col = ts.Collector(envs, dev, base.cfg.d, 60, cfg=base.cfg)
     b = col.run(base, False, torch.Generator().manual_seed(0))
     T, R = b["valid"].shape
     ids, fl = b["ids"].long(), b["floats"].float()
-    D = fl[..., BOARD_FLOATS:].view(T, R, 6, 6, 8)
+    D = fl[..., BOARD_FLOATS:BOARD_FLOATS + DAMAGE_FLOATS].view(T, R, 6, 6, 8)
     own_hp = fl[..., 0:60].view(T, R, 6, 10)[..., 0]
     opp_f = fl[..., 60:102].view(T, R, 6, 7)
     # 1. the formula: Showdown's gen1 getDamage on 6,000 random cases (showdown_damage.js; species, moves, DVs and stat

@@ -27,10 +27,19 @@ import torch
 import torch.nn as nn
 
 from luck_diagnostics import EVENTS, event_counts
+from model import board_quantities
 
 SWITCH = 0  # (the move embedding's index for "a switch / no move": move ids start at 1)
 N_OUT = 2 * len(EVENTS)
-__all__ = ["N_OUT", "event_counts", "Expect", "LuckCorrector", "decisions", "value_features"]
+HP_OUT = 4  # (v4 --luck-hp: own HP lost, opp HP lost, own faints, opp faints)
+N_OUT_HP = N_OUT + HP_OUT
+__all__ = ["N_OUT", "HP_OUT", "N_OUT_HP", "event_counts", "hp_state", "Expect", "LuckCorrector", "decisions", "value_features"]
+
+
+def hp_state(ids: torch.Tensor, floats: torch.Tensor) -> torch.Tensor:
+    """[..., 4] public [own_hp, opp_hp, own_alive, opp_alive] (quantized through fp16 to match buffer storage)."""
+    q = board_quantities(ids, floats.half().float())
+    return q[..., [0, 3, 1, 4]]
 
 
 class Expect(nn.Module):
@@ -67,7 +76,7 @@ def value_features(model, b: dict, amp: bool, rows_per_pass: int = 8192) -> torc
     return feat
 
 
-def decisions(b: dict, feat: torch.Tensor, event_cap: int) -> dict:
+def decisions(b: dict, feat: torch.Tensor, event_cap: int, include_hp: bool = False) -> dict:
     """The decisions the correction applies to: the player decides again at the very next step of the same game (not
     truncated: at most event_cap events), and at least one re-run did too. Their indices, ctx, x and xbar."""
     valid = b["valid"]
@@ -84,17 +93,23 @@ def decisions(b: dict, feat: torch.Tensor, event_cap: int) -> dict:
         return torch.where(valid[t, r] & (slot < 4), mv, torch.full_like(mv, SWITCH))
 
     ov = valid[t_i, o_i]
+    x = event_counts(b["events"][t_i + 1, r_i], b["n_events"][t_i + 1, r_i])
+    if include_hp:
+        q0 = hp_state(b["ids"][t_i, r_i], b["floats"][t_i, r_i])
+        q1 = hp_state(b["ids"][t_i + 1, r_i], b["floats"][t_i + 1, r_i])
+        x = torch.cat([x, q0 - q1], dim=-1)
     return {"t": t_i, "r": r_i,
             "ctx": {"f_own": feat[t_i, r_i], "f_opp": feat[t_i, o_i] * ov[:, None], "opp_valid": ov,
                     "m_own": move_of(t_i, r_i), "m_opp": move_of(t_i, o_i)},
-            "x": event_counts(b["events"][t_i + 1, r_i], b["n_events"][t_i + 1, r_i]),
+            "x": x,
             "xbar": b["luck_xbar"][t_i, r_i].float()}
 
 
 class LuckCorrector:
     def __init__(self, d: int, n_moves: int, device, epochs: float = 1.0, batch: int = 1024, lr: float = 3e-4, warmup: int = 10,
-                 seed: int = 0):
-        self.g = Expect(d, n_moves).to(device)
+                 seed: int = 0, n_out: int = N_OUT):
+        self.n_out = n_out
+        self.g = Expect(d, n_moves, n_out=n_out).to(device)
         self.opt = torch.optim.Adam(self.g.parameters(), lr=lr)
         # (epochs: passes over each iteration's data; ~1: every decision is seen once, fresh, so g cannot overfit its noise)
         self.epochs, self.batch, self.warmup = epochs, batch, warmup
@@ -113,7 +128,7 @@ class LuckCorrector:
     def _coef(self, ctx: dict, n: int) -> torch.Tensor:
         self.g.eval()
         out = torch.cat([self.g({k: v[j:j + 65536] for k, v in ctx.items()}) for j in range(0, n, 65536)]) if n else \
-            torch.zeros(0, N_OUT, device=ctx["f_own"].device)
+            torch.zeros(0, self.n_out, device=ctx["f_own"].device)
         self.g.train()
         return out
 

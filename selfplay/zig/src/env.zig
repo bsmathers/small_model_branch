@@ -54,9 +54,114 @@ const LOG_BYTES = 4096;
 pub const IDS = 6 + 6 + 24 + 6 + 6 + 24 + 6;
 pub const BOARD_FLOATS = 6 * 10 + 6 * 7 + @typeInfo(@FieldType(rmodel.Input, "last")).array.len + @typeInfo(@FieldType(rmodel.Input, "field")).array.len;
 pub const DAMAGE_W = rnative.DAMAGE_W;
-pub const FLOATS = BOARD_FLOATS + DAMAGE_W;
+/// v4 public extra features: own (6 x 2: sleep elapsed, rest flag), opp (6 x 6: 4 revealed move PP fractions, sleep
+/// elapsed, rest flag), field (15: own/opp confusion, bind/thrash/bide, disable elapsed ticks; own/opp effective speed;
+/// own/opp non-Rest sleep clause, own/opp freeze clause, turn/100, own_faster speed comparison, opp_unseen_frac).
+pub const EXTRA_W = 6 * 2 + 6 * 6 + 15;
+pub const FLOATS = BOARD_FLOATS + DAMAGE_W + EXTRA_W;
 
-fn flatten(x: *const rmodel.Input, damage: *const [DAMAGE_W]f32, ids: []i16, floats: []f32) void {
+fn extraFeatures(tables: *const rnative.Tables, battle: *const Battle, k: *const know.Knowledge, el: *const Elapsed, p: usize, x: *const rmodel.Input) [EXTRA_W]f32 {
+    var out: [EXTRA_W]f32 = @splat(0);
+    const q = 1 - p;
+    const own_side = &battle.sides[p];
+    const opp_side = &battle.sides[q];
+    // own: 6 x 2 (elapsed public sleep turns / 7, rest-sleep flag)
+    for (0..6) |slot| {
+        const sp_id = x.own_species[slot];
+        if (sp_id == 0) continue;
+        for (0..6) |m| {
+            const mon = &own_side.pokemon[m];
+            if (mon.species == .None or tables.species_id[@intFromEnum(mon.species)] != sp_id) continue;
+            if (pkmn.gen1.Status.is(mon.status, .SLP)) {
+                out[slot * 2] = @min(1.0, @as(f32, @floatFromInt(el.sleep[p][m])) / 7.0);
+                out[slot * 2 + 1] = if (pkmn.gen1.Status.is(mon.status, .EXT)) 1.0 else 0.0;
+            }
+            break;
+        }
+    }
+    // opp: 6 x 6 (4 revealed move remaining PP fractions from public knowledge.used, sleep elapsed / 7, rest flag)
+    for (0..6) |slot| {
+        const sp_id = x.opp_species[slot];
+        if (sp_id == 0) continue;
+        for (0..6) |m| {
+            if (!k.seen[q][m]) continue;
+            const mon = &opp_side.pokemon[m];
+            if (mon.species == .None or tables.species_id[@intFromEnum(mon.species)] != sp_id) continue;
+            for (0..4) |j| {
+                const mv_id = x.opp_moves[slot][j];
+                if (mv_id == 0) continue;
+                for (k.moves[q][m], k.used[q][m]) |km, used| {
+                    if (km == .None or tables.move_id[@intFromEnum(km)] != mv_id) continue;
+                    const mx: u16 = @min(@as(u16, pkmn.gen1.Move.pp(km)) / 5 * 8, 61);
+                    const rem: u16 = mx -| used;
+                    out[12 + slot * 6 + j] = if (mx > 0) @as(f32, @floatFromInt(rem)) / @as(f32, @floatFromInt(mx)) else 0.0;
+                    break;
+                }
+            }
+            if (pkmn.gen1.Status.is(mon.status, .SLP)) {
+                out[12 + slot * 6 + 4] = @min(1.0, @as(f32, @floatFromInt(el.sleep[q][m])) / 7.0);
+                out[12 + slot * 6 + 5] = if (pkmn.gen1.Status.is(mon.status, .EXT)) 1.0 else 0.0;
+            }
+            break;
+        }
+    }
+    // field: 15 (own/opp confusion, bind/thrash/bide, disable elapsed ticks; own/opp public effective speeds;
+    // own/opp Sleep Clause & Freeze Clause active flags; turn/100; active speed order; opp unseen fraction)
+    const own_v = own_side.active.volatiles;
+    const opp_v = opp_side.active.volatiles;
+    out[48] = if (own_v.Confusion) @min(1.0, @as(f32, @floatFromInt(el.confusion[p])) / 4.0) else 0.0;
+    out[49] = if (opp_v.Confusion) @min(1.0, @as(f32, @floatFromInt(el.confusion[q])) / 4.0) else 0.0;
+    out[50] = if (own_v.Binding or own_v.Thrashing or own_v.Bide) @min(1.0, @as(f32, @floatFromInt(el.attacks[p])) / 4.0) else 0.0;
+    out[51] = if (opp_v.Binding or opp_v.Thrashing or opp_v.Bide) @min(1.0, @as(f32, @floatFromInt(el.attacks[q])) / 4.0) else 0.0;
+    out[52] = if (own_v.disable_move != 0) @min(1.0, @as(f32, @floatFromInt(el.disable[p])) / 8.0) else 0.0;
+    out[53] = if (opp_v.disable_move != 0) @min(1.0, @as(f32, @floatFromInt(el.disable[q])) / 8.0) else 0.0;
+    var own_spe: u16 = 0;
+    var opp_spe: u16 = 0;
+    if (own_side.order[0] > 0) {
+        own_spe = own_side.active.stats.spe;
+        out[54] = @as(f32, @floatFromInt(own_spe)) / 500.0;
+    }
+    if (opp_side.order[0] > 0) {
+        const opp_act = &opp_side.pokemon[opp_side.order[0] - 1];
+        const opp_sp = if (opp_side.active.species != .None) opp_side.active.species else opp_act.species;
+        if (opp_sp != .None) {
+            const std_mon = pkmn.gen1.helpers.Pokemon.init(.{ .species = opp_sp, .moves = &.{.Splash}, .level = opp_act.level });
+            var spe = boostedStat(std_mon.stats.spe, opp_side.active.boosts.spe);
+            if (pkmn.gen1.Status.is(opp_act.status, .PAR)) spe = @max(1, spe / 4);
+            opp_spe = spe;
+            out[55] = @as(f32, @floatFromInt(spe)) / 500.0;
+        }
+    }
+    var own_slp = false;
+    var own_frz = false;
+    for (0..6) |m| {
+        const mon = &own_side.pokemon[m];
+        if (mon.species == .None or mon.hp == 0) continue;
+        if (pkmn.gen1.Status.is(mon.status, .SLP) and !pkmn.gen1.Status.is(mon.status, .EXT)) own_slp = true;
+        if (pkmn.gen1.Status.is(mon.status, .FRZ)) own_frz = true;
+    }
+    var opp_slp = false;
+    var opp_frz = false;
+    var opp_seen_n: u8 = 0;
+    for (0..6) |m| {
+        if (!k.seen[q][m]) continue;
+        opp_seen_n += 1;
+        const mon = &opp_side.pokemon[m];
+        if (mon.species == .None or mon.hp == 0) continue;
+        if (pkmn.gen1.Status.is(mon.status, .SLP) and !pkmn.gen1.Status.is(mon.status, .EXT)) opp_slp = true;
+        if (pkmn.gen1.Status.is(mon.status, .FRZ)) opp_frz = true;
+    }
+    out[56] = if (own_slp) 1.0 else 0.0;
+    out[57] = if (opp_slp) 1.0 else 0.0;
+    out[58] = if (own_frz) 1.0 else 0.0;
+    out[59] = if (opp_frz) 1.0 else 0.0;
+    out[60] = @min(1.0, @as(f32, @floatFromInt(battle.turn)) / 100.0);
+    out[61] = if (own_spe == 0 or opp_spe == 0) 0.0 else if (own_spe > opp_spe) 1.0 else if (own_spe == opp_spe) 0.5 else 0.0;
+    out[62] = @as(f32, @floatFromInt(6 -| opp_seen_n)) / 6.0;
+    return out;
+}
+
+fn flatten(x: *const rmodel.Input, damage: *const [DAMAGE_W]f32, extra: *const [EXTRA_W]f32, ids: []i16, floats: []f32) void {
     var i: usize = 0;
     for (x.own_species) |v| put(ids, &i, v);
     for (x.own_status) |v| put(ids, &i, v);
@@ -85,6 +190,7 @@ fn flatten(x: *const rmodel.Input, damage: *const [DAMAGE_W]f32, ids: []i16, flo
     }
     std.debug.assert(j == BOARD_FLOATS);
     @memcpy(floats[BOARD_FLOATS..][0..DAMAGE_W], damage);
+    @memcpy(floats[BOARD_FLOATS + DAMAGE_W ..][0..EXTRA_W], extra);
 }
 
 fn put(ids: []i16, i: *usize, v: u32) void {
@@ -188,6 +294,8 @@ pub const Env = struct {
     by_species: [][]pkmn.gen1.helpers.Pokemon = &.{},
     /// determinize samples whole pool teams first (pkrl_set_team_det; off: Pokemon by Pokemon only)
     team_det: bool = false,
+    /// search trees' stored game states (pkrl_tree_*): node ids are the caller's
+    tree: []Game = &.{},
 };
 
 var last_error: [256:0]u8 = @splat(0);
@@ -273,6 +381,7 @@ pub export fn pkrl_set_paired(env: *Env, on: u32) void {
 }
 
 pub export fn pkrl_destroy(env: *Env) void {
+    if (env.tree.len > 0) env.allocator.free(env.tree);
     env.allocator.free(env.starts);
     env.allocator.free(env.games);
     env.allocator.destroy(env);
@@ -521,7 +630,8 @@ fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [
     bufs.forced[r] = @intFromBool(pl.forced);
     bufs.first[r] = @intFromBool(pl.first);
     pl.first = false;
-    flatten(&input, &damage, bufs.ids[r * IDS ..][0..IDS], bufs.floats[r * FLOATS ..][0..FLOATS]);
+    const extra = extraFeatures(env.tables, &game.battle, &game.knowledge, &game.elapsed, p, &input);
+    flatten(&input, &damage, &extra, bufs.ids[r * IDS ..][0..IDS], bufs.floats[r * FLOATS ..][0..FLOATS]);
     const ev = bufs.events[r * MAX_EVENTS * events.FIELDS ..][0 .. MAX_EVENTS * events.FIELDS];
     @memset(ev, 0);
     for (pl.pending[0..pl.n_pending], 0..) |row, k| @memcpy(ev[k * events.FIELDS ..][0..events.FIELDS], &row);
@@ -917,7 +1027,8 @@ fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool) !bool {
         bufs.forced[i] = @intFromBool(pl.forced);
         bufs.first[i] = 0;
         bufs.n_events[i] = 0;
-        flatten(&input, &damage, bufs.ids[i * IDS ..][0..IDS], bufs.floats[i * FLOATS ..][0..FLOATS]);
+        const extra = extraFeatures(env.tables, &game.battle, &game.knowledge, &game.elapsed, q, &input);
+        flatten(&input, &damage, &extra, bufs.ids[i * IDS ..][0..IDS], bufs.floats[i * FLOATS ..][0..FLOATS]);
     }
     return true;
 }
@@ -1058,6 +1169,166 @@ fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8
     try observePlayer(job, &game, p, last, sent, i);
 }
 
+// ---------------------------------------------------------------- search trees: stored game states, stepped in batches
+
+/// The bytes of one stored node (a full game copy: battle, both players' observation state, knowledge, tick counts).
+pub export fn pkrl_tree_node_bytes() u64 {
+    return @sizeOf(Game);
+}
+
+/// Room for `capacity` stored nodes (any earlier store is freed); node ids are 0 .. capacity - 1, chosen by the caller.
+pub export fn pkrl_tree_reserve(env: *Env, capacity: u32) i32 {
+    if (env.tree.len > 0) env.allocator.free(env.tree);
+    env.tree = &.{};
+    env.tree = env.allocator.alloc(Game, capacity) catch {
+        fail("pkrl_tree_reserve: out of memory for {d} nodes", .{capacity});
+        return -1;
+    };
+    return 0;
+}
+
+const TreeJob = struct {
+    job: Job,
+    root: bool,
+    ids: [*]const u32, // (roots: the new node; steps: the child)
+    games: [*]const u32 = undefined, // (roots)
+    det_seeds: [*]const u64 = undefined,
+    det_for: [*]const u8 = undefined,
+    parents: [*]const u32 = undefined, // (steps)
+    a1: [*]const u8 = undefined,
+    a2: [*]const u8 = undefined,
+    seeds: [*]const u64 = undefined,
+};
+
+/// Roots: node ids[i] = a copy of game games[i], determinized from player det_for[i]'s view with det_seeds[i] (0: the
+/// true state, for checks): what that player cannot know about its opponent, and both sides' hidden durations, sampled
+/// (determinize). Rows 2i (P1) and 2i + 1 (P2): each player's board observation of the copy at its decision, valid 0
+/// without one (no log events: the caller has the real ones, public to both).
+pub export fn pkrl_tree_root(env: *Env, n: u32, ids: [*]const u32, games: [*]const u32, det_seeds: [*]const u64, det_for: [*]const u8, bufs: *const Buffers) i32 {
+    return treeAll(env, n, .{ .job = undefined, .root = true, .ids = ids, .games = games, .det_seeds = det_seeds, .det_for = det_for }, bufs);
+}
+
+/// Steps: node children[i] = node parents[i] after one update with P1 playing slot a1[i] and P2 slot a2[i] (a forced or
+/// absent decision plays its only option) under dice seeds[i] (0: the node's own RNG). Rows 2i / 2i + 1: each player's
+/// next observation with its log events (valid 0 without a decision); ended[i], outcome[i] (P1's side: 1, -1, 0; 2: an
+/// engine error, scored as a tie). Children must be distinct from every parent of the same call.
+pub export fn pkrl_tree_step(env: *Env, n: u32, parents: [*]const u32, children: [*]const u32, a1: [*]const u8, a2: [*]const u8, seeds: [*]const u64, bufs: *const Buffers) i32 {
+    return treeAll(env, n, .{ .job = undefined, .root = false, .ids = children, .parents = parents, .a1 = a1, .a2 = a2, .seeds = seeds }, bufs);
+}
+
+fn treeAll(env: *Env, n: u32, proto: TreeJob, bufs: *const Buffers) i32 {
+    const t = @max(1, @min(env.threads, n));
+    var jobs: [64]TreeJob = undefined;
+    const used = @min(t, jobs.len);
+    for (0..used) |k| {
+        jobs[k] = proto;
+        jobs[k].job = .{ .env = env, .actions = null, .bufs = bufs, .lo = n * k / used, .hi = n * (k + 1) / used };
+    }
+    var spawned: [64]?std.Thread = @splat(null);
+    for (1..used) |k| spawned[k] = std.Thread.spawn(.{}, treeWork, .{&jobs[k]}) catch null;
+    for (1..used) |k| if (spawned[k] == null) treeWork(&jobs[k]);
+    treeWork(&jobs[0]);
+    for (1..used) |k| if (spawned[k]) |th| th.join();
+    var code: i32 = 0;
+    for (jobs[0..used]) |*j| if (j.job.err) |e| {
+        fail("pkrl_tree: {s}", .{@errorName(e)});
+        code = -1;
+    };
+    return code;
+}
+
+fn treeWork(tj: *TreeJob) void {
+    const env = tj.job.env;
+    for (tj.job.lo..tj.job.hi) |i| {
+        const bad = tj.ids[i] >= env.tree.len or (if (tj.root) tj.games[i] >= env.games.len or tj.det_for[i] > 1 else tj.parents[i] >= env.tree.len);
+        if (bad) {
+            tj.job.err = error.BadTreeJob;
+            return;
+        }
+        (if (tj.root) treeRoot(tj, i) else treeStep(tj, i)) catch |e| {
+            tj.job.err = e;
+            return;
+        };
+    }
+}
+
+fn treeRoot(tj: *TreeJob, i: usize) !void {
+    const env = tj.job.env;
+    const bufs = tj.job.bufs;
+    var game = env.games[tj.games[i]];
+    if (tj.det_seeds[i] != 0) {
+        var dr = std.Random.DefaultPrng.init(tj.det_seeds[i]);
+        var fb: u32 = 0;
+        determinize(env, &game, tj.det_for[i], dr.random(), &fb);
+    }
+    bufs.ended[i] = 0;
+    bufs.outcome[i] = 0;
+    for (0..2) |q| {
+        const r = 2 * i + q;
+        bufs.valid[r] = 0;
+        bufs.forced[r] = 0;
+        bufs.first[r] = 0;
+        bufs.n_events[r] = 0;
+        _ = try observeOnly(&tj.job, &game, q, r, true);
+    }
+    env.tree[tj.ids[i]] = game;
+}
+
+fn treeStep(tj: *TreeJob, i: usize) !void {
+    const env = tj.job.env;
+    const bufs = tj.job.bufs;
+    var game = env.tree[tj.parents[i]];
+    bufs.ended[i] = 0;
+    bufs.outcome[i] = 0;
+    for (0..2) |q| {
+        const r = 2 * i + q;
+        bufs.valid[r] = 0;
+        bufs.forced[r] = 0;
+        bufs.first[r] = 0;
+        bufs.n_events[r] = 0;
+    }
+    var c: [2]pkmn.Choice = undefined;
+    for (0..2) |q| {
+        const pl = &game.players[q];
+        c[q] = if (pl.n_choices > 0) pl.choices[0] else .{};
+        if (pl.row and !pl.forced) {
+            const a = if (q == 0) tj.a1[i] else tj.a2[i];
+            const idx = if (a < SLOTS) pl.slot_choice[a] else NONE;
+            if (idx != NONE) c[q] = pl.choices[idx] else for (pl.slot_choice) |sc| if (sc != NONE) {
+                c[q] = pl.choices[sc];
+                break;
+            };
+        }
+    }
+    if (tj.seeds[i] != 0) game.battle.rng = @TypeOf(game.battle.rng).init(tj.seeds[i]);
+    const before = game.battle;
+    var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
+    var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
+    const result = game.battle.update(c[0], c[1], &options) catch {
+        bufs.ended[i] = 1;
+        bufs.outcome[i] = 2;
+        env.tree[tj.ids[i]] = game;
+        return;
+    };
+    game.result = result;
+    game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
+    readLog(&tj.job, &game, writer.buffer[0..writer.pos]);
+    if (result.type != .None or game.battle.turn > env.max_turns) {
+        bufs.ended[i] = 1;
+        bufs.outcome[i] = switch (result.type) {
+            .Win => 1,
+            .Lose => -1,
+            else => 0,
+        };
+        env.tree[tj.ids[i]] = game;
+        return;
+    }
+    const last = [2]rnative.Act{ rnative.actOf(&before, &game.battle, 0, c[0]), rnative.actOf(&before, &game.battle, 1, c[1]) };
+    const sent = [2]rnative.Option{ rnative.optionOf(&before, 0, c[0]), rnative.optionOf(&before, 1, c[1]) };
+    for (0..2) |q| try observePlayer(&tj.job, &game, q, last, sent, 2 * i + q);
+    env.tree[tj.ids[i]] = game;
+}
+
 // ---------------------------------------------------------------- the damage formula, for tests
 
 /// rnative.gen1Damage for n cases (tests: against Showdown's gen1 getDamage). Case k: specs[24k ..] = attacker species,
@@ -1163,5 +1434,8 @@ pub fn hiddenInfoCheck(env: *Env, g: usize, p: usize, r: std.Random, control: bo
     if (da != db or a.snap.n_legal != b.snap.n_legal) return false;
     if (!std.mem.eql(u8, std.mem.asBytes(&xa), std.mem.asBytes(&xb))) return false;
     if (!std.mem.eql(u8, std.mem.asBytes(&ma), std.mem.asBytes(&mb))) return false;
+    const ea = extraFeatures(env.tables, &game.battle, &k, &game.elapsed, p, &xa);
+    const eb = extraFeatures(env.tables, &altered, &k, &game.elapsed, p, &xb);
+    if (!std.mem.eql(u8, std.mem.asBytes(&ea), std.mem.asBytes(&eb))) return false;
     return std.mem.eql(u8, std.mem.sliceAsBytes(sa[0..a.snap.n_legal]), std.mem.sliceAsBytes(sb[0..b.snap.n_legal]));
 }

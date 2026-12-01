@@ -34,7 +34,7 @@ REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import evaluate as evalmod  # noqa: E402
 import train_selfplay as ts  # noqa: E402
-from model import BOARD_FLOATS, split_floats, split_ids  # noqa: E402
+from model import BOARD_FLOATS, DAMAGE_FLOATS, split_floats, split_ids  # noqa: E402
 
 
 def outcome_labels(b: dict) -> torch.Tensor:
@@ -189,7 +189,7 @@ def damage_use(model, data: list, device, say, limit: int) -> None:
                     continue
                 ids, fl = b["ids"][t][m], b["floats"][t][m].float()
                 fl0 = fl.clone()
-                fl0[:, BOARD_FLOATS:] = 0
+                fl0[:, BOARD_FLOATS:BOARD_FLOATS + DAMAGE_FLOATS] = 0
                 rest = (b["events"][t][m], b["n_events"][t][m], b["legal"][t][m], b["h"][t][m].float())
                 with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
                     o1 = model.step(ids, fl, *rest, features=True)
@@ -205,7 +205,7 @@ def damage_use(model, data: list, device, say, limit: int) -> None:
                 tok_n += float(t0.norm(dim=-1).sum())
                 X.append(o0[3][:, 2:14].float().flatten(1).cpu())
                 Xb.append(fl[:, :BOARD_FLOATS].cpu())
-                Y.append(fl[:, BOARD_FLOATS:].cpu())
+                Y.append(fl[:, BOARD_FLOATS:BOARD_FLOATS + DAMAGE_FLOATS].cpu())
                 n += int(m.sum())
     say(f"  zeroing the matrix on {n:,} decisions: policy KL {kl / n:.5f} nats per decision, |change in P(win) - P(loss)| "
         f"{dv / n:.4f}, the Pokemon tokens move by {tok_d / max(tok_n, 1e-9):.2%} of their size")
