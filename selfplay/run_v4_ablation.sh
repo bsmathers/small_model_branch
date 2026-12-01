@@ -54,9 +54,9 @@ run_arm() {
 for arm in $ARMS; do
   case "$arm" in
     control)   run_arm control   --accum "$ACCUM" --filter-quantile 0.5 ;;
-    norm_f50)  run_arm norm_f50  --accum "$ACCUM" --adv-norm --adv-z-clip 4.0 --adv-target-rms 0.25 --filter-quantile 0.5 ;;
-    norm_f25)  run_arm norm_f25  --accum "$ACCUM" --adv-norm --adv-z-clip 4.0 --adv-target-rms 0.25 --filter-quantile 0.25 ;;
-    norm_f00)  run_arm norm_f00  --accum "$ACCUM" --adv-norm --adv-z-clip 4.0 --adv-target-rms 0.25 --filter-quantile 0.0 ;;
+    norm_f50)  run_arm norm_f50  --accum "$ACCUM" --adv-norm --adv-z-clip 4.0 --adv-target-rms 0.10 --filter-quantile 0.5 ;;
+    norm_f25)  run_arm norm_f25  --accum "$ACCUM" --adv-norm --adv-z-clip 4.0 --adv-target-rms 0.10 --filter-quantile 0.25 ;;
+    norm_f00)  run_arm norm_f00  --accum "$ACCUM" --adv-norm --adv-z-clip 4.0 --adv-target-rms 0.10 --filter-quantile 0.0 ;;
     luck_hp)   run_arm luck_hp   --accum "$ACCUM" --filter-quantile 0.5 --luck-hp ;;
     pool_rnad) run_arm pool_rnad --accum "$ACCUM" --filter-quantile 0.5 --pool-frac 0.2 --pool-size 16 --pool-every 100 --ref-kl 0.02 --ref-every 250 --target-entropy 0.38 ;;
     big_batch) run_arm big_batch --accum "$((ACCUM * 2))" --filter-quantile 0.5 ;;

@@ -160,9 +160,9 @@ def test_adv_norm_and_cosine_lr():
     elig = torch.ones_like(raw, dtype=torch.bool)
     for fq in (0.0, 0.25, 0.5):
         a, keep, thr, _, _ = ts.cap_and_filter(raw, elig, cap_quantile=0.95, filter_quantile=fq, filter_min=0.01,
-                                               adv_norm=True, adv_z_clip=4.0, adv_target_rms=0.25)
+                                               adv_norm=True, adv_z_clip=4.0, adv_target_rms=0.10)
         rms = float((a[keep] ** 2).mean().sqrt())
-        assert abs(rms - 0.25) < 1e-4, f"fq={fq}: RMS={rms}"
+        assert abs(rms - 0.10) < 1e-4, f"fq={fq}: RMS={rms}"
         if fq == 0.0:
             assert int(keep.sum()) == int(elig.sum()) and thr == 0.0
 
@@ -264,7 +264,7 @@ def test_end_to_end_cli_smoke():
             "--threads", "2", "--lanes", "1", "--compile", "off", "--device", "cpu",
             "--value-warmup", "0", "--value-all", "--value-weight", "2.0", "--belief-weight", "0.05",
             "--luck", "--luck-hp", "--luck-k", "2", "--luck-warmup", "1",
-            "--adv-cap-quantile", "0.95", "--adv-norm", "--adv-z-clip", "4.0", "--adv-target-rms", "0.25", "--filter-quantile", "0.25",
+            "--adv-cap-quantile", "0.95", "--adv-norm", "--adv-z-clip", "4.0", "--adv-target-rms", "0.10", "--filter-quantile", "0.25",
             "--lr-schedule", "cosine", "--lr-max", "5e-5", "--lr-min", "3e-6", "--lr-warmup-iters", "2", "--lr-total-decisions", "1e6",
             "--weight-decay", "1e-4",
             "--ref-kl", "0.02", "--ref-every", "1",

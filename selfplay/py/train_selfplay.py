@@ -768,7 +768,7 @@ def set_cumulant_targets(b: dict, boot: dict, models: tuple) -> dict:
 
 
 def cap_and_filter(adv: torch.Tensor, eligible: torch.Tensor, cap_quantile: float, filter_quantile: float, filter_min: float,
-                   rescale: str = "none", adv_norm: bool = False, adv_z_clip: float = 4.0, adv_target_rms: float = 0.25):
+                   rescale: str = "none", adv_norm: bool = False, adv_z_clip: float = 4.0, adv_target_rms: float = 0.10):
     """Winsorizes/standardizes the advantages and selects the decisions to train on.
     cap_quantile < 1: each |A| is capped at that quantile of the eligible decisions' |A| (sign kept).
     adv_norm (v4): standardizes eligible advantages to zero mean / unit std, clamps to [-adv_z_clip, adv_z_clip],
@@ -1521,7 +1521,7 @@ def main() -> None:
     ap.add_argument("--adv-norm", action="store_true",
                     help="v4: standardize eligible advantages (zero mean, unit std), clamp to +-adv-z-clip, filter, and rescale kept RMS to --adv-target-rms")
     ap.add_argument("--adv-z-clip", type=float, default=4.0, help="v4 --adv-norm: z-score clip (0: no clip)")
-    ap.add_argument("--adv-target-rms", type=float, default=0.25, help="v4 --adv-norm: target RMS of kept advantages (keeps magnet/KL balance invariant)")
+    ap.add_argument("--adv-target-rms", type=float, default=0.10, help="v4 --adv-norm: target RMS of kept advantages (matches raw ~0.10 RMS; keeps magnet/KL balance invariant)")
     ap.add_argument("--lr-schedule", choices=("ataraxos", "cosine"), default="ataraxos", help="v4: learning rate schedule")
     ap.add_argument("--lr-max", type=float, default=5e-5, help="v4 --lr-schedule cosine: peak LR at 24576 decisions/step")
     ap.add_argument("--lr-min", type=float, default=3e-6, help="v4 --lr-schedule cosine: floor LR at --lr-total-decisions")
@@ -2037,11 +2037,13 @@ def main() -> None:
                 sample = chunks[: min(len(chunks), max(64, chunks_per_step // 4))]
                 _, st_after, _ = chunk_loss(model, b, sample, adv, tgt, eligible, args, 0.0, amp, step=train_step)
             kl_iter = float(st_after["kl_behavior"])
+            kl_step = sums["kl_behavior"] / max(steps, 1)
+            kl_ctrl = max(kl_iter, 0.5 * kl_step)  # also damp --overlap 1-step-delay KL(step) spikes
             if warm:
                 pass
-            elif kl_iter > 2 * args.target_kl:
+            elif kl_ctrl > 2 * args.target_kl:
                 state["lr_mult"] = max(0.05, state["lr_mult"] / 1.5)
-            elif kl_iter < 0.5 * args.target_kl:
+            elif kl_ctrl < 0.5 * args.target_kl:
                 state["lr_mult"] = min(1.0, state["lr_mult"] * 1.5)
             if not warm and args.target_entropy > 0 and steps > 0:
                 ent_iter = sums["entropy"] / steps

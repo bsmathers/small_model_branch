@@ -97,7 +97,7 @@ say "stage 0 done: $(cat "$OUT/distill/gate_passed.json")"
 
 # 1. long v4 RL run using ablation-optimized parameters
 EXTRA_RL_ARGS=""
-[ "$USE_ADV_NORM" = "1" ] && EXTRA_RL_ARGS="$EXTRA_RL_ARGS --adv-norm --adv-z-clip 4.0 --adv-target-rms 0.25"
+[ "$USE_ADV_NORM" = "1" ] && EXTRA_RL_ARGS="$EXTRA_RL_ARGS --adv-norm --adv-z-clip 4.0 --adv-target-rms 0.10"
 [ "$USE_LUCK_HP" = "1" ] && EXTRA_RL_ARGS="$EXTRA_RL_ARGS --luck-hp"
 
 say "stage 1: v4 RL from $OUT/distill/best.pt -> $OUT/rl"
