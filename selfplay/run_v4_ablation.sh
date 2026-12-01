@@ -14,14 +14,17 @@ TEAMS_A=${TEAMS_A:-selfplay/teams/superpool/gen1ou}
 TEAMS_B=${TEAMS_B:-selfplay/data/teams/hl_05_26/gen1ou}
 SHARE_A=${SHARE_A:-0.85}
 ARMS=${ARMS:-"control norm_f50 norm_f25 norm_f00 luck_hp pool_rnad big_batch"}
-PYTHON=${PYTHON:-python}; LOG=${LOG:-$OUT/ablation.log}
+PYTHON=${PYTHON:-$(command -v python || command -v python3)}; LOG=${LOG:-$OUT/ablation.log}
+DEPS_DIR=${DEPS_DIR:-$OUT/deps}
 
 mkdir -p "$OUT"
 [ -z "${BG:-}" ] && { BG=1 nohup "$0" "$@" >> "$LOG" 2>&1 & echo "started; follow: tail -f $LOG"; exit; }
 set -uo pipefail
 cd "$(dirname "$0")/.."
+export PYTHONPATH="$PWD:${PYTHONPATH:-}"
 say() { echo "$(date '+%F %T') $*"; }
 [ -f "$BASE" ] || { say "no base model at $BASE (set BASE=...)"; exit 1; }
+DEPS_DIR="$DEPS_DIR" PYTHON="$PYTHON" ./selfplay/bootstrap.sh || { say "bootstrap failed"; exit 1; }
 
 COMMON="--init $BASE --iterations $ITERS --games $GAMES --turns $TURNS --chunk $CHUNK
   --batch-chunks $BATCH_CHUNKS --start-iteration 513 --value-warmup 0
