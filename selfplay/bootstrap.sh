@@ -55,16 +55,20 @@ then
   "$PYTHON" -m pip install --quiet $PIP_EXTRA --upgrade torch --index-url https://download.pytorch.org/whl/cu128
 fi
 
-# 3. Lightweight Python packages required by selfplay & table generation
+# 3. Lightweight Python packages required by selfplay, table generation & metamon/__init__.py
 MISSING_PY=$("$PYTHON" - <<'PY'
 import importlib.util
-need = [p for p in ("numpy", "huggingface_hub", "orjson") if importlib.util.find_spec(p) is None]
+need = [p for p in ("numpy", "huggingface_hub", "orjson", "termcolor") if importlib.util.find_spec(p) is None]
 print(" ".join(need))
 PY
 )
 if [ -n "$MISSING_PY" ]; then
   say "installing Python packages: $MISSING_PY"
   "$PYTHON" -m pip install --quiet $PIP_EXTRA $MISSING_PY
+fi
+if ! "$PYTHON" -c "import importlib.metadata; importlib.metadata.version('poke-env')" 2>/dev/null; then
+  say "installing poke-env (required by metamon package metadata)"
+  "$PYTHON" -m pip install --quiet $PIP_EXTRA --no-deps "git+https://github.com/UT-Austin-RPL/poke-env.git"
 fi
 
 # 4. Zig 0.16.0 + pkmn/engine + libpkrl.{so,dylib} + hl_05_26 teams + tables (all idempotent)
