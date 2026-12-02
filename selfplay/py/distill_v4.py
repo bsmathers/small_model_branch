@@ -28,7 +28,8 @@ import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import evaluate as evalmod  # noqa: E402
-from model import Config, EVENT_CAP, SelfPlayModel, count_parameters, trim_events  # noqa: E402
+from model import Config, EVENT_CAP, SelfPlayModel, count_parameters, katago_step_loss, katago_targets, trim_events  # noqa: E402
+from muon import MuonAdamW, set_optimizer_lr, split_muon_param_groups  # noqa: E402
 from train_selfplay import NEG, available_cpus, log, make_chunks_gpu, make_envs  # noqa: E402
 
 
@@ -62,7 +63,9 @@ class DistillCollector:
         self.need_priv = need_priv
         e0 = self.envs[0]
         self.rows = [(sum(e.rows for e in self.envs[:i]), sum(e.rows for e in self.envs[:i + 1])) for i in range(len(self.envs))]
+        self.gm = [(r0 // 2, r1 // 2) for r0, r1 in self.rows]
         R = self.rows[-1][1]
+        G = R // 2
         self.R = R
         self.obs = [e.reset() for e in self.envs]
         self.h_t = torch.zeros(R, d_teacher, device=device)
@@ -77,10 +80,14 @@ class DistillCollector:
             "valid": torch.zeros(T, R, dtype=torch.bool, device=device),
             "forced": torch.zeros(T, R, dtype=torch.bool, device=device),
             "first": torch.zeros(T, R, dtype=torch.bool, device=device),
+            "ended": torch.zeros(T, G, dtype=torch.bool, device=device),
+            "outcome": torch.zeros(T, G, dtype=torch.int8, device=device),
             "h_s": torch.zeros(T, R, d_student, dtype=torch.float16, device=device),
             "t_logp": torch.zeros(T, R, e0.SLOTS, dtype=torch.float32, device=device),
             "t_probs": torch.zeros(T, R, 3, dtype=torch.float16, device=device),
         }
+        self._ended = torch.zeros(T, G, dtype=torch.bool)
+        self._outcome = torch.zeros(T, G, dtype=torch.int8)
         if need_priv:
             self.buf["priv_ids"] = torch.zeros(T, R, e0.PRIV_IDS, dtype=torch.int16, device=device)
             self.buf["priv_floats"] = torch.zeros(T, R, e0.PRIV_FLOATS, dtype=torch.float16, device=device)
@@ -134,6 +141,9 @@ class DistillCollector:
                 act_p = torch.softmax(act_logits, -1)
                 action = torch.multinomial(act_p, 1, generator=gen).squeeze(-1)
                 env.step(action.to(torch.uint8).cpu())
+                g0, g1 = self.gm[i]
+                self._ended[t, g0:g1] = self.obs[i]["ended"].bool()
+                self._outcome[t, g0:g1] = self.obs[i]["outcome"]
                 b["ids"][t, r0:r1] = o["ids"]
                 b["floats"][t, r0:r1] = o["floats"].half()
                 b["events"][t, r0:r1] = o["events"]
@@ -150,11 +160,14 @@ class DistillCollector:
                     b["priv_floats"][t, r0:r1] = o["priv_floats"].half()
                 self.h_t[r0:r1] = torch.where(valid[:, None], ht_new, ht_prev)
                 self.h_s[r0:r1] = torch.where(valid[:, None], hs_new, hs_prev)
+        b["ended"].copy_(self._ended)
+        b["outcome"].copy_(self._outcome)
         return b
 
 
 def distill_chunk_loss(student: SelfPlayModel, b: dict, idx: torch.Tensor, amp: bool,
-                       value_weight: float = 1.0, belief_weight: float = 0.0):
+                       value_weight: float = 1.0, belief_weight: float = 0.0,
+                       katago_weight: float = 0.0, kt: dict | None = None):
     """One batch of chunks [B, L, 2] -> (loss, stats dict)."""
     B, L, _ = idx.shape
     t, r = idx[..., 0], idx[..., 1]
@@ -171,13 +184,20 @@ def distill_chunk_loss(student: SelfPlayModel, b: dict, idx: torch.Tensor, amp: 
     t_logp = b["t_logp"][tt, rr].float()
     t_probs = b["t_probs"][tt, rr].float()
     use_bel = belief_weight > 0 and hasattr(student, "belief_species")
+    use_kt = katago_weight > 0 and kt is not None and hasattr(student, "katago_own")
+    need_feat = use_bel or use_kt
     if use_bel:
         bel_sp, bel_mv, bel_slot = belief_targets(ids, b["priv_ids"][tt, rr], b["priv_floats"][tt, rr], student.cfg)
+    if use_kt:
+        kt_b = {k: v[tt, rr] for k, v in kt.items()}
+        kt_b["kt_ok"] = kt_b["kt_ok"] & real
     pol_sum = torch.zeros((), device=h.device)
     n_pol = torch.zeros((), device=h.device)
     val_sum = torch.zeros((), device=h.device)
     n_val = torch.zeros((), device=h.device)
     bel_sum = torch.zeros((), device=h.device)
+    kt_sum = torch.zeros((), device=h.device)
+    kt_n = torch.zeros((), device=h.device)
     for k in range(L):
         m = real[:, k]
         sel = m & ~forced[:, k]
@@ -185,7 +205,7 @@ def distill_chunk_loss(student: SelfPlayModel, b: dict, idx: torch.Tensor, amp: 
         leg_k = legal_u8[:, k].clone()
         leg_k[~m, 0] = 1
         with torch.autocast(h.device.type, dtype=torch.bfloat16, enabled=amp):
-            out = student.step(ids[:, k], floats[:, k].float(), events[:, k], n_events[:, k], leg_k, h, features=use_bel)
+            out = student.step(ids[:, k], floats[:, k].float(), events[:, k], n_events[:, k], leg_k, h, features=need_feat)
         logits, value, h_new = out[0], out[1], out[2]
         h = torch.where(m[:, None], h_new.float(), h)
         legal = legal_u8[:, k] > 0
@@ -197,15 +217,20 @@ def distill_chunk_loss(student: SelfPlayModel, b: dict, idx: torch.Tensor, amp: 
         vce = -(t_probs[:, k] * torch.log_softmax(value.float(), -1)).sum(-1)
         val_sum = val_sum + (vce * m.float()).sum()
         n_val = n_val + m.float().sum()
-        if use_bel:
+        if need_feat:
             x = out[3].float()
-            fm = m.float()
-            ls = student.belief_species(x[:, 0]).float()
-            lm = student.belief_moves(x[:, 8:14]).float()
-            bs = F.binary_cross_entropy_with_logits(ls, bel_sp[:, k], reduction="none").mean(-1) * fm
-            slot = bel_slot[:, k].float()
-            bm = (F.binary_cross_entropy_with_logits(lm, bel_mv[:, k], reduction="none").mean(-1) * slot).sum(-1) / slot.sum(-1).clamp_min(1) * fm
-            bel_sum = bel_sum + (bs + bm).sum()
+            if use_bel:
+                fm = m.float()
+                ls = student.belief_species(x[:, 0]).float()
+                lm = student.belief_moves(x[:, 8:14]).float()
+                bs = F.binary_cross_entropy_with_logits(ls, bel_sp[:, k], reduction="none").mean(-1) * fm
+                slot = bel_slot[:, k].float()
+                bm = (F.binary_cross_entropy_with_logits(lm, bel_mv[:, k], reduction="none").mean(-1) * slot).sum(-1) / slot.sum(-1).clamp_min(1) * fm
+                bel_sum = bel_sum + (bs + bm).sum()
+            if use_kt:
+                ks, kn = katago_step_loss(student, x, {key: val[:, k] for key, val in kt_b.items()})
+                kt_sum = kt_sum + ks
+                kt_n = kt_n + kn
     pol_loss = pol_sum / n_pol.clamp_min(1)
     val_loss = val_sum / n_val.clamp_min(1)
     loss = pol_loss + value_weight * val_loss
@@ -214,6 +239,10 @@ def distill_chunk_loss(student: SelfPlayModel, b: dict, idx: torch.Tensor, amp: 
         bel_loss = bel_sum / n_val.clamp_min(1)
         loss = loss + belief_weight * bel_loss
         stats["belief"] = bel_loss.detach()
+    if use_kt:
+        kt_loss = kt_sum / kt_n.clamp_min(1)
+        loss = loss + katago_weight * kt_loss
+        stats["katago"] = kt_loss.detach()
     return loss, stats
 
 
@@ -222,6 +251,7 @@ def main() -> None:
     ap.add_argument("out")
     root = Path(__file__).resolve().parents[2]
     ap.add_argument("--teacher", required=True, help="teacher SelfPlayModel checkpoint (e.g. soup_second_half.pt)")
+    ap.add_argument("--init-student", default="", help="optional warm-start student checkpoint (strict=False; new heads init fresh)")
     ap.add_argument("--tables", default=str(root / "selfplay" / "data" / "tables"))
     ap.add_argument("--teams-a", default=str(root / "selfplay" / "teams" / "superpool" / "gen1ou"))
     ap.add_argument("--teams-b", default=str(root / "selfplay" / "data" / "teams" / "hl_05_26" / "gen1ou"))
@@ -245,12 +275,19 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--lr-min", type=float, default=3e-5)
     ap.add_argument("--warmup-iters", type=int, default=15)
+    ap.add_argument("--optimizer", choices=("muon", "adamw"), default="muon",
+                    help="optimizer for distillation: muon (Muon+AdamW hybrid, default) or adamw")
+    ap.add_argument("--muon-lr-ratio", type=float, default=1.5,
+                    help="Muon LR multiplier relative to AdamW LR (with Moonlight RMS scaling)")
+    ap.add_argument("--muon-momentum", type=float, default=0.95)
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--value-weight", type=float, default=1.0)
     ap.add_argument("--value-trunk-scale", type=float, default=0.25,
                     help="share of value-loss gradient reaching the shared trunk during distillation (0.25 matches 1.3M/v1 recipe)")
     ap.add_argument("--belief-weight", type=float, default=0.1)
+    ap.add_argument("--katago-weight", type=float, default=0.15,
+                    help="KataGo end-of-game ownership & HP/alive margin auxiliary loss weight (0: off)")
     ap.add_argument("--dagger-prob", type=float, default=0.5, help="student-rollout probability after warmup")
     ap.add_argument("--dagger-start", type=int, default=30, help="iteration to begin DAgger student rollouts")
     ap.add_argument("--teacher-temp", type=float, default=1.0)
@@ -282,6 +319,8 @@ def main() -> None:
     ck = torch.load(latest, map_location=device, weights_only=False) if latest.exists() else None
     if ck is not None:
         cfg = Config(**ck["cfg"])
+        if args.katago_weight > 0 and not cfg.katago_heads:
+            cfg.katago_heads = True
     else:
         cfg = Config(
             d=args.width, layers=args.layers, ff=args.ff, emb=args.emb,
@@ -291,19 +330,34 @@ def main() -> None:
             new_value_head=not args.no_new_value_head,
             value_layers=args.value_layers,
             belief_heads=args.belief_weight > 0,
+            katago_heads=args.katago_weight > 0,
         )
     student = SelfPlayModel(cfg).to(device)
     student.reset_v4_inputs()
     student.value_trunk_scale = args.value_trunk_scale
+    if ck is None and args.init_student:
+        ick = torch.load(args.init_student, map_location=device, weights_only=False)
+        src = ick.get("ema") or ick["model"]
+        missing, unexpected = student.load_state_dict(src, strict=False)
+        log(out, f"warm-started student from {args.init_student} (new keys: {len(missing)}, ignored: {len(unexpected)})")
     ema = SelfPlayModel(cfg).to(device)
     ema.load_state_dict(student.state_dict())
     ema.eval().requires_grad_(False)
-    opt = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    if args.optimizer == "muon":
+        opt = MuonAdamW(split_muon_param_groups(
+            student, lr=args.lr, weight_decay=args.weight_decay,
+            muon_lr_ratio=args.muon_lr_ratio, muon_momentum=args.muon_momentum,
+        ))
+    else:
+        opt = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     state = {"iteration": 0, "seen": 0, "best_score": -1.0, "gate_hits": 0}
     if ck is not None:
-        student.load_state_dict(ck["model"])
-        ema.load_state_dict(ck["ema"])
-        opt.load_state_dict(ck["opt"])
+        student.load_state_dict(ck["model"], strict=False)
+        ema.load_state_dict(ck["ema"], strict=False)
+        try:
+            opt.load_state_dict(ck["opt"])
+        except Exception as e:  # noqa: BLE001
+            log(out, f"starting fresh optimizer state on resume ({type(e).__name__}: {str(e)[:120]})")
         state = ck["state"]
         log(out, f"resumed distillation at iter {state['iteration']} ({state['seen']:,} decisions)")
 
@@ -313,7 +367,8 @@ def main() -> None:
     gen = torch.Generator(device=device).manual_seed(args.seed + 13)
     s_params, e_params = list(student.parameters()), list(ema.parameters())
     log(out, f"distill_v4: student {count_parameters(student):,} params (d={cfg.d} L={cfg.layers} emb={cfg.emb} "
-             f"dmg={cfg.damage_matrix} extra={cfg.extra_features} gate={cfg.gated_memory} new_v={cfg.new_value_head} bel={cfg.belief_heads}) "
+             f"dmg={cfg.damage_matrix} extra={cfg.extra_features} gate={cfg.gated_memory} new_v={cfg.new_value_head} "
+             f"bel={cfg.belief_heads} katago={cfg.katago_heads}) opt={args.optimizer} "
              f"<- teacher {args.teacher} ({count_parameters(teacher):,} params); {args.games}x{args.turns} on {device}")
 
     def save_latest():
@@ -340,20 +395,21 @@ def main() -> None:
             t_act = time.time() - t0
             chunks = make_chunks_gpu(b["valid"], b["first"], args.chunk)
             chunks = chunks[torch.randperm(len(chunks), device=device)]
+            kt = katago_targets(b["ids"], b["floats"], b["valid"], b["first"], b["ended"], b["outcome"]) if (args.katago_weight > 0 and hasattr(student, "katago_own")) else None
             prog = min(1.0, it / max(args.iterations, 1))
             lr = args.lr_min + 0.5 * (args.lr - args.lr_min) * (1.0 + math.cos(math.pi * prog))
             if args.warmup_iters > 0 and it <= args.warmup_iters:
                 lr *= 0.1 + 0.9 * (it / args.warmup_iters)
-            for g in opt.param_groups:
-                g["lr"] = lr
+            set_optimizer_lr(opt, lr)
             student.train()
             t1 = time.time()
-            kl_sum = vce_sum = bel_sum = 0.0
+            kl_sum = vce_sum = bel_sum = kt_sum = 0.0
             n_steps = 0
             for j in range(0, len(chunks), args.batch_chunks):
                 idx = chunks[j:j + args.batch_chunks]
                 opt.zero_grad(set_to_none=True)
-                loss, st = distill_chunk_loss(student, b, idx, amp, value_weight=args.value_weight, belief_weight=args.belief_weight)
+                loss, st = distill_chunk_loss(student, b, idx, amp, value_weight=args.value_weight,
+                                              belief_weight=args.belief_weight, katago_weight=args.katago_weight, kt=kt)
                 loss.backward()
                 gn = torch.nn.utils.clip_grad_norm_(student.parameters(), args.grad_clip)
                 if bool(torch.isfinite(gn)) and bool(torch.isfinite(loss.detach())):
@@ -363,14 +419,16 @@ def main() -> None:
                     kl_sum += float(st["pol_kl"])
                     vce_sum += float(st["val_ce"])
                     bel_sum += float(st.get("belief", 0.0))
+                    kt_sum += float(st.get("katago", 0.0))
                     n_steps += 1
             t_tr = time.time() - t1
             n_dec = int(b["valid"].sum())
             state["iteration"] = it
             state["seen"] += n_dec
             bel_note = f" belief {bel_sum / max(n_steps, 1):.4f}" if args.belief_weight > 0 else ""
+            kt_note = f" katago {kt_sum / max(n_steps, 1):.4f}" if kt is not None else ""
             log(out, f"iter {it}/{args.iterations} seen {state['seen']:,} | pol_kl {kl_sum / max(n_steps, 1):.4f} "
-                     f"val_ce {vce_sum / max(n_steps, 1):.4f}{bel_note} | lr {lr:.2e} dagger {dag:.2f} "
+                     f"val_ce {vce_sum / max(n_steps, 1):.4f}{bel_note}{kt_note} | lr {lr:.2e} dagger {dag:.2f} "
                      f"steps {n_steps} | act {t_act:.1f}s train {t_tr:.1f}s")
             if it % 10 == 0 or it == args.iterations:
                 save_latest()

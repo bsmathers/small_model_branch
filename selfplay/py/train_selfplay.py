@@ -47,7 +47,9 @@ import torch.nn.functional as F
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from teacher import FullWidthTeacher, GumbelTeacher, Particles
 import luck as luckmod  # noqa: E402
-from model import CUM_GAMMAS, CUM_NAMES, EVENT_CAP, Config, SelfPlayModel, board_quantities, count_parameters, trim_events  # noqa: E402
+from model import (CUM_GAMMAS, CUM_NAMES, EVENT_CAP, Config, SelfPlayModel, board_quantities, count_parameters,  # noqa: E402
+                   katago_step_loss, katago_targets, trim_events)
+from muon import MuonAdamW, set_optimizer_lr, split_muon_param_groups  # noqa: E402
 from pkrl import Env  # noqa: E402
 import evaluate as evalmod  # noqa: E402
 from cpus import available_cpus  # noqa: E402
@@ -617,6 +619,7 @@ class V2Options:
     luck_k: int = 0  # (the luck correction's re-runs of each turn with fresh dice; 0: off)
     luck_hp: bool = False  # (v4: include HP-lost and faint deltas alongside event counts in AIVAT luck correction)
     ref_kl: float = 0.0  # (v4 R-NaD: KL(pi || pi_ref) coefficient toward a periodically updated moving reference EMA)
+    katago_weight: float = 0.0  # (v4 KataGo end-of-game ownership & HP/alive margin auxiliary loss weight; 0: off)
     exit_teacher: str = "gumbel"  # (gumbel: GumbelTeacher; fullwidth: FullWidthTeacher, every own move's Q, unbiased)
     exit_worlds: int = 4
     exit_chance: int = 4
@@ -631,7 +634,7 @@ class V2Options:
         x = self.exit_frac > 0
         return tuple(n for n, on in (("oppact", self.oppact_weight > 0), ("belief", self.belief_weight > 0), ("critic", self.critic),
                                      ("look", self.look_frac > 0), ("cumulant", self.cumulant_weight > 0),
-                                     ("ref_kl", self.ref_kl > 0),
+                                     ("ref_kl", self.ref_kl > 0), ("katago", self.katago_weight > 0),
                                      ("exit_kl", x and self.exit_kl > 0), ("exit_rkl", x and self.exit_rkl > 0),
                                      ("exit_epg", x and self.exit_epg > 0), ("exit_value", x and self.exit_value > 0)) if on)
 
@@ -955,6 +958,10 @@ def decision_terms(model, h, ids, floats, events, n_events, legal_u8, m, first, 
             kl_r = (p * (logp - aux["ref_logp"])).masked_fill(~legal, 0).sum(-1)
             extra["ref_kl"] = (kl_r * fsel).sum()
             extra["ref_kl_n"] = fsel.sum()
+        if "katago" in heads:  # v4 KataGo: per-Pokemon end-of-game ownership & final HP/alive margins
+            ks, kn = katago_step_loss(model, x, aux)
+            extra["katago"] = ks
+            extra["katago_n"] = kn
     return (h, (term * fsel).sum(), fsel.sum(), (vt * fv).sum(), fv.sum(), clip_c, (kl_b.detach() * fsel).sum(),
             (-neg_ent.detach() * fsel).sum(), extra)
 
@@ -1040,6 +1047,13 @@ def aux_inputs(b: dict, tt: torch.Tensor, rr: torch.Tensor, real: torch.Tensor, 
         aux["q_ok"] = b["q_ok"][tt, rr] & real
     if "ref_kl" in heads:
         aux["ref_logp"] = b["ref_logp"][tt, rr].float()
+    if "katago" in heads:
+        aux["kt_own"] = b["kt_own"][tt, rr]
+        aux["kt_own_m"] = b["kt_own_m"][tt, rr]
+        aux["kt_opp"] = b["kt_opp"][tt, rr]
+        aux["kt_opp_m"] = b["kt_opp_m"][tt, rr]
+        aux["kt_margin"] = b["kt_margin"][tt, rr]
+        aux["kt_ok"] = b["kt_ok"][tt, rr] & real
     if any(hd.startswith("exit_") for hd in heads):
         aux["exit_t"] = b["exit_t"][tt, rr].float()
         aux["exit_q"] = b["exit_q"][tt, rr].float()
@@ -1086,6 +1100,7 @@ def chunk_loss(model, b: dict, idx: torch.Tensor, adv: torch.Tensor, tgt: torch.
     heads = tuple(hd for hd in v2.heads() if (hd != "critic" or hasattr(model, "critic")) and (hd != "look" or "q" in b)
                   and (hd != "oppact" or hasattr(model, "oppact")) and (hd != "belief" or hasattr(model, "belief_species"))
                   and (hd != "cumulant" or hasattr(model, "cumulant")) and (hd != "ref_kl" or "ref_logp" in b)
+                  and (hd != "katago" or ("kt_ok" in b and hasattr(model, "katago_own")))
                   and (not hd.startswith("exit_") or "exit_t" in b))
     B, L, _ = idx.shape
     t, r = idx[..., 0], idx[..., 1]
@@ -1121,10 +1136,11 @@ def chunk_loss(model, b: dict, idx: torch.Tensor, adv: torch.Tensor, tgt: torch.
     stats = {"clip_frac": clip_sum.detach() / d, "kl_behavior": kl_sum.detach() / d, "entropy": ent_sum.detach() / d, "n": n_pol + n_val,
              "value_ce": val_sum.detach() / n_val.clamp_min(1)}
     weights = {"oppact": v2.oppact_weight, "belief": v2.belief_weight, "critic": v2.critic_weight, "look": v2.look_weight,
-               "cumulant": v2.cumulant_weight, "ref_kl": v2.ref_kl * policy_weight, "exit_value": v2.exit_value}
+               "cumulant": v2.cumulant_weight, "ref_kl": v2.ref_kl * policy_weight, "katago": v2.katago_weight,
+               "exit_value": v2.exit_value}
     for key in ("exit_kl", "exit_rkl", "exit_epg"):
         weights[key] = getattr(v2, key) * v2.exit_lambda.get(key, 1.0) * v2.exit_scale
-    for key in ("oppact", "belief", "critic", "look", "cumulant", "ref_kl", "exit_kl", "exit_rkl", "exit_epg", "exit_value"):
+    for key in ("oppact", "belief", "critic", "look", "cumulant", "ref_kl", "katago", "exit_kl", "exit_rkl", "exit_epg", "exit_value"):
         if key in extra:
             mean = extra[key] / extra[key + "_n"].clamp_min(1)
             loss = loss + weights[key] * mean
@@ -1286,19 +1302,27 @@ def load_optimizer(opt, saved: dict, params: list) -> bool:
     """The optimizer state of a checkpoint. This optimizer keeps its own implementation settings (fused, foreach,
     weight_decay...: the checkpoint may come from a run with others); when the model has gained the v2/v4 heads (registered
     after every v1 module), the saved state covers its first parameters, which keep their moments, and the new heads start
-    fresh. Returns False if param group layout changed (e.g. switching Adam <-> AdamW), leaving optimizer moments fresh."""
+    fresh. Returns False if param group layout or optimizer type changed (e.g. AdamW <-> Muon), leaving moments fresh."""
     own = opt.state_dict()
     if len(own["param_groups"]) != len(saved["param_groups"]):
         return False
+    for g_own, g_saved in zip(own["param_groups"], saved["param_groups"]):
+        if bool(g_own.get("use_muon", False)) != bool(g_saved.get("use_muon", False)):
+            return False
     n_saved = sum(len(g["params"]) for g in saved["param_groups"])
     if n_saved > len(params):
-        raise SystemExit(f"the checkpoint's optimizer covers {n_saved} parameters, this model has {len(params)}")
+        return False
     for i, st in saved["state"].items():
         i = int(i)
+        if i >= len(params):
+            return False
         if "exp_avg" in st and st["exp_avg"].shape != params[i].shape:
-            raise SystemExit(f"the checkpoint's optimizer state does not line up with parameter {i}")
+            return False
+        if "momentum_buffer" in st and st["momentum_buffer"].shape != params[i].shape:
+            return False
         own["state"][i] = st
-    keep = ("params", "fused", "foreach", "capturable", "differentiable", "maximize", "weight_decay", "decoupled_weight_decay")
+    keep = ("params", "fused", "foreach", "capturable", "differentiable", "maximize", "weight_decay", "decoupled_weight_decay",
+            "use_muon", "split_qkv", "lr_ratio", "momentum", "ns_steps", "nesterov")
     for g_own, g_saved in zip(own["param_groups"], saved["param_groups"]):
         for k, v in g_saved.items():
             if k not in keep:
@@ -1434,6 +1458,11 @@ def main() -> None:
     ap.add_argument("--compile", choices=("auto", "on", "off"), default="auto", help="torch.compile the network's steps, checked against "
                                                                                     "eager on the first iteration (auto: on CUDA)")
     ap.add_argument("--fused-adam", choices=("auto", "on", "off"), default="auto", help="auto: on CUDA")
+    ap.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw",
+                    help="v4: optimizer (adamw: Adam/AdamW, default; muon: Muon+AdamW hybrid on 2D hidden trunk weights)")
+    ap.add_argument("--muon-lr-ratio", type=float, default=1.0,
+                    help="v4 --optimizer muon: Muon LR multiplier relative to AdamW LR (with Moonlight RMS scaling)")
+    ap.add_argument("--muon-momentum", type=float, default=0.95)
     ap.add_argument("--weight-decay", type=float, default=0.0,
                     help="v4: decoupled AdamW weight decay on 2D+ weights (e.g. 1e-4 to preserve plasticity; 0: plain Adam)")
     # v2 (V2_PLAN.md; all off by default: v1)
@@ -1511,6 +1540,10 @@ def main() -> None:
     ap.add_argument("--grad-clip", type=float, default=0.267)
     ap.add_argument("--kl-behavior", type=float, default=0.1)
     ap.add_argument("--value-weight", type=float, default=1.0)
+    ap.add_argument("--value-trunk-scale", type=float, default=1.0,
+                    help="v4: share of value-loss gradient reaching the shared trunk via the value token (e.g. 0.25 prevents value loss from starving policy gradients)")
+    ap.add_argument("--katago-weight", type=float, default=0.0,
+                    help="v4: KataGo end-of-game ownership & HP/alive margin auxiliary loss weight (0: off)")
     ap.add_argument("--value-all", action="store_true", help="value loss on every decision (Ataraxos: only on the kept ones)")
     ap.add_argument("--filter-quantile", type=float, default=0.5, help="keep |advantage| >= this quantile (Ataraxos 0.75)")
     ap.add_argument("--filter-min", type=float, default=0.01)
@@ -1536,6 +1569,9 @@ def main() -> None:
     ap.add_argument("--pool-switch-every", type=int, default=0,
                     help="v4 PFSP: iterations to hold each sampled pool opponent before resampling (0: auto ~64 turns)")
     ap.add_argument("--target-kl", type=float, default=0.01, help="the policy's change per iteration the adaptive learning rate aims at")
+    ap.add_argument("--lr-mult-max", type=float, default=1.0, help="v4: upper cap for adaptive lr_mult (e.g. 2.0 when large ACCUM leaves KL below target)")
+    ap.add_argument("--kl-early-stop", type=float, default=0.0,
+                    help="v4: stop remaining gradient steps in an iteration if step KL exceeds this multiple of --target-kl (0: off)")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--ema-extra", default="",
                     help="more EMAs of the weights, comma-separated decays (e.g. 0.9995,0.9999), each the plain average of "
@@ -1607,7 +1643,8 @@ def main() -> None:
                    exit_whole_teams=args.exit_whole_teams,
                    luck_k=args.luck_k if args.luck else 0,
                    luck_hp=bool(args.luck and args.luck_hp),
-                   ref_kl=args.ref_kl)
+                   ref_kl=args.ref_kl,
+                   katago_weight=args.katago_weight)
     if args.frozen_opponent and args.pool_frac > 0:
         raise SystemExit("--frozen-opponent and --pool-frac cannot both be enabled")
     latest = out / "latest.pt"
@@ -1621,14 +1658,17 @@ def main() -> None:
                     "damage_matrix": base.get("damage_matrix", False) or args.damage_matrix,
                     "extra_features": base.get("extra_features", False) or args.extra_features,
                     "gated_memory": base.get("gated_memory", False) or args.gated_memory,
+                    "katago_heads": base.get("katago_heads", False) or v2.katago_weight > 0,
                     "new_value_head": base.get("new_value_head", False) or args.new_value_head,
                     "value_layers": base.get("value_layers", args.value_layers) if base.get("new_value_head") else args.value_layers})
     args.width, args.layers, args.ff, args.emb = cfg.d, cfg.layers, cfg.ff, cfg.emb
     model = SelfPlayModel(cfg).to(device)
+    model.value_trunk_scale = args.value_trunk_scale
     if ck is None and init_ck is None and (cfg.damage_matrix or cfg.extra_features or cfg.gated_memory):
         model.reset_v4_inputs()
     head_names = ("oppact.", "belief_species.", "belief_moves.", "critic.", "cumulant.", "dmg_own_in.", "dmg_opp_in.",
-                  "extra_own_in.", "extra_opp_in.", "extra_field_in.", "mem_gate.")
+                  "extra_own_in.", "extra_opp_in.", "extra_field_in.", "mem_gate.",
+                  "katago_own.", "katago_opp.", "katago_margin.")
     if cfg.new_value_head:
         head_names = head_names + ("value_head.",)
 
@@ -1661,8 +1701,14 @@ def main() -> None:
         m_.load_state_dict(model.state_dict())
         ema_extra[d_] = m_.requires_grad_(False)
     # (fused: one kernel for every parameter, and it skips a step whose gradient is not finite on the GPU, without a host read)
-    fused = args.fused_adam == "on" or (args.fused_adam == "auto" and device.type == "cuda")
-    if args.weight_decay > 0:
+    fused = (args.optimizer != "muon") and (args.fused_adam == "on" or (args.fused_adam == "auto" and device.type == "cuda"))
+    if args.optimizer == "muon":
+        opt = MuonAdamW(split_muon_param_groups(
+            model, lr=1e-4, weight_decay=args.weight_decay,
+            muon_lr_ratio=args.muon_lr_ratio, muon_momentum=args.muon_momentum,
+        ))
+        opt_params = [p for g in opt.param_groups for p in g["params"]]
+    elif args.weight_decay > 0:
         decay_p = [p for p in model.parameters() if p.ndim >= 2]
         nodecay_p = [p for p in model.parameters() if p.ndim < 2]
         opt = torch.optim.AdamW([{"params": decay_p, "weight_decay": args.weight_decay},
@@ -1719,7 +1765,8 @@ def main() -> None:
             args.value_warmup = 0
     if v2.heads() or v2.dice_k or v2.burn_in:
         log(out, f"v2: {v2}")
-    log(out, f"model {count_parameters(model):,} parameters{' from ' + args.init if args.init else ''}; {args.games} games x {args.turns} turns "
+    log(out, f"model {count_parameters(model):,} parameters{' from ' + args.init if args.init else ''}; opt={args.optimizer} "
+             f"value_trunk_scale={model.value_trunk_scale:g}; {args.games} games x {args.turns} turns "
              f"per iteration in {len(envs)} lanes on {threads} threads; teams {envs[0].pool_sizes()}; device {device}; schedules from iteration {args.start_iteration:g}, "
              f"value warm-up {args.value_warmup} iterations")
     # evaluation opponents (built once) and the log they write to
@@ -1881,6 +1928,8 @@ def main() -> None:
                 b = collector.run(model, amp, gen)
             if pool is not None:
                 pool.update(collector.frozen_games - fz0[0], collector.frozen_score - fz0[1])
+            if v2.katago_weight > 0 and hasattr(model, "katago_own"):
+                b.update(katago_targets(b["ids"], b["floats"], b["valid"], b["first"], b["ended"], b["outcome"]))
             t_act = time.time() - t0
             bad_n, trunc_n = int(collector.bad_rows), int(collector.truncated)  # (read here: no actor is running)
             if not chunks_per_step:
@@ -1952,8 +2001,7 @@ def main() -> None:
                 lr *= max(args.lr_cooldown_floor, min(1.0, (args.iterations - it) / args.lr_cooldown))
             if warm:
                 lr *= args.warmup_lr_mult
-            for g in opt.param_groups:
-                g["lr"] = lr
+            set_optimizer_lr(opt, lr)
             model.train()
             t1 = time.time()
             zero = torch.zeros((), device=device)
@@ -1974,7 +2022,10 @@ def main() -> None:
                     log(out, f"v3: the teacher terms' lambdas (their gradient's norm = the PPO policy term's on one batch, "
                         f"{int(n_lab.sort(descending=True).values[:chunks_per_step].sum())} searched decisions): "
                         + ", ".join(f"{k} {v:.4g}" for k, v in lam.items()))
+            ran_steps = 0
+            early_stopped = False
             for s in range(n_steps):
+                ran_steps = s + 1
                 opt.zero_grad(set_to_none=True)
                 first_b = s * args.accum
                 parts = min(args.accum, n_batches - first_b)  # (the last step: only the batches that hold chunks)
@@ -2022,10 +2073,14 @@ def main() -> None:
                 for k in ("clip_frac", "kl_behavior", "entropy", "value_ce"):
                     sums[k] = sums[k] + torch.where(ok, st[k], zero)
                 sums["skipped"] = sums["skipped"] + bad.float()
+                if not warm and args.kl_early_stop > 0 and s + 1 < n_steps:
+                    if float(st["kl_behavior"]) > args.kl_early_stop * args.target_kl:
+                        early_stopped = True
+                        break
             sums = {k: float(v) for k, v in sums.items()}  # (one read of the iteration's statistics)
-            aux_sums = {k: float(v) / max(n_steps, 1) for k, v in aux_sums.items()}
+            aux_sums = {k: float(v) / max(ran_steps, 1) for k, v in aux_sums.items()}
             skipped = int(sums["skipped"])
-            steps = n_steps - skipped
+            steps = ran_steps - skipped
             t_train = time.time() - t1
             dead = dead + 1 if (steps == 0 and skipped > 0) else 0
             if dead >= 3:
@@ -2041,10 +2096,10 @@ def main() -> None:
             kl_ctrl = max(kl_iter, 0.5 * kl_step)  # also damp --overlap 1-step-delay KL(step) spikes
             if warm:
                 pass
-            elif kl_ctrl > 2 * args.target_kl:
+            elif kl_ctrl > 2 * args.target_kl or early_stopped:
                 state["lr_mult"] = max(0.05, state["lr_mult"] / 1.5)
             elif kl_ctrl < 0.5 * args.target_kl:
-                state["lr_mult"] = min(1.0, state["lr_mult"] * 1.5)
+                state["lr_mult"] = min(args.lr_mult_max, state["lr_mult"] * 1.5)
             if not warm and args.target_entropy > 0 and steps > 0:
                 ent_iter = sums["entropy"] / steps
                 if ent_iter < 0.85 * args.target_entropy:
@@ -2061,9 +2116,11 @@ def main() -> None:
             p1 = (s1["p1_wins"] - stats0["p1_wins"] + 0.5 * (s1["ties"] - stats0["ties"])) / max(games, 1)
             mem = torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0.0
             v2_note = ""
-            if aux_sums or v2.dice_k or v2.look_frac or v2.exit_frac:
+            if aux_sums or v2.dice_k or v2.look_frac or v2.exit_frac or early_stopped:
                 parts_ = [f"{k} {aux_sums[k]:.4f}" for k in ("oppact", "oppact_acc", "belief", "critic", "look", "cumulant", "ref_kl",
-                                                             "exit_kl", "exit_rkl", "exit_epg", "exit_value") if k in aux_sums]
+                                                             "katago", "exit_kl", "exit_rkl", "exit_epg", "exit_value") if k in aux_sums]
+                if early_stopped:
+                    parts_.append(f"kl-early-stop {steps}/{n_steps}")
                 if v2.exit_frac > 0:
                     tch = collector.teacher
                     ns = tch.searched - exit0[0]

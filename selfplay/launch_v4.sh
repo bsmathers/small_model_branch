@@ -17,10 +17,16 @@ ABLATION_ENV=${ABLATION_ENV:-$ABLATION_OUT/best_params.env}
 ABLATION_ITERS=${ABLATION_ITERS:-600}
 ABLATION_ARMS=${ABLATION_ARMS:-"control norm_f50 norm_f25 norm_f00 luck_hp pool_rnad big_batch"}
 WIDTH=${WIDTH:-288}; LAYERS=${LAYERS:-7}; FF=${FF:-864}; EMB=${EMB:-32}
-GATE=${GATE:-0.495}; DISTILL_ITERS=${DISTILL_ITERS:-300}
+GATE=${GATE:-0.46}; DISTILL_ITERS=${DISTILL_ITERS:-1000}
+DISTILL_OPT=${DISTILL_OPT:-muon}; DISTILL_MUON_RATIO=${DISTILL_MUON_RATIO:-1.5}
+DISTILL_KATAGO=${DISTILL_KATAGO:-0.15}; INIT_STUDENT=${INIT_STUDENT:-}
 GAMES=${GAMES:-8192}; TURNS=${TURNS:-16}; CHUNK=${CHUNK:-16}
 BATCH_CHUNKS=${BATCH_CHUNKS:-256}
+RL_OPT=${RL_OPT:-adamw}; RL_MUON_RATIO=${RL_MUON_RATIO:-1.0}
 LR_MAX=${LR_MAX:-5e-5}; LR_MIN=${LR_MIN:-3e-6}; TOTAL_DEC=${TOTAL_DEC:-30e9}
+LR_MULT_MAX=${LR_MULT_MAX:-2.0}; KL_EARLY_STOP=${KL_EARLY_STOP:-2.0}
+VALUE_TRUNK_SCALE=${VALUE_TRUNK_SCALE:-0.25}; KATAGO_WEIGHT=${KATAGO_WEIGHT:-0.12}
+ADV_TARGET_RMS=${ADV_TARGET_RMS:-0.15}
 WEIGHT_DECAY=${WEIGHT_DECAY:-1e-4}
 REF_EVERY=${REF_EVERY:-500}; POOL_SIZE=${POOL_SIZE:-16}; POOL_EVERY=${POOL_EVERY:-200}
 EVAL_GAMES=${EVAL_GAMES:-2000}; EVAL_EVERY=${EVAL_EVERY:-200}
@@ -80,13 +86,22 @@ TARGET_ENT=${TARGET_ENT:-0.38}
 ACCUM=${ACCUM:-8}
 say "stage 1 config: USE_ADV_NORM=$USE_ADV_NORM FILTER_Q=$FILTER_Q USE_LUCK_HP=$USE_LUCK_HP REF_KL=$REF_KL POOL_FRAC=$POOL_FRAC TARGET_ENT=$TARGET_ENT ACCUM=$ACCUM"
 
-# 0. online distillation into fresh v4 architecture
+# 0. online distillation into fresh (or warm-started) v4 architecture with Muon + KataGo end-state aux
 if [ ! -f "$OUT/distill/gate_passed.json" ]; then
-  say "stage 0: online distillation from $BASE into v4 (d=$WIDTH L=$LAYERS ff=$FF emb=$EMB) -> $OUT/distill"
-  $PYTHON selfplay/py/distill_v4.py "$OUT/distill" --teacher "$BASE" \
+  DISTILL_EXTRA=""
+  if [ -n "$INIT_STUDENT" ]; then
+    DISTILL_EXTRA="--init-student $INIT_STUDENT"
+    DAGGER_START=${DAGGER_START:-5}
+  else
+    DAGGER_START=${DAGGER_START:-30}
+  fi
+  say "stage 0: online distillation from $BASE into v4 (d=$WIDTH L=$LAYERS ff=$FF emb=$EMB opt=$DISTILL_OPT katago=$DISTILL_KATAGO gate=$GATE) -> $OUT/distill"
+  $PYTHON selfplay/py/distill_v4.py "$OUT/distill" --teacher "$BASE" $DISTILL_EXTRA \
     --width "$WIDTH" --layers "$LAYERS" --ff "$FF" --emb "$EMB" \
+    --optimizer "$DISTILL_OPT" --muon-lr-ratio "$DISTILL_MUON_RATIO" \
     --games 2048 --turns 32 --chunk "$CHUNK" --batch-chunks "$BATCH_CHUNKS" \
-    --iterations "$DISTILL_ITERS" --belief-weight 0.1 --dagger-prob 0.5 --dagger-start 30 \
+    --iterations "$DISTILL_ITERS" --belief-weight 0.1 --katago-weight "$DISTILL_KATAGO" \
+    --dagger-prob 0.5 --dagger-start "$DAGGER_START" \
     --eval-every 25 --eval-games "$EVAL_GAMES" --stop-score "$GATE" --stop-confirm 2 \
     --tables selfplay/data/tables --teams-a "$TEAMS_A" --teams-b "$TEAMS_B" --share-a "$SHARE_A" || exit 1
   if [ ! -f "$OUT/distill/gate_passed.json" ] && [ -f "$OUT/distill/best.pt" ]; then
@@ -95,17 +110,20 @@ if [ ! -f "$OUT/distill/gate_passed.json" ]; then
 fi
 say "stage 0 done: $(cat "$OUT/distill/gate_passed.json")"
 
-# 1. long v4 RL run using ablation-optimized parameters
+# 1. long v4 RL run using ablation-optimized parameters + trunk-scale + KataGo aux + KL early-stop
 EXTRA_RL_ARGS=""
-[ "$USE_ADV_NORM" = "1" ] && EXTRA_RL_ARGS="$EXTRA_RL_ARGS --adv-norm --adv-z-clip 4.0 --adv-target-rms 0.10"
+[ "$USE_ADV_NORM" = "1" ] && EXTRA_RL_ARGS="$EXTRA_RL_ARGS --adv-norm --adv-z-clip 4.0 --adv-target-rms $ADV_TARGET_RMS"
 [ "$USE_LUCK_HP" = "1" ] && EXTRA_RL_ARGS="$EXTRA_RL_ARGS --luck-hp"
 
-say "stage 1: v4 RL from $OUT/distill/best.pt -> $OUT/rl"
+say "stage 1: v4 RL from $OUT/distill/best.pt (opt=$RL_OPT trunk_scale=$VALUE_TRUNK_SCALE katago=$KATAGO_WEIGHT accum=$ACCUM) -> $OUT/rl"
 RL_CMD="$PYTHON selfplay/py/train_selfplay.py $OUT/rl --init $OUT/distill/best.pt
   --games $GAMES --turns $TURNS --chunk $CHUNK --batch-chunks $BATCH_CHUNKS --accum $ACCUM
-  --value-warmup 3 --value-all --value-weight 2 --belief-weight 0.05
+  --optimizer $RL_OPT --muon-lr-ratio $RL_MUON_RATIO
+  --value-warmup 3 --value-all --value-weight 2 --value-trunk-scale $VALUE_TRUNK_SCALE
+  --belief-weight 0.05 --katago-weight $KATAGO_WEIGHT
   --luck --luck-k 4 --adv-cap-quantile 0.95 --adv-rescale rms --filter-quantile $FILTER_Q
   --lr-schedule cosine --lr-max $LR_MAX --lr-min $LR_MIN --lr-warmup-iters 50 --lr-total-decisions $TOTAL_DEC
+  --lr-mult-max $LR_MULT_MAX --kl-early-stop $KL_EARLY_STOP
   --weight-decay $WEIGHT_DECAY
   --ref-kl $REF_KL --ref-every $REF_EVERY
   --pool-frac $POOL_FRAC --pool-size $POOL_SIZE --pool-every $POOL_EVERY

@@ -17,8 +17,10 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import evaluate as evalmod  # noqa: E402
 import luck as luckmod  # noqa: E402
+import muon as muonmod  # noqa: E402
 import train_selfplay as ts  # noqa: E402
-from model import BOARD_FLOATS, DAMAGE_FLOATS, EVENT_CAP, EXTRA_FLOATS, Config, SelfPlayModel  # noqa: E402
+from model import (BOARD_FLOATS, DAMAGE_FLOATS, EVENT_CAP, EXTRA_FLOATS, Config, SelfPlayModel,  # noqa: E402
+                   katago_step_loss, katago_targets)
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -234,19 +236,153 @@ def test_ref_kl_and_opponent_pool():
     print("5. R-NaD ref_kl + PFSP OpponentPool: ok")
 
 
+def test_muon_optimizer():
+    torch.manual_seed(4)
+    cfg = Config(d=64, layers=2, ff=128, emb=32, damage_matrix=True, extra_features=True,
+                 gated_memory=True, new_value_head=True, value_layers=2, belief_heads=True, katago_heads=True)
+    m = SelfPlayModel(cfg)
+    m.reset_v4_inputs()
+    # Check Newton-Schulz (Keller Jordan quintic NS5) preserves singular vectors (U^T X V is diagonal) and maps sv -> [0.65, 1.35]
+    G = torch.randn(192, 64)
+    U, _, Vt = torch.linalg.svd(G, full_matrices=False)
+    X = muonmod.zeropower_via_newtonschulz5(G, steps=5)
+    sv = torch.linalg.svdvals(X)
+    assert float(sv.min()) > 0.65 and float(sv.max()) < 1.35, f"NS5 singular values out of band: [{float(sv.min()):.3f}, {float(sv.max()):.3f}]"
+    D = U.T @ X @ Vt.T
+    off_diag = float((D - torch.diag(D.diag())).abs().max())
+    assert off_diag < 1e-4, f"NS5 singular-vector off-diagonal error too large: {off_diag}"
+
+    # Check exact parameter split: embeddings/1D/output heads -> AdamW; hidden 2D -> Muon; qkv -> split_qkv
+    groups = muonmod.split_muon_param_groups(m, lr=3e-4, weight_decay=1e-4, muon_lr_ratio=1.5)
+    muon_ids = {id(p) for g in groups if g["use_muon"] for p in g["params"]}
+    qkv_ids = {id(p) for g in groups if g.get("split_qkv") for p in g["params"]}
+    all_ids = {id(p) for g in groups for p in g["params"]}
+    assert all_ids == {id(p) for p in m.parameters() if p.requires_grad}
+    assert id(m.blocks[0].qkv.weight) in qkv_ids
+    assert id(m.blocks[0].ff1.weight) in muon_ids
+    assert id(m.species.weight) not in muon_ids
+    assert id(m.query.weight) not in muon_ids
+    assert id(m.switch_key.weight) not in muon_ids
+    assert id(m.value_head[-1].weight) not in muon_ids
+    assert id(m.katago_own[1].weight) not in muon_ids
+
+    opt = muonmod.MuonAdamW(groups)
+    muonmod.set_optimizer_lr(opt, 1e-3)
+    assert any(g["use_muon"] and abs(g["lr"] - 1.5e-3) < 1e-12 for g in opt.param_groups)
+    assert any((not g["use_muon"]) and abs(g["lr"] - 1e-3) < 1e-12 for g in opt.param_groups)
+
+    # Synthetic gradient steps + state_dict round-trip
+    w0 = m.blocks[0].ff1.weight.detach().clone()
+    for _ in range(3):
+        opt.zero_grad(set_to_none=True)
+        loss = sum((p.float() ** 2).mean() for p in m.parameters())
+        loss.backward()
+        opt.step()
+    assert not torch.allclose(w0, m.blocks[0].ff1.weight)
+    assert all(bool(torch.isfinite(p).all()) for p in m.parameters())
+    sd = opt.state_dict()
+    opt2 = muonmod.MuonAdamW(muonmod.split_muon_param_groups(m, lr=1e-3, weight_decay=1e-4, muon_lr_ratio=1.5))
+    opt2.load_state_dict(sd)
+    print(f"6. MuonAdamW hybrid optimizer (NS5 sv=[{float(sv.min()):.2f},{float(sv.max()):.2f}], off_diag={off_diag:.4f}, muon={len(muon_ids)} tensors): ok")
+
+
+def test_katago_targets_and_loss():
+    torch.manual_seed(5)
+    # 1 game (R=2 rows: P1=0, P2=1), T=4 steps:
+    # t=0,1: Game 1; P1 has species [10, 20, 30, 0, 0, 0], switches 10<->20 between t=0 and t=1!
+    # P1 wins at t=1 (ended[1,0]=True, outcome[1,0]=+1) with HP [0.5, 0.8, 0.0, 0, 0, 0] for species [20, 10, 30].
+    # t=2,3: Game 2 starts (first=True at t=2), never finishes -> kt_ok MUST be False!
+    T, R = 4, 2
+    ids = torch.zeros(T, R, 78, dtype=torch.int16)
+    floats = torch.zeros(T, R, BOARD_FLOATS + DAMAGE_FLOATS + EXTRA_FLOATS, dtype=torch.float32)
+    valid = torch.ones(T, R, dtype=torch.bool)
+    first = torch.zeros(T, R, dtype=torch.bool)
+    first[0] = True
+    first[2] = True
+    ended = torch.zeros(T, 1, dtype=torch.bool)
+    outcome = torch.zeros(T, 1, dtype=torch.int8)
+    ended[1, 0] = True
+    outcome[1, 0] = 1  # P1 wins
+
+    # t=0: P1 active=10, bench=[20,30]; P2 active=40, bench=[50]; P2 has revealed P1's species 10 & 20
+    ids[0, 0, 0:3] = torch.tensor([10, 20, 30])
+    ids[0, 1, 0:2] = torch.tensor([40, 50])
+    ids[0, 1, 36:38] = torch.tensor([10, 20])
+    ids[0, 0, 36:37] = torch.tensor([40])
+    floats[0, 0, [0, 10, 20]] = torch.tensor([1.0, 1.0, 0.4])
+    floats[0, 1, [0, 10]] = torch.tensor([1.0, 0.5])
+
+    # t=1 (final turn of game 1): P1 switched -> active=20 (hp 0.5), bench=10 (hp 0.8), 30 (fainted 0.0)
+    ids[1, 0, 0:3] = torch.tensor([20, 10, 30])
+    ids[1, 1, 0:2] = torch.tensor([40, 50])
+    ids[1, 1, 36:38] = torch.tensor([10, 20])
+    ids[1, 0, 36:37] = torch.tensor([40])
+    floats[1, 0, [0, 10, 20]] = torch.tensor([0.5, 0.8, 0.0])
+    floats[1, 1, [0, 10]] = torch.tensor([0.2, 0.0])
+
+    # t=2,3: Game 2 (unfinished)
+    ids[2:, 0, 0] = 60
+    ids[2:, 1, 0] = 70
+    floats[2:, :, 0] = 1.0
+
+    kt = katago_targets(ids, floats, valid, first, ended, outcome)
+    assert bool(kt["kt_ok"][:2].all()) and not bool(kt["kt_ok"][2:].any())
+    # At t=0, P1 slot 0 is species 10 (end hp 0.8, alive 1), slot 1 is species 20 (end hp 0.5, alive 1), slot 2 is 30 (0, 0)
+    assert torch.allclose(kt["kt_own"][0, 0, 0].float(), torch.tensor([1.0, 0.8]), atol=1e-3)
+    assert torch.allclose(kt["kt_own"][0, 0, 1].float(), torch.tensor([1.0, 0.5]), atol=1e-3)
+    assert torch.allclose(kt["kt_own"][0, 0, 2].float(), torch.tensor([0.0, 0.0]), atol=1e-3)
+    # P2 lost: all of P2's own slots have end (0, 0), and P2's revealed opp slots [10, 20] match P1's end state [(1,0.8), (1,0.5)]!
+    assert torch.allclose(kt["kt_own"][0, 1, 0:2].float(), torch.zeros(2, 2), atol=1e-3)
+    assert torch.allclose(kt["kt_opp"][0, 1, 0].float(), torch.tensor([1.0, 0.8]), atol=1e-3)
+    assert torch.allclose(kt["kt_opp"][0, 1, 1].float(), torch.tensor([1.0, 0.5]), atol=1e-3)
+    # Margin anti-symmetry: P1 won with sum HP = 1.3 and 2 alive -> (+1.3/6, +2/6); P2 -> (-1.3/6, -2/6)
+    expected_m = torch.tensor([1.3 / 6.0, 2.0 / 6.0])
+    assert torch.allclose(kt["kt_margin"][0, 0].float(), expected_m, atol=2e-3)
+    assert torch.allclose(kt["kt_margin"][0, 1].float(), -expected_m, atol=2e-3)
+
+    # Differentiability through katago_step_loss + SelfPlayModel
+    cfg = Config(d=64, layers=1, ff=128, emb=16, extra_features=True, katago_heads=True)
+    m = SelfPlayModel(cfg)
+    feat = torch.randn(R, 16, cfg.d, requires_grad=True)
+    lsum, cnt = katago_step_loss(m, feat, {k: v[0] for k, v in kt.items()})
+    assert float(cnt) == 2.0 and float(lsum) > 0.0
+    (lsum / cnt).backward()
+    assert feat.grad is not None and float(feat.grad.abs().sum()) > 0
+    for nm in ("katago_own", "katago_opp", "katago_margin"):
+        assert float(getattr(m, nm)[1].weight.grad.abs().sum()) > 0
+    print("7. KataGo end-state targets (species switch matching, margin anti-symmetry, loss/grad): ok")
+
+
 def test_end_to_end_cli_smoke():
     py = sys.executable
     with tempfile.TemporaryDirectory() as td:
+        d_pre = os.path.join(td, "distill_pre")
         d_out = os.path.join(td, "distill")
         r_out = os.path.join(td, "rl")
-        # 1) distill_v4.py (2 iterations on CPU with tiny model)
-        cmd_d = [
-            py, str(HERE / "distill_v4.py"), d_out,
+        # 1a) Warm-start source checkpoint WITHOUT katago_heads
+        cmd_pre = [
+            py, str(HERE / "distill_v4.py"), d_pre,
             "--teacher", V1_MODEL,
             "--width", "64", "--layers", "1", "--ff", "128", "--emb", "32", "--value-layers", "1",
+            "--optimizer", "adamw", "--katago-weight", "0.0",
             "--games", "16", "--turns", "8", "--chunk", "8", "--batch-chunks", "16",
-            "--threads", "2", "--lanes", "1", "--iterations", "2",
+            "--threads", "2", "--lanes", "1", "--iterations", "1",
             "--belief-weight", "0.1", "--dagger-start", "2", "--dagger-prob", "0.5",
+            "--eval-every", "0", "--device", "cpu",
+            "--tables", TABLES, "--teams-a", TEAMS[0], "--teams-b", TEAMS[1],
+        ]
+        subprocess.run(cmd_pre, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        pre_best = os.path.join(d_pre, "best.pt")
+
+        # 1b) distill_v4.py with Muon + KataGo + --init-student warm-start (2 iters on CPU)
+        cmd_d = [
+            py, str(HERE / "distill_v4.py"), d_out,
+            "--teacher", V1_MODEL, "--init-student", pre_best,
+            "--width", "64", "--layers", "1", "--ff", "128", "--emb", "32", "--value-layers", "1",
+            "--optimizer", "muon", "--muon-lr-ratio", "1.5", "--katago-weight", "0.15",
+            "--games", "16", "--turns", "16", "--chunk", "8", "--batch-chunks", "16",
+            "--threads", "2", "--lanes", "1", "--iterations", "2",
+            "--belief-weight", "0.1", "--dagger-start", "1", "--dagger-prob", "0.5",
             "--eval-every", "0", "--device", "cpu",
             "--tables", TABLES, "--teams-a", TEAMS[0], "--teams-b", TEAMS[1],
         ]
@@ -254,18 +390,22 @@ def test_end_to_end_cli_smoke():
         best_pt = os.path.join(d_out, "best.pt")
         assert os.path.exists(best_pt) and os.path.exists(os.path.join(d_out, "latest.pt"))
         loaded = evalmod.load_selfplay(best_pt, torch.device("cpu"))
-        assert loaded.cfg.extra_features and loaded.cfg.gated_memory and loaded.cfg.damage_matrix and loaded.cfg.emb == 32
+        assert (loaded.cfg.extra_features and loaded.cfg.gated_memory and loaded.cfg.damage_matrix
+                and loaded.cfg.katago_heads and loaded.cfg.emb == 32)
 
-        # 2) train_selfplay.py initialized from distill best.pt with ALL v4 flags (2 iters + resume to 3)
+        # 2) train_selfplay.py initialized from distill best.pt with ALL v4 + KataGo + trunk-scale + KL early-stop flags
         cmd_r = [
             py, str(HERE / "train_selfplay.py"), r_out,
             "--init", best_pt,
-            "--games", "16", "--turns", "8", "--chunk", "8", "--batch-chunks", "16",
+            "--games", "16", "--turns", "16", "--chunk", "8", "--batch-chunks", "16",
             "--threads", "2", "--lanes", "1", "--compile", "off", "--device", "cpu",
-            "--value-warmup", "0", "--value-all", "--value-weight", "2.0", "--belief-weight", "0.05",
+            "--optimizer", "adamw",
+            "--value-warmup", "0", "--value-all", "--value-weight", "2.0", "--value-trunk-scale", "0.25",
+            "--belief-weight", "0.05", "--katago-weight", "0.12",
             "--luck", "--luck-hp", "--luck-k", "2", "--luck-warmup", "1",
-            "--adv-cap-quantile", "0.95", "--adv-norm", "--adv-z-clip", "4.0", "--adv-target-rms", "0.10", "--filter-quantile", "0.25",
+            "--adv-cap-quantile", "0.95", "--adv-norm", "--adv-z-clip", "4.0", "--adv-target-rms", "0.15", "--filter-quantile", "0.25",
             "--lr-schedule", "cosine", "--lr-max", "5e-5", "--lr-min", "3e-6", "--lr-warmup-iters", "2", "--lr-total-decisions", "1e6",
+            "--lr-mult-max", "2.0", "--kl-early-stop", "2.0",
             "--weight-decay", "1e-4",
             "--ref-kl", "0.02", "--ref-every", "1",
             "--pool-frac", "0.25", "--pool-size", "4", "--pool-every", "1",
@@ -277,12 +417,14 @@ def test_end_to_end_cli_smoke():
         subprocess.run(cmd_r, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         ck2 = torch.load(os.path.join(r_out, "latest.pt"), map_location="cpu", weights_only=False)
         assert ck2["state"]["iteration"] == 2 and "ref" in ck2 and "pool" in ck2 and "luck" in ck2
-        # Resume to iter 3
-        cmd_r[-1] = "3"
-        subprocess.run(cmd_r, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        # Resume to iter 3 switching optimizer adamw -> muon cleanly!
+        cmd_r_muon = [("--optimizer" if x == "--optimizer" else ("muon" if i > 0 and cmd_r[i - 1] == "--optimizer" else x))
+                      for i, x in enumerate(cmd_r)]
+        cmd_r_muon[-1] = "3"
+        subprocess.run(cmd_r_muon, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         ck3 = torch.load(os.path.join(r_out, "latest.pt"), map_location="cpu", weights_only=False)
         assert ck3["state"]["iteration"] == 3 and len(ck3["pool"]) >= 3
-    print("6. end-to-end CLI smoke test (distill_v4 + train_selfplay v4 + resume): ok")
+    print("8. end-to-end CLI smoke test (warm-start Muon+KataGo distill + v4 RL + AdamW->Muon resume): ok")
 
 
 def main():
@@ -291,6 +433,8 @@ def main():
     test_ko_wait_state_bootstrap()
     test_adv_norm_and_cosine_lr()
     test_ref_kl_and_opponent_pool()
+    test_muon_optimizer()
+    test_katago_targets_and_loss()
     test_end_to_end_cli_smoke()
     print("ALL v4 tests passed")
 

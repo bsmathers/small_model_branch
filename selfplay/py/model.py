@@ -73,6 +73,7 @@ class Config:
     value_layers: int = 3  # (the new value head's hidden layers, 512 wide)
     extra_features: bool = False  # (v4 public features: opponent revealed move PP, sleep/Rest/confusion/bind/disable durations, speed)
     gated_memory: bool = False  # (v4 GRU-style residual update gate on carried state h)
+    katago_heads: bool = False  # (v4 KataGo end-of-game aux heads: own/opp per-Pokemon alive & HP% + final HP/alive margin)
 
     @property
     def n_oppact(self) -> int:
@@ -283,6 +284,11 @@ class SelfPlayModel(nn.Module):
             self.mem_gate = nn.Linear(2 * d, d)
             nn.init.zeros_(self.mem_gate.weight)
             nn.init.constant_(self.mem_gate.bias, 3.0)
+        if cfg.katago_heads:
+            # v4 KataGo end-of-game ownership (alive logit, remaining HP% logit) per Pokemon token & final game margins on value token
+            self.katago_own = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 2))
+            self.katago_opp = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 2))
+            self.katago_margin = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 2))
 
     def reset_v4_inputs(self) -> None:
         """Standard init for input projections & memory gate on freshly initialized (non-warm-started) v4 models."""
@@ -297,7 +303,8 @@ class SelfPlayModel(nn.Module):
         """The v2/v4 heads' parameters (absent from v1 checkpoints)."""
         out = []
         for name in ("oppact", "belief_species", "belief_moves", "critic", "cumulant", "dmg_own_in", "dmg_opp_in",
-                     "extra_own_in", "extra_opp_in", "extra_field_in", "mem_gate"):
+                     "extra_own_in", "extra_opp_in", "extra_field_in", "mem_gate",
+                     "katago_own", "katago_opp", "katago_margin"):
             if hasattr(self, name):
                 out += list(getattr(self, name).parameters())
         if self.cfg.new_value_head:  # (a new value head: also clipped on its own, and trained in the value warm-up)
@@ -383,6 +390,147 @@ def trim_events(events: torch.Tensor, n_events: torch.Tensor, cap: int = EVENT_C
     idx = (start.unsqueeze(-1) + torch.arange(cap, device=events.device)).clamp_max(E - 1)
     idx = idx.unsqueeze(-1).expand(*idx.shape, events.shape[-1])
     return torch.gather(events, -2, idx), n.clamp_max(cap).to(n_events.dtype)
+
+
+def katago_targets(
+    ids: torch.Tensor,
+    floats: torch.Tensor,
+    valid: torch.Tensor,
+    first: torch.Tensor,
+    ended: torch.Tensor,
+    outcome: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+    """Compute KataGo-style end-of-game ownership & margin auxiliary labels for finished decisive games in a rollout.
+
+    Inputs:
+      ids     [T, R, IDS]     (int16)
+      floats  [T, R, FLOATS]  (float16/32)
+      valid   [T, R]          (bool: training-valid decisions)
+      first   [T, R]          (bool: first decision of a game for that row)
+      ended   [T, G]          (bool: game g ended after step t)
+      outcome [T, G]          (int8: +1 P1 won, -1 P2 won, 0 tie/cutoff)
+
+    Returns dict on the same device:
+      kt_own     [T, R, 6, 2]  float16: (end_alive, end_hp) matched by species to own tokens 0..5
+      kt_own_m   [T, R, 6]     bool: valid own slot mask
+      kt_opp     [T, R, 6, 2]  float16: (end_alive, end_hp) matched by species to revealed opp tokens 0..5
+      kt_opp_m   [T, R, 6]     bool: valid revealed opp slot mask
+      kt_margin  [T, R, 2]     float16: ((own_hp - opp_hp)/6, (own_alive - opp_alive)/6) in [-1, 1]
+      kt_ok      [T, R]        bool: True on valid decisions belonging to a decisively finished game
+    """
+    T, R = valid.shape
+    dev = valid.device
+    own_sp = ids[..., 0:6].long()
+    opp_sp = ids[..., 36:42].long()
+    own_hp = floats[..., 0:60].float().unflatten(-1, (6, 10))[..., 0].clamp(0.0, 1.0)
+    game = torch.arange(R, device=dev) // 2
+    player = torch.arange(R, device=dev) % 2
+    opp_idx = torch.arange(R, device=dev) ^ 1
+
+    # Forward pass: latest non-empty own team snapshot per row within the current game
+    snap_sp = torch.zeros(T, R, 6, dtype=torch.long, device=dev)
+    snap_hp = torch.zeros(T, R, 6, dtype=torch.float32, device=dev)
+    last_sp = torch.zeros(R, 6, dtype=torch.long, device=dev)
+    last_hp = torch.zeros(R, 6, dtype=torch.float32, device=dev)
+    for t in range(T):
+        reset = first[t] if t == 0 else (first[t] | ended[t - 1][game])
+        last_sp = torch.where(reset[:, None], torch.zeros_like(last_sp), last_sp)
+        last_hp = torch.where(reset[:, None], torch.zeros_like(last_hp), last_hp)
+        has_obs = own_sp[t, :, 0] > 0
+        last_sp = torch.where(has_obs[:, None], own_sp[t], last_sp)
+        last_hp = torch.where(has_obs[:, None], own_hp[t], last_hp)
+        snap_sp[t] = last_sp
+        snap_hp[t] = last_hp
+
+    # Backward pass: propagate each decisively finished game's terminal state to all its decisions in [0..t_end]
+    kt_own = torch.zeros(T, R, 6, 2, dtype=torch.float16, device=dev)
+    kt_own_m = torch.zeros(T, R, 6, dtype=torch.bool, device=dev)
+    kt_opp = torch.zeros(T, R, 6, 2, dtype=torch.float16, device=dev)
+    kt_opp_m = torch.zeros(T, R, 6, dtype=torch.bool, device=dev)
+    kt_margin = torch.zeros(T, R, 2, dtype=torch.float16, device=dev)
+    kt_ok = torch.zeros(T, R, dtype=torch.bool, device=dev)
+
+    has_end = torch.zeros(R, dtype=torch.bool, device=dev)
+    cur_own_sp = torch.zeros(R, 6, dtype=torch.long, device=dev)
+    cur_own_hp = torch.zeros(R, 6, dtype=torch.float32, device=dev)
+    cur_opp_sp = torch.zeros(R, 6, dtype=torch.long, device=dev)
+    cur_opp_hp = torch.zeros(R, 6, dtype=torch.float32, device=dev)
+    cur_margin = torch.zeros(R, 2, dtype=torch.float32, device=dev)
+
+    for t in range(T - 1, -1, -1):
+        r_ended = ended[t][game]
+        if bool(r_ended.any()):
+            o = outcome[t][game].long()
+            mine = torch.where(player == 0, o, -o)
+            s_sp, s_hp = snap_sp[t], snap_hp[t]
+            o_sp, o_hp = s_sp[opp_idx], s_hp[opp_idx]
+            have_both = (s_sp[:, 0] > 0) & (o_sp[:, 0] > 0)
+            good = (mine != 0) & have_both
+            has_end = torch.where(r_ended, good, has_end)
+            new_own_hp = torch.where((mine > 0)[:, None], s_hp, torch.zeros_like(s_hp))
+            new_opp_hp = torch.where((mine < 0)[:, None], o_hp, torch.zeros_like(o_hp))
+            cur_own_sp = torch.where(r_ended[:, None], s_sp, cur_own_sp)
+            cur_own_hp = torch.where(r_ended[:, None], new_own_hp, cur_own_hp)
+            cur_opp_sp = torch.where(r_ended[:, None], o_sp, cur_opp_sp)
+            cur_opp_hp = torch.where(r_ended[:, None], new_opp_hp, cur_opp_hp)
+            hp_m = (new_own_hp.sum(-1) - new_opp_hp.sum(-1)) / 6.0
+            al_m = ((new_own_hp > 0).float().sum(-1) - (new_opp_hp > 0).float().sum(-1)) / 6.0
+            cur_margin = torch.where(r_ended[:, None], torch.stack([hp_m, al_m], -1), cur_margin)
+
+        ok_t = valid[t] & has_end
+        if bool(ok_t.any()):
+            # Match own slots by species ID (unique per team under RBY Species Clause)
+            sp_t = own_sp[t]
+            m_own = (sp_t[:, :, None] == cur_own_sp[:, None, :]) & (sp_t[:, :, None] > 0)
+            k_own = m_own.float().argmax(-1)
+            hp_o = cur_own_hp.gather(1, k_own)
+            al_o = (hp_o > 0).float()
+            kt_own[t] = torch.stack([al_o, hp_o], -1).half()
+            kt_own_m[t] = m_own.any(-1) & ok_t[:, None]
+
+            # Match revealed opponent slots by species ID
+            osp_t = opp_sp[t]
+            m_opp = (osp_t[:, :, None] == cur_opp_sp[:, None, :]) & (osp_t[:, :, None] > 0)
+            k_opp = m_opp.float().argmax(-1)
+            hp_p = cur_opp_hp.gather(1, k_opp)
+            al_p = (hp_p > 0).float()
+            kt_opp[t] = torch.stack([al_p, hp_p], -1).half()
+            kt_opp_m[t] = m_opp.any(-1) & ok_t[:, None]
+
+            kt_margin[t] = cur_margin.half()
+            kt_ok[t] = ok_t
+
+    return {
+        "kt_own": kt_own, "kt_own_m": kt_own_m,
+        "kt_opp": kt_opp, "kt_opp_m": kt_opp_m,
+        "kt_margin": kt_margin, "kt_ok": kt_ok,
+    }
+
+
+def katago_step_loss(model: SelfPlayModel, feat: torch.Tensor, aux: dict) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-step KataGo end-state loss sum & count from transformer features [B, 16, d] and sliced aux dict.
+
+    Returns (loss_sum, count) where loss_sum / count.clamp_min(1) is ~0.3-0.6 (same scale as value CE).
+    """
+    ok = aux["kt_ok"].float()  # [B]
+    own_logits = model.katago_own(feat[:, 2:8]).float()  # [B, 6, 2]
+    opp_logits = model.katago_opp(feat[:, 8:14]).float()  # [B, 6, 2]
+    margin_pred = torch.tanh(model.katago_margin(feat[:, 15]).float())  # [B, 2]
+
+    own_bce = F.binary_cross_entropy_with_logits(own_logits, aux["kt_own"].float(), reduction="none").mean(-1)  # [B, 6]
+    own_m = aux["kt_own_m"].float()
+    own_per = (own_bce * own_m).sum(-1) / own_m.sum(-1).clamp_min(1.0)
+
+    opp_bce = F.binary_cross_entropy_with_logits(opp_logits, aux["kt_opp"].float(), reduction="none").mean(-1)  # [B, 6]
+    opp_m = aux["kt_opp_m"].float()
+    opp_has = (opp_m.sum(-1) > 0).float()
+    opp_per = (opp_bce * opp_m).sum(-1) / opp_m.sum(-1).clamp_min(1.0)
+
+    margin_mse = 2.0 * (margin_pred - aux["kt_margin"].float()).pow(2).mean(-1)  # [B]
+
+    # Combine per-decision: if no opp Pokemon revealed yet, reweight own + margin cleanly
+    per_dec = 0.4 * own_per + 0.4 * opp_per * opp_has + 0.2 * margin_mse
+    return (per_dec * ok).sum(), ok.sum()
 
 
 def count_parameters(model: nn.Module) -> int:
