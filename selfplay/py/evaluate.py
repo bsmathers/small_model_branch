@@ -61,18 +61,23 @@ def _split(x: torch.Tensor, layout) -> dict:
     return out
 
 
-def load_selfplay(path: str, device) -> SelfPlayModel:
+def load_selfplay(path: str, device):
     ck = torch.load(os.path.expanduser(path), map_location="cpu")
     if isinstance(ck, dict) and "cfg" in ck:
-        cfg = Config(**ck["cfg"])
+        cfg_d = ck["cfg"]
         state = ck.get("ema") or ck["model"]
+        if cfg_d.get("arch") == "loxias":
+            from loxias_model import LoxiasConfig, LoxiasModel
+            m = LoxiasModel(LoxiasConfig(**cfg_d))
+        else:
+            m = SelfPlayModel(Config(**cfg_d))
     elif isinstance(ck, dict) and "ema" in ck:  # (train_selfplay latest.pt)
         a = ck.get("args", {})
         cfg = Config(d=a.get("width", 288), layers=a.get("layers", 7), ff=a.get("ff", 864))
         state = ck["ema"]
+        m = SelfPlayModel(cfg)
     else:
-        raise ValueError(f"{path}: not a SelfPlayModel checkpoint (no cfg)")
-    m = SelfPlayModel(cfg)
+        raise ValueError(f"{path}: not a SelfPlayModel/LoxiasModel checkpoint (no cfg)")
     m.load_state_dict(state)
     return m.to(device).eval()
 

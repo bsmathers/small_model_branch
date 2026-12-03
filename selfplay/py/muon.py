@@ -48,7 +48,7 @@ def _is_muon_param(name: str, p: torch.Tensor) -> bool:
     # Exclude final output projections (keep AdamW for calibrated logits / pointer / aux heads)
     if name in ("query.weight", "switch_key.weight", "move_key.2.weight"):
         return False
-    if name.startswith(("belief_", "oppact.", "katago_")):
+    if name.startswith(("belief_", "oppact.", "katago_", "move_head.", "switch_head.", "pair_bias.")):
         return False
     # Final linear layer of value_head / cumulant / critic
     if name.startswith("value_head.") and name.endswith(".weight"):

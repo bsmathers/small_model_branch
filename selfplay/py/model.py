@@ -222,6 +222,9 @@ class CumulantHead(nn.Module):
 
 class SelfPlayModel(nn.Module):
     N_TOKENS = 16
+    OWN_SLICE = slice(2, 8)
+    OPP_SLICE = slice(8, 14)
+    VAL_IDX = 15
 
     def __init__(self, cfg: Config | None = None):
         super().__init__()
@@ -507,15 +510,15 @@ def katago_targets(
     }
 
 
-def katago_step_loss(model: SelfPlayModel, feat: torch.Tensor, aux: dict) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-step KataGo end-state loss sum & count from transformer features [B, 16, d] and sliced aux dict.
+def katago_step_loss(model, feat: torch.Tensor, aux: dict) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-step KataGo end-state loss sum & count from transformer features [B, N_TOKENS, d] and sliced aux dict.
 
     Returns (loss_sum, count) where loss_sum / count.clamp_min(1) is ~0.3-0.6 (same scale as value CE).
     """
     ok = aux["kt_ok"].float()  # [B]
-    own_logits = model.katago_own(feat[:, 2:8]).float()  # [B, 6, 2]
-    opp_logits = model.katago_opp(feat[:, 8:14]).float()  # [B, 6, 2]
-    margin_pred = torch.tanh(model.katago_margin(feat[:, 15]).float())  # [B, 2]
+    own_logits = model.katago_own(feat[:, model.OWN_SLICE]).float()  # [B, 6, 2]
+    opp_logits = model.katago_opp(feat[:, model.OPP_SLICE]).float()  # [B, 6, 2]
+    margin_pred = torch.tanh(model.katago_margin(feat[:, model.VAL_IDX]).float())  # [B, 2]
 
     own_bce = F.binary_cross_entropy_with_logits(own_logits, aux["kt_own"].float(), reduction="none").mean(-1)  # [B, 6]
     own_m = aux["kt_own_m"].float()
