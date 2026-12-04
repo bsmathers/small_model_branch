@@ -245,7 +245,7 @@ class StatelessCollectorV6:
         z1_k = v_curr_cpu.repeat_interleave(K).clone()
         if val_idx.numel() > 0:
             v_br_parts = []
-            chunk = 4096
+            chunk = 2048
             for j in range(0, val_idx.numel(), chunk):
                 ci = b_ids[j:j + chunk].to(dev, non_blocking=True)
                 cf = b_fl[j:j + chunk].to(dev, non_blocking=True)
@@ -691,8 +691,8 @@ def main() -> None:
     ap.add_argument("--share-a", type=float, default=0.5)
     ap.add_argument("--games", type=int, default=4096)
     ap.add_argument("--turns", type=int, default=32)
-    ap.add_argument("--batch-size", type=int, default=8192, help="flat decisions per microbatch")
-    ap.add_argument("--accum", type=int, default=4, help="microbatches per gradient step (8192*4=32768 dec/step)")
+    ap.add_argument("--batch-size", type=int, default=4096, help="flat decisions per microbatch")
+    ap.add_argument("--accum", type=int, default=8, help="microbatches per gradient step (4096*8=32768 dec/step)")
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--lanes", type=int, default=2)
     ap.add_argument("--iterations", type=int, default=1_000_000)

@@ -29,7 +29,7 @@ GATE=${GATE:-0.495}; DISTILL_ITERS=${DISTILL_ITERS:-400}
 DISTILL_GAMES=${DISTILL_GAMES:-4096}; DISTILL_TURNS=${DISTILL_TURNS:-32}; DISTILL_BS=${DISTILL_BS:-4096}
 DISTILL_OPT=${DISTILL_OPT:-muon}; DISTILL_MUON_RATIO=${DISTILL_MUON_RATIO:-1.5}
 # Stage 1 Clean v6: stateless Muon PPO + Dice+Luck(K=1) + Anchored->MMD (optional A/B: PRIV_CRITIC=1 POLICY_LOSS=spo AUX_EVERY=4)
-GAMES=${GAMES:-4096}; TURNS=${TURNS:-32}; BS=${BS:-8192}; ACCUM=${ACCUM:-4}
+GAMES=${GAMES:-4096}; TURNS=${TURNS:-32}; BS=${BS:-4096}; ACCUM=${ACCUM:-8}
 RL_OPT=${RL_OPT:-muon}; RL_MUON_RATIO=${RL_MUON_RATIO:-1.0}
 POLICY_LOSS=${POLICY_LOSS:-ppo}
 LR_MAX=${LR_MAX:-5e-5}; LR_MIN=${LR_MIN:-3e-6}; TOTAL_DEC=${TOTAL_DEC:-10e9}
@@ -68,6 +68,7 @@ fi
 set -uo pipefail
 cd "$(dirname "$0")/.."
 export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 say() { echo "$(date '+%F %T') $*"; }
 [ -f "$TEACHER" ] || { say "no teacher model at $TEACHER (set TEACHER=...)"; exit 1; }
 
