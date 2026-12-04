@@ -1,19 +1,14 @@
-"""High-throughput stateless Muon SPO/PPO trainer for v6 LoxiasModel (~8.6M) with zero-bias variance reduction.
+"""High-throughput stateless Muon PPO/SPO trainer for v6 LoxiasModel (~8.6M) on libpkrl.
 
-Upgrades over train_v5.py:
-  1. v6 architecture: 19th last-turn token (i["last"] + f["last"]), per-head QK-Norm, and public belief heads
-     (unrevealed opponent species + revealed opponent move sets).
-  2. Informed Asymmetric Privileged Critic (standalone PrivCritic, training-only, detached CLS features -> zero leak):
-     strips hidden-team and simultaneous opponent-action variance from GAE advantages after --critic-warmup iters.
-  3. Unified 16-dim Zero-Bias Dice+Luck Control Variate (--dice-luck-k 2): ONE shared libpkrl env.branch() pass per
-     turn computes both AIVAT chance-event/HP deltas (14 dims) and unconditional next-state value/KO deltas (2 dims)
-     for exact zero-bias variance reduction across all transitions (including KOs, crits, misses, freezes, damage rolls).
-  4. Phasic Auxiliary Pass (--aux-every 4): extra full-trunk value/KataGo/oppact/belief epoch anchored by policy-cloning
-     KL, plus fast per-iteration PrivCritic epochs on detached features.
-  5. SPO (Simple Policy Optimization, ICML 2025) smooth TV trust-region surrogate (selectable via --policy-loss spo|ppo)
-     and MuonAdamW optimizer by default.
-  6. Retains all train_v5 fixes: on-policy lp_cur KL under --overlap, live PFSP pool updates, log-spaced historical
-     retention, and fixed external recurrent pool anchors.
+v6 upgrades over train_v5.py:
+  1. v6 architecture: 19th last-turn token (i["last"] + f["last"]), per-head QK-Norm (F.rms_norm), and public
+     belief heads (unrevealed opponent species + revealed opponent move sets).
+  2. MuonAdamW optimizer by default (with QK-Norm stability), optional SPO surrogate (--policy-loss spo|ppo),
+     optional standalone training-only PrivCritic (--priv-critic), and optional PPG aux pass (--aux-every N).
+  3. Deadlock-safe async --overlap: runs synchronously through value_warmup + 1 so all torch.compile graphs finish
+     single-threaded before any background actor thread starts; zero GPU->CPU syncs in external pool anchor path.
+  4. On-policy lp_cur KL under --overlap (no stale backward yank or false kl_early_stop), live PFSP pool updates,
+     log-spaced historical retention, and fixed external recurrent pool anchors.
 
 Usage:
     python selfplay/py/train_v6.py OUT_DIR --init PATH [options]
@@ -21,8 +16,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
-import math
 import os
 import signal
 import sys
@@ -36,10 +31,9 @@ import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import evaluate as evalmod  # noqa: E402
-import luck as luckmod  # noqa: E402
 from cpus import available_cpus  # noqa: E402
 from loxias_model import LoxiasConfig, LoxiasModel, belief_step_loss  # noqa: E402
-from model import EVENT_CAP, PrivCritic, count_parameters, katago_step_loss, katago_targets  # noqa: E402
+from model import PrivCritic, count_parameters, katago_step_loss, katago_targets, trim_events  # noqa: E402
 from muon import MuonAdamW, set_optimizer_lr, split_muon_param_groups  # noqa: E402
 from train_selfplay import (  # noqa: E402
     NEG,
@@ -55,8 +49,6 @@ from train_selfplay import (  # noqa: E402
 )
 from train_v5 import V5OpponentPool  # noqa: E402
 
-N_DICE_LUCK = luckmod.N_OUT_HP + 2  # 10 chance events + 4 HP/faint deltas + 2 value/wait dice deltas
-
 
 def _act_forward(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor, amp: bool):
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
@@ -70,12 +62,12 @@ def _act_forward_feat(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tenso
 
 
 class StatelessCollectorV6:
-    """Double-buffered stateless libpkrl collector supporting PrivCritic, unified dice+luck branching, and PFSP anchors."""
+    """Double-buffered stateless libpkrl collector with optional PrivCritic, belief priv targets, and PFSP anchors."""
 
     def __init__(
         self, envs, device: torch.device, turns: int, cfg: LoxiasConfig,
         act_fn=None, act_feat_fn=None,
-        collect_priv: bool = True, use_critic: bool = True, dice_luck_k: int = 2, seed: int = 0,
+        collect_priv: bool = True, use_critic: bool = False,
     ):
         self.envs = list(envs)
         self.device = device
@@ -86,19 +78,17 @@ class StatelessCollectorV6:
         self.act_feat_fn = act_feat_fn or _act_forward_feat
         self.collect_priv = collect_priv or use_critic
         self.use_critic = use_critic
-        self.dice_luck_k = max(0, int(dice_luck_k))
-        self.need_feat_buf = self.use_critic or (self.dice_luck_k > 0)
         e0 = self.envs[0]
         self.rows = [(sum(e.rows for e in self.envs[:i]), sum(e.rows for e in self.envs[:i + 1])) for i in range(len(self.envs))]
         self.gm = [(r0 // 2, r1 // 2) for r0, r1 in self.rows]
         R, G = self.rows[-1][1], self.rows[-1][1] // 2
         self.R, self.G = R, G
         self.obs = [e.reset() for e in self.envs]
-        self.cpu_gen = torch.Generator().manual_seed(seed * 131 + 19)
         self.pool_model = None
         self.pool_player = None
         self.pool_h = None
         self.pool_side = None
+        self.pool_side_cpu = None
         self.pool_games = 0
         self.pool_score = 0.0
         self.last_pool_stats = (0, 0.0)
@@ -113,7 +103,6 @@ class StatelessCollectorV6:
                 "floats": torch.zeros(turns, R, e0.FLOATS, dtype=torch.float16, device=device),
                 "legal": torch.zeros(turns, R, e0.SLOTS, dtype=torch.uint8, device=device),
                 "valid": torch.zeros(turns, R, dtype=torch.bool, device=device),
-                "raw_valid": torch.zeros(turns, R, dtype=torch.bool, device=device),
                 "forced": torch.zeros(turns, R, dtype=torch.bool, device=device),
                 "first": torch.zeros(turns, R, dtype=torch.bool, device=device),
                 "action": torch.zeros(turns, R, dtype=torch.long, device=device),
@@ -126,14 +115,9 @@ class StatelessCollectorV6:
             if self.collect_priv:
                 d["priv_ids"] = torch.zeros(turns, R, e0.PRIV_IDS, dtype=torch.int16, device=device)
                 d["priv_floats"] = torch.zeros(turns, R, e0.PRIV_FLOATS, dtype=torch.float16, device=device)
-            if self.need_feat_buf:
-                d["feat"] = torch.zeros(turns, R, cfg.d, dtype=torch.float16, device=device)
             if self.use_critic:
+                d["feat"] = torch.zeros(turns, R, cfg.d, dtype=torch.float16, device=device)
                 d["cprobs"] = torch.zeros(turns, R, 3, dtype=torch.float16, device=device)
-            if self.dice_luck_k > 0:
-                d["luck_x"] = torch.zeros(turns, R, N_DICE_LUCK, dtype=torch.float16, device=device)
-                d["luck_xbar"] = torch.zeros(turns, R, N_DICE_LUCK, dtype=torch.float16, device=device)
-                d["luck_ok"] = torch.zeros(turns, R, dtype=torch.bool, device=device)
             return d
 
         self.bufs = [make_buf(), make_buf()]
@@ -144,10 +128,11 @@ class StatelessCollectorV6:
     def set_pool(self, pool_model: LoxiasModel, frac: float) -> None:
         self.pool_model = pool_model
         n_pool = max(1, min(self.G, round(self.G * frac)))
-        side = torch.zeros(self.R, dtype=torch.bool, device=self.device)
+        side_cpu = torch.zeros(self.R, dtype=torch.bool)
         for g in range(n_pool):
-            side[2 * g + (g % 2)] = True
-        self.pool_side = side
+            side_cpu[2 * g + (g % 2)] = True
+        self.pool_side_cpu = side_cpu
+        self.pool_side = side_cpu.to(self.device)
 
     def set_pool_player(self, player) -> None:
         switched = player is not self.pool_player
@@ -183,99 +168,13 @@ class StatelessCollectorV6:
         first = _to(raw["first"]).bool() & valid
         legal = legal_u8.clone()
         legal[~valid, 0] = 1
-        if self.need_feat_buf:
+        if self.use_critic:
             logits, value, feat = self.act_feat_fn(model, ids, floats, legal, amp)
             feat = feat.float()
         else:
             logits, value = self.act_fn(model, ids, floats, legal, amp)
             feat = None
         return ids, floats, legal_u8, legal, valid, forced, first, logits.float(), value.float(), feat
-
-    def _dice_luck_job(self, env, t: int, r0: int, obs_i: dict, train_valid: torch.Tensor, act_host: torch.Tensor, v_curr: torch.Tensor):
-        """Background pre-step job: branch each learner decision under K fresh RNG seeds (1 shared env.branch call)."""
-        K = self.dice_luck_k
-        vrows = torch.nonzero(train_valid.cpu()).squeeze(1)
-        if vrows.numel() == 0:
-            return None
-        acts = act_host.long()
-        rows = vrows.repeat_interleave(K)
-        seeds = torch.randint(1, 2**62, (rows.numel(),), generator=self.cpu_gen)
-        q0 = luckmod.hp_state(obs_i["ids"][vrows], obs_i["floats"][vrows])
-        v_curr_cpu = v_curr[vrows.to(v_curr.device)].detach().cpu().float()
-
-        def job():
-            ob = env.branch(rows // 2, rows % 2, acts[rows], acts[rows ^ 1], seeds)
-            n = rows.numel()
-            br_ended = ob["ended"][:n].bool().clone()
-            br_outcome = ob["outcome"][:n].clone()
-            br_valid = ob["valid"][:n].bool().clone()
-            br_nev = ob["n_events"][:n].long()
-            br_is_val = (~br_ended) & br_valid
-            br_ev_ok = br_is_val & (br_nev <= EVENT_CAP)
-
-            # 14-dim chance events + HP/faint deltas (zero-masked identically to real step when ~br_ev_ok)
-            ev_c = luckmod.event_counts(ob["events"][:n], ob["n_events"][:n])
-            q1_b = luckmod.hp_state(ob["ids"][:n], ob["floats"][:n])
-            ev_hp = torch.cat([ev_c, q0.repeat_interleave(K, dim=0) - q1_b], dim=-1) * br_ev_ok[:, None]
-            ev_hp_bar = ev_hp.view(-1, K, luckmod.N_OUT_HP).mean(1)
-
-            # Compact copies of valid non-ended branch observations for flat GPU V_pub evaluation
-            val_idx = torch.nonzero(br_is_val).squeeze(1)
-            if val_idx.numel() > 0:
-                b_ids = ob["ids"][val_idx].clone()
-                b_fl = ob["floats"][val_idx].clone()
-                b_leg = ob["legal"][val_idx].clone()
-            else:
-                b_ids = b_fl = b_leg = None
-            return (t, r0, vrows, q0, v_curr_cpu, br_ended, br_outcome, br_valid, ev_hp_bar, val_idx, b_ids, b_fl, b_leg)
-
-        return job
-
-    @torch.no_grad()
-    def _finish_dice_luck(self, b: dict, model: LoxiasModel, amp: bool, res, obs_next: dict) -> None:
-        """Complete dice+luck targets for turn t_prev after env.step() and pre() finished."""
-        if res is None:
-            return
-        K = self.dice_luck_k
-        t_prev, r0, vrows, q0, v_curr_cpu, br_ended, br_outcome, br_valid, ev_hp_bar, val_idx, b_ids, b_fl, b_leg = res
-        N = vrows.numel()
-        dev = self.device
-
-        # 1) Evaluate V_pub on valid non-ended branch next states in chunks (eager bf16: ~10-20ms, zero recompile)
-        z1_k = v_curr_cpu.repeat_interleave(K).clone()
-        if val_idx.numel() > 0:
-            v_br_parts = []
-            chunk = 2048
-            for j in range(0, val_idx.numel(), chunk):
-                ci = b_ids[j:j + chunk].to(dev, non_blocking=True)
-                cf = b_fl[j:j + chunk].to(dev, non_blocking=True)
-                cl = b_leg[j:j + chunk].to(dev, non_blocking=True)
-                with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
-                    _, bv = model(ci, cf, cl)
-                bp = torch.softmax(torch.nan_to_num(bv.float(), nan=0.0), -1).half().float()
-                v_br_parts.append((bp[:, 0] - bp[:, 1]).cpu())
-            z1_k[val_idx] = torch.cat(v_br_parts)
-        rows = vrows.repeat_interleave(K)
-        br_o = br_outcome.long()
-        br_mine = torch.where((rows % 2) == 0, br_o, -br_o).float()
-        z1_k = torch.where(br_ended, br_mine, z1_k)
-        z1_bar = z1_k.view(N, K).mean(1)
-        z2_bar = ((~br_ended) & (~br_valid)).float().view(N, K).mean(1)
-        xbar = torch.cat([ev_hp_bar, z1_bar[:, None], z2_bar[:, None]], dim=-1)
-
-        # 2) Compute real step's 14-dim chance events + HP/faint deltas directly on CPU from obs_next
-        r_ended = obs_next["ended"][vrows // 2].bool()
-        r_valid = obs_next["valid"][vrows].bool()
-        r_nev = obs_next["n_events"][vrows].long()
-        r_ev_ok = (~r_ended) & r_valid & (r_nev <= EVENT_CAP)
-        ev_r = luckmod.event_counts(obs_next["events"][vrows], obs_next["n_events"][vrows])
-        q1_r = luckmod.hp_state(obs_next["ids"][vrows], obs_next["floats"][vrows])
-        x_ev_r = torch.cat([ev_r, q0 - q1_r], dim=-1) * r_ev_ok[:, None]
-
-        dv = vrows.to(dev) + r0
-        b["luck_xbar"][t_prev, dv] = xbar.to(dev, dtype=torch.float16, non_blocking=True)
-        b["luck_x"][t_prev, dv, :luckmod.N_OUT_HP] = x_ev_r.to(dev, dtype=torch.float16, non_blocking=True)
-        b["luck_ok"][t_prev, dv] = True
 
     @torch.no_grad()
     def run(self, model: LoxiasModel, amp: bool, generator: torch.Generator,
@@ -284,19 +183,15 @@ class StatelessCollectorV6:
         if critic is not None:
             critic.eval()
         b = self.bufs[self.bi]
-        if self.dice_luck_k > 0:
-            b["luck_ok"].zero_()
         pending = [None] * len(self.envs)
         for t in range(self.turns):
             for i, env in enumerate(self.envs):
                 (r0, r1), (g0, g1) = self.rows[i], self.gm[i]
                 if pending[i] is not None:
-                    pre_res = pending[i].wait()
+                    pending[i].wait()
                     pending[i] = None
                     self._ended[t - 1, g0:g1] = self.obs[i]["ended"].bool()
                     self._outcome[t - 1, g0:g1] = self.obs[i]["outcome"]
-                    if self.dice_luck_k > 0:
-                        self._finish_dice_luck(b, model, amp, pre_res, self.obs[i])
                 raw_i = self.obs[i]
                 ids, floats, legal_u8, legal, valid, forced, first, logits, value, feat = self._forward(model, raw_i, amp)
                 legal_m = legal.bool()
@@ -306,20 +201,21 @@ class StatelessCollectorV6:
                 self.bad_rows = self.bad_rows + (bad & valid).sum()
 
                 if self.pool_player is not None and self.pool_side is not None:
+                    # Compute active pool rows purely on CPU to avoid GPU->CPU syncs inside actor_stream
+                    fs_cpu = self.pool_side_cpu[r0:r1]
                     fs = self.pool_side[r0:r1]
                     reset_p = fs & first
-                    if bool(reset_p.any()):
-                        self.pool_h[r0:r1][reset_p] = 0.0
-                    active_p = fs & valid
-                    if bool(active_p.any()):
-                        p_rows = torch.nonzero(active_p).squeeze(-1)
-                        p_rows_cpu = p_rows.cpu()
+                    self.pool_h[r0:r1] = torch.where(reset_p[:, None], torch.zeros_like(self.pool_h[r0:r1]), self.pool_h[r0:r1])
+                    p_rows_cpu = torch.nonzero(fs_cpu & raw_i["valid"].bool()).reshape(-1)
+                    if p_rows_cpu.numel() > 0:
+                        p_rows = p_rows_cpu.to(self.device, non_blocking=True)
                         if self.device.type == "cpu":
                             ev_sub = raw_i["events"][p_rows_cpu].clone()
                             nev_sub = raw_i["n_events"][p_rows_cpu].clone()
                         else:
                             ev_sub = raw_i["events"][p_rows_cpu].to(self.device, non_blocking=True)
                             nev_sub = raw_i["n_events"][p_rows_cpu].to(self.device, non_blocking=True)
+                        ev_sub, nev_sub = trim_events(ev_sub, nev_sub)
                         o_sub = {
                             "ids": ids[p_rows], "floats": floats[p_rows], "legal": legal[p_rows],
                             "events": ev_sub, "n_events": nev_sub,
@@ -342,8 +238,9 @@ class StatelessCollectorV6:
                         logits = logits.clone()
                         logits[p_rows] = pl_sub
                 elif self.pool_model is not None and self.pool_side is not None:
-                    fs = self.pool_side[r0:r1]
-                    if bool((fs & valid).any()):
+                    fs_cpu = self.pool_side_cpu[r0:r1]
+                    if bool((fs_cpu & raw_i["valid"].bool()).any()):
+                        fs = self.pool_side[r0:r1]
                         pl, _ = self.act_fn(self.pool_model, ids, floats, legal, amp)
                         pl = pl.float()
                         bad_p = torch.isnan(pl).any(-1) | ~torch.isfinite(pl).any(-1)
@@ -362,7 +259,6 @@ class StatelessCollectorV6:
                 b["floats"][t, r0:r1] = floats.half()
                 b["legal"][t, r0:r1] = legal_u8
                 b["valid"][t, r0:r1] = train_valid
-                b["raw_valid"][t, r0:r1] = valid
                 b["forced"][t, r0:r1] = forced
                 b["first"][t, r0:r1] = first
                 b["action"][t, r0:r1] = action
@@ -373,35 +269,26 @@ class StatelessCollectorV6:
                     pfl = raw_i["priv_floats"].clone() if self.device.type == "cpu" else raw_i["priv_floats"].to(self.device, non_blocking=True)
                     b["priv_ids"][t, r0:r1] = pid
                     b["priv_floats"][t, r0:r1] = pfl.half()
-                if self.need_feat_buf:
-                    b["feat"][t, r0:r1] = feat.half()
                 if self.use_critic and critic is not None:
+                    b["feat"][t, r0:r1] = feat.half()
                     cl = critic(feat, pid, pfl.float(), opp_cls).float()
                     b["cprobs"][t, r0:r1] = torch.softmax(torch.nan_to_num(cl, nan=0.0), -1).half()
-
-                pre_job = None
-                if self.dice_luck_k > 0:
-                    pf32 = probs.float()
-                    v_curr = pf32[:, 0] - pf32[:, 1]
-                    pre_job = self._dice_luck_job(env, t, r0, raw_i, train_valid, act_host, v_curr)
-                pending[i] = _Stepper(env, act_host, pre=pre_job)
+                pending[i] = _Stepper(env, act_host)
 
         for i in range(len(self.envs)):
             g0, g1 = self.gm[i]
-            pre_res = pending[i].wait()
+            pending[i].wait()
             self._ended[self.turns - 1, g0:g1] = self.obs[i]["ended"].bool()
             self._outcome[self.turns - 1, g0:g1] = self.obs[i]["outcome"]
-            if self.dice_luck_k > 0:
-                self._finish_dice_luck(b, model, amp, pre_res, self.obs[i])
         b["ended"].copy_(self._ended)
         b["outcome"].copy_(self._outcome)
 
         run_pool_games = 0
         run_pool_score = 0.0
-        if self.pool_side is not None:
-            pool_game = (self.pool_side[0::2] | self.pool_side[1::2]).cpu()
+        if self.pool_side_cpu is not None:
+            pool_game = self.pool_side_cpu[0::2] | self.pool_side_cpu[1::2]
             ended_pool = self._ended & pool_game[None, :]
-            learner_p1 = (~self.pool_side[0::2]).cpu()
+            learner_p1 = ~self.pool_side_cpu[0::2]
             out_f = self._outcome.float()
             score = (torch.where(learner_p1[None, :], out_f, -out_f) + 1.0) / 2.0
             run_pool_games = int(ended_pool.sum())
@@ -409,7 +296,7 @@ class StatelessCollectorV6:
             self.pool_games += run_pool_games
             self.pool_score += run_pool_score
 
-        # Bootstrap value & PrivCritic predictions for running games
+        # Bootstrap value & optional PrivCritic predictions for running games
         vs, fs_list, ps, cs = [], [], [], []
         none_cls_id = self.cfg.n_oppact - 1
         for i in range(len(self.envs)):
@@ -418,7 +305,7 @@ class StatelessCollectorV6:
             value = torch.where(torch.isfinite(value).all(-1, keepdim=True), value, torch.zeros_like(value))
             vs.append(valid)
             fs_list.append(first)
-            ps.append(torch.softmax(value, -1).half().float())
+            ps.append(torch.softmax(value, -1))
             if self.use_critic and critic is not None:
                 pid = raw_i["priv_ids"].clone() if self.device.type == "cpu" else raw_i["priv_ids"].to(self.device, non_blocking=True)
                 pfl = raw_i["priv_floats"].clone() if self.device.type == "cpu" else raw_i["priv_floats"].to(self.device, non_blocking=True)
@@ -431,25 +318,6 @@ class StatelessCollectorV6:
             boot["valid"] = boot["valid"] & ~self.pool_side
         if cs:
             boot["cprobs"] = torch.cat(cs)
-
-        # Fill real next-step value/wait dims (14..15) of luck_x across all turns t = 0..T-1 cleanly on GPU
-        if self.dice_luck_k > 0:
-            dev = self.device
-            game = torch.arange(self.R, device=dev) // 2
-            player = torch.arange(self.R, device=dev) % 2
-            probs_all = b["probs"].float()
-            v_all = probs_all[..., 0] - probs_all[..., 1]  # [T, R]
-            v_boot = boot["probs"][:, 0] - boot["probs"][:, 1]  # [R]
-            v_next_all = torch.cat([v_all[1:], v_boot[None, :]], dim=0)  # [T, R]
-            valid_next_all = torch.cat([b["raw_valid"][1:], boot["raw_valid"][None, :]], dim=0)  # [T, R]
-            r_end = b["ended"][:, game]  # [T, R]
-            r_o = b["outcome"][:, game].long()
-            r_mine = torch.where(player[None, :] == 0, r_o, -r_o).float()
-            r_is_val = (~r_end) & valid_next_all
-            r_is_wait = (~r_end) & (~valid_next_all)
-            z1_real = torch.where(r_end, r_mine, torch.where(r_is_val, v_next_all, v_all))
-            b["luck_x"][..., luckmod.N_OUT_HP] = z1_real.half()
-            b["luck_x"][..., luckmod.N_OUT_HP + 1] = r_is_wait.half()
 
         if publish:
             self.boot = boot
@@ -497,33 +365,6 @@ class _StatelessActorV6(threading.Thread):
         return self.b, self.boot, self.pool_stats, self.pool_entry
 
 
-def build_dice_luck_batch(b: dict) -> dict:
-    """Build LuckCorrector input dict D from StatelessCollectorV6's 16-dim unconditional zero-bias control variate."""
-    t_i, r_i = torch.nonzero(b["luck_ok"], as_tuple=True)
-    o_i = r_i ^ 1
-    ids = b["ids"].long()
-    valid = b["raw_valid"]
-
-    def move_of(t, r):
-        slot = b["action"][t, r].long()
-        mv = ids[t, r, 12 + slot.clamp(0, 3)]
-        return torch.where(valid[t, r] & (slot < 4), mv, torch.full_like(mv, luckmod.SWITCH))
-
-    ov = valid[t_i, o_i]
-    return {
-        "t": t_i, "r": r_i,
-        "ctx": {
-            "f_own": b["feat"][t_i, r_i],
-            "f_opp": b["feat"][t_i, o_i] * ov[:, None],
-            "opp_valid": ov,
-            "m_own": move_of(t_i, r_i),
-            "m_opp": move_of(t_i, o_i),
-        },
-        "x": b["luck_x"][t_i, r_i].float(),
-        "xbar": b["luck_xbar"][t_i, r_i].float(),
-    }
-
-
 def flat_ppo_step_v6(
     model: LoxiasModel,
     ids, floats, legal_u8, action, lp_old, lp_cur, adv, tgt, keep, oppact,
@@ -533,7 +374,7 @@ def flat_ppo_step_v6(
     policy_weight: float, value_weight: float, value_all: bool,
     oppact_weight: float, katago_weight: float, belief_weight: float, ref_kl_weight: float,
 ):
-    """Single compiled flat-batch SPO/PPO + public value + oppact + KataGo + belief + Anchor/MMD KL step."""
+    """Single compiled flat-batch PPO/SPO + public value + oppact + KataGo + belief + Anchor/MMD KL step."""
     use_opp = oppact_weight > 0 and hasattr(model, "oppact")
     use_kt = katago_weight > 0 and hasattr(model, "katago_own")
     use_bel = belief_weight > 0 and hasattr(model, "belief_species")
@@ -681,6 +522,10 @@ def train_priv_critic_epochs(
 
 
 def main() -> None:
+    faulthandler.enable()
+    if hasattr(signal, "SIGUSR1"):
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out")
     root = Path(__file__).resolve().parents[2]
@@ -704,7 +549,7 @@ def main() -> None:
     ap.add_argument("--no-pair-bias", action="store_true")
     ap.add_argument("--no-last-token", action="store_true")
     ap.add_argument("--no-qk-norm", action="store_true")
-    # Optimizer & schedules (Muon by default in v6!)
+    # Optimizer & schedules (Muon by default in v6)
     ap.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
     ap.add_argument("--muon-lr-ratio", type=float, default=1.0)
     ap.add_argument("--muon-momentum", type=float, default=0.95)
@@ -719,7 +564,7 @@ def main() -> None:
     ap.add_argument("--lr-mult-max", type=float, default=1.5)
     ap.add_argument("--target-kl", type=float, default=0.01)
     ap.add_argument("--kl-early-stop", type=float, default=2.0)
-    # SPO/PPO & value / aux losses
+    # PPO/SPO & value / aux losses
     ap.add_argument("--policy-loss", choices=("spo", "ppo"), default="ppo")
     ap.add_argument("--lambda-adv", type=float, default=0.5)
     ap.add_argument("--lambda-value", type=float, default=0.8)
@@ -739,17 +584,15 @@ def main() -> None:
     ap.add_argument("--adv-norm", action="store_true", default=True)
     ap.add_argument("--adv-z-clip", type=float, default=4.0)
     ap.add_argument("--adv-target-rms", type=float, default=0.15)
-    # v6 Variance Reduction: optional PrivCritic + unified 16-dim Dice+Luck control variate + optional PPG Aux passes
+    # Optional v6 extras (off by default in Clean v6; 1-flag A/B switches)
     ap.add_argument("--priv-critic", action="store_true", default=False)
     ap.add_argument("--no-priv-critic", action="store_false", dest="priv_critic")
-    ap.add_argument("--critic-warmup", type=int, default=50, help="iters of PrivCritic training before driving policy advantages")
-    ap.add_argument("--critic-epochs", type=int, default=2, help="standalone PrivCritic epochs per iter on detached CLS features")
+    ap.add_argument("--critic-warmup", type=int, default=50)
+    ap.add_argument("--critic-epochs", type=int, default=2)
     ap.add_argument("--critic-lr", type=float, default=3e-4)
     ap.add_argument("--critic-act-dropout", type=float, default=0.1)
-    ap.add_argument("--dice-luck-k", type=int, default=1, help="fresh RNG seeds per turn for unified 16-dim dice+luck control variate (0: off)")
-    ap.add_argument("--luck-warmup", type=int, default=10, help="iters before LuckCorrector applies out-of-sample correction")
     ap.add_argument("--aux-every", type=int, default=0, help="PPG full-trunk aux pass every N iters (0: off)")
-    ap.add_argument("--aux-clone-kl", type=float, default=1.0, help="policy-cloning KL weight during PPG aux pass")
+    ap.add_argument("--aux-clone-kl", type=float, default=1.0)
     # Two-phase anti-cycling Nash magnet: Anchored -> Continuous MMD
     ap.add_argument("--anchor-iters", type=int, default=200)
     ap.add_argument("--anchor-start", type=float, default=0.5)
@@ -832,16 +675,10 @@ def main() -> None:
         anchor_model = LoxiasModel(cfg).to(device).eval().requires_grad_(False)
         anchor_model.load_state_dict(model.state_dict())
 
-    # Standalone training-only Privileged Critic (zero inference footprint, physically isolated from actor trunk)
     priv_critic, critic_opt = None, None
     if args.priv_critic:
         priv_critic = PrivCritic(cfg).to(device)
         critic_opt = torch.optim.AdamW(priv_critic.parameters(), lr=args.critic_lr, weight_decay=args.weight_decay)
-
-    luck_corrector = luckmod.LuckCorrector(
-        cfg.d, cfg.n_moves, device, epochs=1.0, batch=1024, lr=3e-4,
-        warmup=args.luck_warmup, seed=args.seed, n_out=N_DICE_LUCK,
-    ) if args.dice_luck_k > 0 else None
 
     fused = (args.optimizer != "muon") and (args.fused_adam == "on" or (args.fused_adam == "auto" and device.type == "cuda"))
     if args.optimizer == "muon":
@@ -876,11 +713,6 @@ def main() -> None:
                     critic_opt.load_state_dict(ck["priv_critic_opt"])
                 except Exception:  # noqa: BLE001
                     pass
-        if luck_corrector is not None and "luck" in ck:
-            try:
-                luck_corrector.load_state_dict(ck["luck"])
-            except Exception:  # noqa: BLE001
-                pass
         opt_loaded = load_optimizer(opt, ck["opt"], opt_params)
         state = ck["state"]
         state.setdefault("games", 0)
@@ -913,8 +745,6 @@ def main() -> None:
         act_fn=act_fn, act_feat_fn=act_feat_fn,
         collect_priv=(cfg.belief_heads or args.priv_critic),
         use_critic=args.priv_critic,
-        dice_luck_k=args.dice_luck_k,
-        seed=args.seed,
     )
 
     pool, pool_model = None, None
@@ -973,8 +803,6 @@ def main() -> None:
         if priv_critic is not None:
             payload["priv_critic"] = priv_critic.state_dict()
             payload["priv_critic_opt"] = critic_opt.state_dict()
-        if luck_corrector is not None:
-            payload["luck"] = luck_corrector.state_dict()
         if pool is not None:
             payload["pool"] = pool.state_dict()
             if pool.externals:
@@ -1010,9 +838,9 @@ def main() -> None:
     log(out, f"train_v6: LoxiasModel {count_parameters(model):,} params (d={cfg.d} L={cfg.layers} ff={cfg.ff} "
              f"last={cfg.last_token} qk_norm={cfg.qk_norm} pair_bias={cfg.pair_bias} oppact={cfg.oppact_head} "
              f"katago={cfg.katago_heads} belief={cfg.belief_heads}); opt={args.optimizer} pol={args.policy_loss} "
-             f"priv_critic={args.priv_critic}(w={args.critic_warmup}) dice_luck_k={args.dice_luck_k} "
-             f"aux_every={args.aux_every} trunk_scale={model.value_trunk_scale:g} overlap={args.overlap} "
-             f"bs={args.batch_size}x{args.accum} mmd={args.mmd_kl:g}@{args.mmd_ema:g} ent={args.target_entropy:g} "
+             f"priv_critic={args.priv_critic}(w={args.critic_warmup}) aux_every={args.aux_every} "
+             f"trunk_scale={model.value_trunk_scale:g} overlap={args.overlap} bs={args.batch_size}x{args.accum} "
+             f"mmd={args.mmd_kl:g}@{args.mmd_ema:g} ent={args.target_entropy:g} "
              f"pool={args.pool_frac:g}(n={args.pool_size},ext={ext_names}); {args.games}x{args.turns} on {device} ({threads}t)")
 
     if state["iteration"] == 0 and args.eval_every > 0:
@@ -1024,6 +852,13 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _stop)
     mmd_model = ema_extra.get(args.mmd_ema)
     use_spo = args.policy_loss == "spo"
+    # Wait until every compiled graph (warm + full RL + optional aux) has compiled single-threaded before spawning
+    # background actor threads — prevents PyTorch Inductor fork-while-threaded CUDA deadlocks.
+    start_iter_this_proc = state["iteration"]
+    sync_until = max(args.value_warmup + 1, start_iter_this_proc + 1)
+    if args.aux_every > 0:
+        first_aux = ((max(args.value_warmup, start_iter_this_proc) // args.aux_every) + 1) * args.aux_every
+        sync_until = max(sync_until, first_aux)
     try:
         while state["iteration"] < args.iterations:
             it = state["iteration"] + 1
@@ -1045,8 +880,8 @@ def main() -> None:
                 pool.update_entry(trained_pool_entry, pg, ps)
             t_act = time.time() - t0
 
-            # Launch next iteration's actor asynchronously BEFORE training starts
-            if args.overlap:
+            # Launch next iteration's actor asynchronously ONLY after all compiled graphs are warmed up
+            if args.overlap and it > sync_until:
                 if pool is not None:
                     if pool_iters_left <= 0 or pool_entry is None:
                         pool_entry = pool.sample_for_collector(pool_model, collector)
@@ -1059,25 +894,15 @@ def main() -> None:
                 collector.swap_buffer()
                 actor = _StatelessActorV6(collector, actor_model, actor_critic, amp, actor_gen, actor_stream, pool_entry=pool_entry)
 
-            # Public value targets (always strictly public) and PrivCritic targets
-            _, tgt_v = targets(b, collector.boot, args.lambda_adv, args.lambda_value, probs_key="probs")
+            # Public value targets (always strictly public) and optional PrivCritic targets
+            adv_v, tgt_v = targets(b, collector.boot, args.lambda_adv, args.lambda_value, probs_key="probs")
             use_critic_adv = (priv_critic is not None) and (state["critic_iters"] >= args.critic_warmup)
             if priv_critic is not None:
-                _, tgt_c = targets(b, collector.boot, args.lambda_adv, args.lambda_value, probs_key="cprobs")
+                adv_c, tgt_c = targets(b, collector.boot, args.lambda_adv, args.lambda_value, probs_key="cprobs")
+                adv = adv_c if use_critic_adv else adv_v
             else:
-                tgt_c = tgt_v
-            probs_key = "cprobs" if use_critic_adv else "probs"
+                adv, tgt_c = adv_v, tgt_v
 
-            # Unified 16-dim zero-bias dice+luck control variate (out-of-sample, auto variance-gated)
-            luck_corr = None
-            luck_stats = None
-            if luck_corrector is not None:
-                delta_raw, _ = targets(b, collector.boot, 0.0, args.lambda_value, probs_key=probs_key)
-                D_luck = build_dice_luck_batch(b)
-                luck_corr, luck_stats = luck_corrector.correct(delta_raw, D_luck)
-                luck_corrector.fit(delta_raw, D_luck)
-
-            adv, _ = targets(b, collector.boot, args.lambda_adv, args.lambda_value, probs_key=probs_key, luck=luck_corr)
             eligible = b["valid"] & ~b["forced"]
             adv, keep, thr, cap, adv_scale = cap_and_filter(
                 adv, eligible, args.adv_cap_quantile, args.filter_quantile, args.filter_min,
@@ -1239,7 +1064,7 @@ def main() -> None:
                         early_stopped = True
                         break
 
-            # Measure post-policy KL for adaptive lr_mult BEFORE any PPG aux pass
+            # Measure post-policy KL for adaptive lr_mult
             with torch.no_grad():
                 ns = min(bs, used)
                 si = perm[:ns]
@@ -1251,7 +1076,7 @@ def main() -> None:
                 kl_iter = float(((p_a * (lp_a - ref_s)).masked_fill(~leg_s, 0.0).sum(-1) * (~f_frc[si]).float()).sum()
                                 / (~f_frc[si]).float().sum().clamp_min(1.0))
 
-            # Fast standalone PrivCritic passes on detached CLS features (~0.05s, zero trunk leakage)
+            # Optional standalone PrivCritic passes on detached CLS features
             crit_ce = 0.0
             if priv_critic is not None:
                 crit_ce = train_priv_critic_epochs(
@@ -1261,7 +1086,7 @@ def main() -> None:
                 )
                 state["critic_iters"] += 1
 
-            # Optional PPG-style full-trunk auxiliary pass every --aux-every iters (anchored by policy-cloning KL)
+            # Optional PPG-style full-trunk auxiliary pass every --aux-every iters
             aux_note = ""
             if not warm and args.aux_every > 0 and it % args.aux_every == 0:
                 model.eval()
@@ -1349,13 +1174,6 @@ def main() -> None:
                 p_lbl = trained_pool_entry["name"] if trained_pool_entry.get("external") else f"snap_{trained_pool_entry['iter']}"
                 pool_note = f" | pool({p_lbl}, n={len(pool)}, wr {100 * trained_pool_entry['wr']:.1f}%/{trained_pool_entry['games']}g)"
             crit_note = f" crit {crit_ce:.4f}{'*' if use_critic_adv else ''}" if priv_critic is not None else ""
-            luck_note = ""
-            if luck_stats is not None:
-                if "ratio" in luck_stats:
-                    bz = f" z={luck_stats['bias_z']:.1f}" if "bias_z" in luck_stats else ""
-                    luck_note = f" | luck r={luck_stats['ratio']:.3f}{'*' if luck_corr is not None else ''}{bz}"
-                else:
-                    luck_note = f" | luck warm({luck_stats['fitted']}/{args.luck_warmup})"
             mult_note = f"x{lr_mult_used:.2f}" if abs(state["lr_mult"] - lr_mult_used) < 1e-6 else f"x{lr_mult_used:.2f}->{state['lr_mult']:.2f}"
             log(out, f"iter {it} dec {n_dec:,} (kept {int(f_keep.sum()):,}, x{adv_scale:.3f}) games {games_it:,} ({gps:,.0f} g/s, {dps:,.0f} dec/s) | "
                      f"loss {sums['loss'] / steps:.4f} vce {sums['vce'] / steps:.4f}{crit_note} ent {sums['ent'] / steps:.3f} "
@@ -1363,7 +1181,7 @@ def main() -> None:
                      f"{ref_tag}({ref_kl_w:.3f}) {sums['ref_kl'] / steps:.4f} opp {sums['opp'] / steps:.4f} "
                      f"kt {sums['kt'] / steps:.4f} bel {sums['bel'] / steps:.4f} | "
                      f"lr {lr:.2e} ({mult_note}) mag {magnet:.4f} steps {steps}{'!' if early_stopped else ''} | "
-                     f"act {t_act:.1f}s tr {t_tr:.1f}s mem {mem:.1f}GiB{luck_note}{aux_note}{pool_note}")
+                     f"act {t_act:.1f}s tr {t_tr:.1f}s mem {mem:.1f}GiB{aux_note}{pool_note}")
 
             if args.save_every > 0 and it % args.save_every == 0:
                 save_latest()

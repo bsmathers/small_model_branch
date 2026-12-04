@@ -3,8 +3,8 @@
 # Starts itself in the background and returns; run it again after a stop to resume.
 #   0. distill_v6: Born-Again Muon DAgger distillation from v5 (/root/work/v5/rl/latest.pt if present, else BASE)
 #                  into v6 LoxiasModel (19th last-turn token + QK-Norm + belief + oppact + katago) -> $OUT/distill/best.pt
-#   1. train_v6:   high-throughput stateless Muon PPO ("Clean v6") with unified 16-dim zero-bias dice+luck control
-#                  variate (K=1) + fixed overlap KL + log-spaced PFSP pool (optional: PRIV_CRITIC=1, POLICY_LOSS=spo, AUX_EVERY=4) -> $OUT/rl
+#   1. train_v6:   high-throughput stateless Muon PPO ("Clean v6") with fixed overlap KL + log-spaced PFSP pool +
+#                  recurrent v1 anchor (optional A/B: PRIV_CRITIC=1, POLICY_LOSS=spo, AUX_EVERY=4) -> $OUT/rl
 #
 # End stage 0 early and proceed to stage 1: ./selfplay/launch_v6.sh stage1
 # Follow: tail -f $LOG (or $OUT/distill/log.txt, $OUT/rl/log.txt)
@@ -28,7 +28,7 @@ WIDTH=${WIDTH:-320}; LAYERS=${LAYERS:-8}; FF=${FF:-896}; EMB=${EMB:-32}
 GATE=${GATE:-0.495}; DISTILL_ITERS=${DISTILL_ITERS:-400}
 DISTILL_GAMES=${DISTILL_GAMES:-4096}; DISTILL_TURNS=${DISTILL_TURNS:-32}; DISTILL_BS=${DISTILL_BS:-4096}
 DISTILL_OPT=${DISTILL_OPT:-muon}; DISTILL_MUON_RATIO=${DISTILL_MUON_RATIO:-1.5}
-# Stage 1 Clean v6: stateless Muon PPO + Dice+Luck(K=1) + Anchored->MMD (optional A/B: PRIV_CRITIC=1 POLICY_LOSS=spo AUX_EVERY=4)
+# Stage 1 Clean v6: stateless Muon PPO + Anchored->MMD (optional A/B: PRIV_CRITIC=1 POLICY_LOSS=spo AUX_EVERY=4)
 GAMES=${GAMES:-4096}; TURNS=${TURNS:-32}; BS=${BS:-4096}; ACCUM=${ACCUM:-8}
 RL_OPT=${RL_OPT:-muon}; RL_MUON_RATIO=${RL_MUON_RATIO:-1.0}
 POLICY_LOSS=${POLICY_LOSS:-ppo}
@@ -36,7 +36,6 @@ LR_MAX=${LR_MAX:-5e-5}; LR_MIN=${LR_MIN:-3e-6}; TOTAL_DEC=${TOTAL_DEC:-10e9}
 LR_MULT_MAX=${LR_MULT_MAX:-1.5}; KL_EARLY_STOP=${KL_EARLY_STOP:-2.0}
 VALUE_TRUNK_SCALE=${VALUE_TRUNK_SCALE:-0.5}; OPPACT_W=${OPPACT_W:-0.10}; KATAGO_W=${KATAGO_W:-0.12}; BELIEF_W=${BELIEF_W:-0.05}
 PRIV_CRITIC=${PRIV_CRITIC:-0}; CRITIC_WARMUP=${CRITIC_WARMUP:-50}; CRITIC_EPOCHS=${CRITIC_EPOCHS:-2}; CRITIC_LR=${CRITIC_LR:-3e-4}
-DICE_LUCK_K=${DICE_LUCK_K:-1}; LUCK_WARMUP=${LUCK_WARMUP:-10}
 AUX_EVERY=${AUX_EVERY:-0}; AUX_CLONE_KL=${AUX_CLONE_KL:-1.0}
 ANCHOR_ITERS=${ANCHOR_ITERS:-200}; ANCHOR_START=${ANCHOR_START:-0.5}; ANCHOR_END=${ANCHOR_END:-0.005}
 MMD_KL=${MMD_KL:-0.005}; MMD_EMA=${MMD_EMA:-0.9995}; TARGET_ENT=${TARGET_ENT:-0.24}
@@ -68,7 +67,6 @@ fi
 set -uo pipefail
 cd "$(dirname "$0")/.."
 export PYTHONPATH="$PWD:${PYTHONPATH:-}"
-export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 say() { echo "$(date '+%F %T') $*"; }
 [ -f "$TEACHER" ] || { say "no teacher model at $TEACHER (set TEACHER=...)"; exit 1; }
 
@@ -118,14 +116,13 @@ CRITIC_ARGS=(--no-priv-critic)
 if [ "$PRIV_CRITIC" = "1" ]; then
   CRITIC_ARGS=(--priv-critic --critic-warmup "$CRITIC_WARMUP" --critic-epochs "$CRITIC_EPOCHS" --critic-lr "$CRITIC_LR")
 fi
-say "stage 1: train_v6 from $OUT/distill/best.pt (opt=$RL_OPT pol=$POLICY_LOSS ${GAMES}x${TURNS} bs=${BS}x${ACCUM} priv_critic=${PRIV_CRITIC} dice_k=${DICE_LUCK_K} aux=${AUX_EVERY} mmd=${MMD_KL}@${MMD_EMA} ent=${TARGET_ENT}) -> $OUT/rl"
+say "stage 1: train_v6 from $OUT/distill/best.pt (opt=$RL_OPT pol=$POLICY_LOSS ${GAMES}x${TURNS} bs=${BS}x${ACCUM} priv_critic=${PRIV_CRITIC} aux=${AUX_EVERY} mmd=${MMD_KL}@${MMD_EMA} ent=${TARGET_ENT}) -> $OUT/rl"
 $PYTHON selfplay/py/train_v6.py "$OUT/rl" --init "$OUT/distill/best.pt" \
   --games "$GAMES" --turns "$TURNS" --batch-size "$BS" --accum "$ACCUM" \
   --optimizer "$RL_OPT" --muon-lr-ratio "$RL_MUON_RATIO" --policy-loss "$POLICY_LOSS" \
   --value-warmup 3 --value-weight 2.0 --value-trunk-scale "$VALUE_TRUNK_SCALE" \
   --oppact-weight "$OPPACT_W" --katago-weight "$KATAGO_W" --belief-weight "$BELIEF_W" \
   "${CRITIC_ARGS[@]}" \
-  --dice-luck-k "$DICE_LUCK_K" --luck-warmup "$LUCK_WARMUP" \
   --aux-every "$AUX_EVERY" --aux-clone-kl "$AUX_CLONE_KL" \
   --filter-quantile 0.25 --adv-cap-quantile 0.95 --adv-target-rms 0.15 \
   --lr-schedule cosine --lr-max "$LR_MAX" --lr-min "$LR_MIN" --lr-warmup-iters 50 --lr-total-decisions "$TOTAL_DEC" \
