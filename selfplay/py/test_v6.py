@@ -117,11 +117,13 @@ def test_priv_critic_zero_leak_and_spo():
         lp_old[:, 0] -= 1.0
         lp_old = lp_old.half()
 
+    t0 = torch.tensor(0.0)
+    t1 = torch.tensor(1.0)
     m.zero_grad(set_to_none=True)
     loss_ppo, *_ = flat_ppo_step_v6(
         m, ids, floats.half(), legal, action, lp_old, lp_cur, adv, tgt_c, keep, oppact,
-        priv_ids, priv_floats.half(), lp_cur, z6, z6, z6, z6, z, z,
-        False, False, 0.2, 0.0, 0.0, 1.0, 0.0, True, 0.0, 0.0, 0.0, 0.0,
+        priv_ids, priv_floats.half(), lp_cur.float(), z6, z6, z6, z6, z, z,
+        False, False, 0.2, 0.0, t0, t1, 0.0, True, 0.0, 0.0, 0.0, t0,
     )
     loss_ppo.backward()
     g_ppo = float(m.move_head[1].weight.grad.norm())
@@ -129,8 +131,8 @@ def test_priv_critic_zero_leak_and_spo():
     m.zero_grad(set_to_none=True)
     loss_spo, *_ = flat_ppo_step_v6(
         m, ids, floats.half(), legal, action, lp_old, lp_cur, adv, tgt_c, keep, oppact,
-        priv_ids, priv_floats.half(), lp_cur, z6, z6, z6, z6, z, z,
-        False, True, 0.2, 0.0, 0.0, 1.0, 0.0, True, 0.0, 0.0, 0.0, 0.0,
+        priv_ids, priv_floats.half(), lp_cur.float(), z6, z6, z6, z6, z, z,
+        False, True, 0.2, 0.0, t0, t1, 0.0, True, 0.0, 0.0, 0.0, t0,
     )
     loss_spo.backward()
     g_spo = float(m.move_head[1].weight.grad.norm())
@@ -175,13 +177,13 @@ def test_end_to_end_v6_cli_pipeline():
         loaded = evalmod.load_selfplay(best_pt, torch.device("cpu"))
         assert isinstance(loaded, LoxiasModel) and loaded.cfg.last_token and loaded.cfg.qk_norm and loaded.cfg.belief_heads
 
-        # 2) Clean v6 (default): Muon + PPO + overlap past sync_until + PFSP + recurrent v1 anchor + resume
+        # 2) Clean v6 (default --no-overlap): Muon + PPO + PFSP + recurrent v1 anchor + resume
         cmd_clean = [
             py, str(HERE / "train_v6.py"), clean_out,
             "--init", best_pt,
             "--games", "32", "--turns", "32", "--batch-size", "128", "--accum", "2",
             "--threads", "2", "--lanes", "1", "--compile", "off", "--device", "cpu",
-            "--optimizer", "muon", "--policy-loss", "ppo", "--overlap",
+            "--optimizer", "muon", "--policy-loss", "ppo", "--no-overlap",
             "--value-warmup", "1", "--no-priv-critic", "--aux-every", "0",
             "--anchor-iters", "2", "--mmd-kl", "0.005", "--mmd-ema", "0.9995",
             "--pool-frac", "0.50", "--pool-size", "4", "--pool-every", "1", "--pool-switch-every", "1",

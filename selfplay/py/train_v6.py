@@ -370,11 +370,13 @@ def flat_ppo_step_v6(
     ids, floats, legal_u8, action, lp_old, lp_cur, adv, tgt, keep, oppact,
     priv_ids, priv_floats, ref_logp,
     kt_own, kt_own_m, kt_opp, kt_opp_m, kt_margin, kt_ok,
-    amp: bool, use_spo: bool, clip: float, kl_coef: float, magnet: float,
-    policy_weight: float, value_weight: float, value_all: bool,
-    oppact_weight: float, katago_weight: float, belief_weight: float, ref_kl_weight: float,
+    amp: bool, use_spo: bool, clip: float, kl_coef: float, magnet: torch.Tensor,
+    policy_weight: torch.Tensor, value_weight: float, value_all: bool,
+    oppact_weight: float, katago_weight: float, belief_weight: float, ref_kl_weight: torch.Tensor,
 ):
-    """Single compiled flat-batch PPO/SPO + public value + oppact + KataGo + belief + Anchor/MMD KL step."""
+    """Single compiled flat-batch PPO/SPO + public value + oppact + KataGo + belief + Anchor/MMD KL step.
+    Dynamic per-iter scalars (magnet, policy_weight, ref_kl_weight) are passed as 0-D tensors so torch.compile
+    compiles ONCE and never triggers Dynamo float-guard recompilations or eager fallback."""
     use_opp = oppact_weight > 0 and hasattr(model, "oppact")
     use_kt = katago_weight > 0 and hasattr(model, "katago_own")
     use_bel = belief_weight > 0 and hasattr(model, "belief_species")
@@ -407,13 +409,9 @@ def flat_ppo_step_v6(
     vt = -(tgt.float() * torch.log_softmax(value, -1)).sum(-1)
     val_loss = vt.mean() if value_all else (vt * sel).sum() / n_pol
 
-    loss = policy_weight * pol_term + value_weight * val_loss
-
-    ref_kl_val = torch.zeros((), device=ids.device)
-    if ref_kl_weight > 0.0 and policy_weight > 0.0:
-        kl_r = (p * (logp - ref_logp.float())).masked_fill(~legal, 0.0).sum(-1)
-        ref_kl_val = (kl_r * sel).sum() / n_pol
-        loss = loss + (ref_kl_weight * policy_weight) * ref_kl_val
+    kl_r = (p * (logp - ref_logp.float())).masked_fill(~legal, 0.0).sum(-1)
+    ref_kl_val = (kl_r * sel).sum() / n_pol
+    loss = policy_weight * (pol_term + ref_kl_weight * ref_kl_val) + value_weight * val_loss
 
     opp_val = torch.zeros((), device=ids.device)
     kt_val = torch.zeros((), device=ids.device)
@@ -616,7 +614,7 @@ def main() -> None:
     ap.add_argument("--eval-seed", type=int, default=12345)
     ap.add_argument("--save-every", type=int, default=100)
     ap.add_argument("--compile", choices=("auto", "on", "off"), default="auto")
-    ap.add_argument("--overlap", action="store_true", default=True)
+    ap.add_argument("--overlap", action="store_true", default=False)
     ap.add_argument("--no-overlap", action="store_false", dest="overlap")
     ap.add_argument("--max-turns", type=int, default=1000)
     ap.add_argument("--seed", type=int, default=0)
@@ -989,6 +987,9 @@ def main() -> None:
 
             model.train()
             zero = torch.zeros((), device=device)
+            t_magnet = torch.tensor(magnet, dtype=torch.float32, device=device)
+            t_pol_w = torch.tensor(0.0 if warm else 1.0, dtype=torch.float32, device=device)
+            t_ref_kl = torch.tensor(ref_kl_w, dtype=torch.float32, device=device)
             sums = {k: zero for k in ("loss", "vce", "clip", "kl", "ent", "ref_kl", "opp", "kt", "bel", "skipped")}
             ran_steps = 0
             early_stopped = False
@@ -1012,14 +1013,14 @@ def main() -> None:
                             rl, _ = ref_fn(ref_net, f_ids[ix], f_fl[ix].float(), f_leg[ix], amp)
                             ref_lp = torch.log_softmax(rl.float().masked_fill(f_leg[ix] == 0, NEG), -1).clamp_min(NEG)
                     else:
-                        ref_lp = mb_lp_cur
+                        ref_lp = mb_lp_cur.float()
                     loss_p, vce_p, clp_p, kl_p, ent_p, ref_p, opp_p, kt_p, bel_p = step_fn(
                         model, f_ids[ix], f_fl[ix], f_leg[ix], f_act[ix], f_lp[ix], mb_lp_cur, f_adv[ix], f_tgt_v[ix],
                         f_keep[ix], f_opp[ix], f_pid[ix], f_pfl[ix], ref_lp,
                         f_ko[ix], f_kom[ix], f_kp[ix], f_kpm[ix], f_km[ix], f_kok[ix],
-                        amp, use_spo, args.clip, args.kl_behavior, magnet,
-                        0.0 if warm else 1.0, args.value_weight, args.value_all,
-                        args.oppact_weight, args.katago_weight, args.belief_weight, ref_kl_w,
+                        amp, use_spo, args.clip, args.kl_behavior, t_magnet,
+                        t_pol_w, args.value_weight, args.value_all,
+                        args.oppact_weight, args.katago_weight, args.belief_weight, t_ref_kl,
                     )
                     (loss_p / parts).backward()
                     step_loss = step_loss + loss_p.detach() / parts

@@ -118,7 +118,7 @@ if [ "$PRIV_CRITIC" = "1" ]; then
 fi
 say "stage 1: train_v6 from $OUT/distill/best.pt (opt=$RL_OPT pol=$POLICY_LOSS ${GAMES}x${TURNS} bs=${BS}x${ACCUM} priv_critic=${PRIV_CRITIC} aux=${AUX_EVERY} mmd=${MMD_KL}@${MMD_EMA} ent=${TARGET_ENT}) -> $OUT/rl"
 $PYTHON selfplay/py/train_v6.py "$OUT/rl" --init "$OUT/distill/best.pt" \
-  --games "$GAMES" --turns "$TURNS" --batch-size "$BS" --accum "$ACCUM" \
+  --no-overlap --games "$GAMES" --turns "$TURNS" --batch-size "$BS" --accum "$ACCUM" \
   --optimizer "$RL_OPT" --muon-lr-ratio "$RL_MUON_RATIO" --policy-loss "$POLICY_LOSS" \
   --value-warmup 3 --value-weight 2.0 --value-trunk-scale "$VALUE_TRUNK_SCALE" \
   --oppact-weight "$OPPACT_W" --katago-weight "$KATAGO_W" --belief-weight "$BELIEF_W" \
