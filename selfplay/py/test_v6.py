@@ -273,7 +273,27 @@ def test_end_to_end_v6_cli_pipeline():
         # Verify saved ema checkpoint is pure public LoxiasModel loadable by evaluate.py
         ema_loaded = evalmod.load_selfplay(os.path.join(r_out, "ema_4.pt"), torch.device("cpu"))
         assert isinstance(ema_loaded, LoxiasModel) and not hasattr(ema_loaded, "critic")
-    print("4. end-to-end v6 CLI pipeline (Born-Again distill_v6 + Muon SPO + PrivCritic + Dice+Luck + PPG aux + overlap PFSP + resume): ok")
+        # 4) Verify default Clean v6 path (Muon + PPO + --no-priv-critic + --dice-luck-k 1 + --aux-every 0)
+        clean_out = os.path.join(td, "rl_v6_clean")
+        cmd_clean = [
+            py, str(HERE / "train_v6.py"), clean_out,
+            "--init", best_pt,
+            "--games", "32", "--turns", "32", "--batch-size", "128", "--accum", "2",
+            "--threads", "2", "--lanes", "1", "--compile", "off", "--device", "cpu",
+            "--optimizer", "muon", "--policy-loss", "ppo", "--overlap",
+            "--value-warmup", "0", "--no-priv-critic", "--dice-luck-k", "1", "--luck-warmup", "1",
+            "--aux-every", "0", "--pool-frac", "0.50", "--pool-size", "4", "--pool-every", "1", "--pool-switch-every", "1",
+            "--pool-anchor", f"v1=sp:{V1_MODEL}",
+            "--eval-opponent", "none", "--eval-every", "0", "--save-every", "2",
+            "--tables", TABLES, "--teams-a", TEAMS[0], "--teams-b", TEAMS[1],
+            "--iterations", "3",
+        ]
+        subprocess.run(cmd_clean, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        ck_c = torch.load(os.path.join(clean_out, "latest.pt"), map_location="cpu", weights_only=False)
+        assert ck_c["state"]["iteration"] == 3 and "priv_critic" not in ck_c and ck_c["luck"]["fitted"] == 3
+        clean_log = Path(clean_out, "log.txt").read_text()
+        assert "luck r=" in clean_log and "aux(" not in clean_log and "crit " not in clean_log, clean_log
+    print("4. end-to-end v6 CLI pipeline (Born-Again distill_v6 + Clean v6 + Maximal v6 + resume): ok")
 
 
 def main():

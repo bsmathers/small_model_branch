@@ -720,7 +720,7 @@ def main() -> None:
     ap.add_argument("--target-kl", type=float, default=0.01)
     ap.add_argument("--kl-early-stop", type=float, default=2.0)
     # SPO/PPO & value / aux losses
-    ap.add_argument("--policy-loss", choices=("spo", "ppo"), default="spo")
+    ap.add_argument("--policy-loss", choices=("spo", "ppo"), default="ppo")
     ap.add_argument("--lambda-adv", type=float, default=0.5)
     ap.add_argument("--lambda-value", type=float, default=0.8)
     ap.add_argument("--clip", type=float, default=0.2)
@@ -739,16 +739,16 @@ def main() -> None:
     ap.add_argument("--adv-norm", action="store_true", default=True)
     ap.add_argument("--adv-z-clip", type=float, default=4.0)
     ap.add_argument("--adv-target-rms", type=float, default=0.15)
-    # v6 Variance Reduction: PrivCritic + unified 16-dim Dice+Luck control variate + PPG Aux passes
-    ap.add_argument("--priv-critic", action="store_true", default=True)
+    # v6 Variance Reduction: optional PrivCritic + unified 16-dim Dice+Luck control variate + optional PPG Aux passes
+    ap.add_argument("--priv-critic", action="store_true", default=False)
     ap.add_argument("--no-priv-critic", action="store_false", dest="priv_critic")
     ap.add_argument("--critic-warmup", type=int, default=50, help="iters of PrivCritic training before driving policy advantages")
     ap.add_argument("--critic-epochs", type=int, default=2, help="standalone PrivCritic epochs per iter on detached CLS features")
     ap.add_argument("--critic-lr", type=float, default=3e-4)
     ap.add_argument("--critic-act-dropout", type=float, default=0.1)
-    ap.add_argument("--dice-luck-k", type=int, default=2, help="fresh RNG seeds per turn for unified 16-dim dice+luck control variate (0: off)")
+    ap.add_argument("--dice-luck-k", type=int, default=1, help="fresh RNG seeds per turn for unified 16-dim dice+luck control variate (0: off)")
     ap.add_argument("--luck-warmup", type=int, default=10, help="iters before LuckCorrector applies out-of-sample correction")
-    ap.add_argument("--aux-every", type=int, default=4, help="PPG full-trunk aux pass every N iters (0: off)")
+    ap.add_argument("--aux-every", type=int, default=0, help="PPG full-trunk aux pass every N iters (0: off)")
     ap.add_argument("--aux-clone-kl", type=float, default=1.0, help="policy-cloning KL weight during PPG aux pass")
     # Two-phase anti-cycling Nash magnet: Anchored -> Continuous MMD
     ap.add_argument("--anchor-iters", type=int, default=200)
