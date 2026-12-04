@@ -5,12 +5,13 @@ every decision is evaluated independently in a single flat GPU batch from the pu
 the damage matrix and v4 public extra features: opponent revealed move PP, sleep/Rest/confusion/bind/disable durations,
 Sleep/Freeze clauses, effective speeds, turn fraction).
 
-Token layout (18 tokens):
+Token layout (18 tokens in v5, 19 tokens in v6 with last_token=True):
   0      global token (CLS aggregator -> value head, opponent-action head, KataGo margin, belief species)
   1      field token (39 board field floats + 15 v4 extra field floats)
   2..5   4 active move tokens (move emb, PP fraction, damage vs all 6 opponents, present flag -> move_head: 4 logits)
   6..11  6 own Pokemon tokens (slot 0 active, 1..5 reserves -> switch_head on 7..12: 5 logits; KataGo own on 6..12)
   12..17 6 opponent Pokemon tokens (revealed slots -> KataGo opp on 12..18, belief moves on 12..18)
+  18     (optional, v6 last_token=True) previous-turn summary token (6 last IDs + 34 last floats: actions, HP deltas, faints, cant reasons)
 
 Move (4) + Switch (5) logits form one 9-way policy distribution over legal choices (matching Loxias).
 Optional AlphaFold2-style 2D pairwise damage attention bias injects exact (own_i, opp_j) matchup features into SDPA.
@@ -46,6 +47,8 @@ class LoxiasConfig:
     oppact_head: bool = True
     katago_heads: bool = True
     belief_heads: bool = False
+    last_token: bool = False  # (v6: 19th token encoding i["last"] + f["last"] previous-turn moves, HP deltas, cant reasons)
+    qk_norm: bool = False     # (v6: per-head RMSNorm on Q and K before SDPA for long-horizon RL / Muon stability)
 
     @property
     def n_oppact(self) -> int:
@@ -56,14 +59,30 @@ class LoxiasConfig:
         return self.d // 32
 
 
-class LoxiasBlock(nn.Module):
-    """Pre-LayerNorm transformer block with optional additive attention bias [B, H, N, N]."""
+class RMSNorm(nn.Module):
+    """Per-head RMSNorm for QK-Norm (PyTorch-version-agnostic, torch.compile and bf16 friendly)."""
 
-    def __init__(self, d: int, heads: int, ff: int):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        y = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (y * self.weight.float()).to(x.dtype)
+
+
+class LoxiasBlock(nn.Module):
+    """Pre-LayerNorm transformer block with optional QK-Norm and additive attention bias [B, H, N, N]."""
+
+    def __init__(self, d: int, heads: int, ff: int, qk_norm: bool = False):
         super().__init__()
         self.heads = heads
         self.norm1 = nn.LayerNorm(d)
         self.qkv = nn.Linear(d, 3 * d)
+        self.q_norm = RMSNorm(d // heads) if qk_norm else None
+        self.k_norm = RMSNorm(d // heads) if qk_norm else None
         self.proj = nn.Linear(d, d)
         self.norm2 = nn.LayerNorm(d)
         self.ff1 = nn.Linear(d, ff)
@@ -72,6 +91,9 @@ class LoxiasBlock(nn.Module):
     def forward(self, x: torch.Tensor, attn_bias: torch.Tensor | None = None) -> torch.Tensor:
         b, n, d = x.shape
         q, k, v = self.qkv(self.norm1(x)).view(b, n, 3, self.heads, d // self.heads).permute(2, 0, 3, 1, 4)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
         bias = attn_bias.to(q.dtype) if attn_bias is not None else None
         a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         x = x + self.proj(a.transpose(1, 2).reshape(b, n, d))
@@ -102,8 +124,15 @@ class LoxiasModel(nn.Module):
         self.own_in = nn.Linear(own_w, d)
         self.opp_in = nn.Linear(opp_w, d)
         self.field_in = nn.Linear(field_w, d)
+        if cfg.last_token:
+            # 6 last IDs: own_move, opp_move, own_species, opp_species, own_status, opp_status + 34 last floats
+            last_w = 2 * cfg.emb + 2 * cfg.emb + 2 * cfg.status_emb + 34
+            self.last_in = nn.Linear(last_w, d)
+        else:
+            self.last_in = None
+        self.n_tokens = 19 if cfg.last_token else 18
         self.global_token = nn.Parameter(torch.randn(d) * 0.02)
-        self.role = nn.Parameter(torch.randn(self.N_TOKENS, d) * 0.02)
+        self.role = nn.Parameter(torch.randn(self.n_tokens, d) * 0.02)
 
         if cfg.pair_bias and cfg.damage_matrix:
             self.pair_bias = nn.Linear(8, cfg.heads, bias=False)
@@ -111,7 +140,7 @@ class LoxiasModel(nn.Module):
         else:
             self.pair_bias = None
 
-        self.blocks = nn.ModuleList(LoxiasBlock(d, cfg.heads, cfg.ff) for _ in range(cfg.layers))
+        self.blocks = nn.ModuleList(LoxiasBlock(d, cfg.heads, cfg.ff, qk_norm=cfg.qk_norm) for _ in range(cfg.layers))
         self.final_norm = nn.LayerNorm(d)
 
         # Loxias policy heads: one logit per move token (4) + one logit per bench Pokemon token (5)
@@ -180,14 +209,27 @@ class LoxiasModel(nn.Module):
         field_in = torch.cat([f["field"], f["extra"][..., 48:63]], dim=-1) if self.cfg.extra_features else f["field"]
         field_t = self.field_in(field_in)[:, None, :]  # [B, 1, d]
 
-        # Assemble 18 tokens: [global, field, 4 moves, 6 own, 6 opp]
-        x = torch.cat([self.global_token.expand(b, 1, -1), field_t, move_t, own_t, opp_t], dim=1) + self.role
+        # Assemble 18 (or 19 with last_token) tokens: [global, field, 4 moves, 6 own, 6 opp(, last)]
+        tokens = [self.global_token.expand(b, 1, -1), field_t, move_t, own_t, opp_t]
+        if self.last_in is not None:
+            li = i["last"]
+            last_in = torch.cat([
+                mv(li[:, 0].clamp(0, self.cfg.n_moves - 1)),
+                mv(li[:, 1].clamp(0, self.cfg.n_moves - 1)),
+                sp(li[:, 2].clamp(0, self.cfg.n_species - 1)),
+                sp(li[:, 3].clamp(0, self.cfg.n_species - 1)),
+                st(li[:, 4].clamp(0, self.cfg.n_status - 1)),
+                st(li[:, 5].clamp(0, self.cfg.n_status - 1)),
+                f["last"],
+            ], dim=-1)
+            tokens.append(self.last_in(last_in)[:, None, :])
+        x = torch.cat(tokens, dim=1) + self.role
 
         # Optional 2D pairwise damage attention bias between own (6..12) and opp (12..18)
         attn_bias = None
         if self.pair_bias is not None and dm is not None:
             pb = self.pair_bias(dm).permute(0, 3, 1, 2)  # [B, H, 6, 6]
-            attn_bias = pb.new_zeros(b, self.cfg.heads, self.N_TOKENS, self.N_TOKENS)
+            attn_bias = pb.new_zeros(b, self.cfg.heads, self.n_tokens, self.n_tokens)
             attn_bias[:, :, 6:12, 12:18] = pb
             attn_bias[:, :, 12:18, 6:12] = pb.transpose(-2, -1)
 
@@ -216,3 +258,39 @@ class LoxiasModel(nn.Module):
             return logits, value, h_prev, x
         logits, value = self.forward(ids, floats, legal, features=False)
         return logits, value, h_prev
+
+
+def belief_step_loss(
+    model: LoxiasModel,
+    feat: torch.Tensor,
+    ids: torch.Tensor,
+    priv_ids: torch.Tensor,
+    priv_floats: torch.Tensor,
+) -> torch.Tensor:
+    """Flat-batch belief auxiliary loss: unrevealed opp species (from global token) + revealed opp move sets (OPP_SLICE)."""
+    B = ids.shape[0]
+    cfg = model.cfg
+    pid = priv_ids.long().view(B, 6, 6)
+    pf = priv_floats.float().view(B, 6, 3)
+    team = pid[..., 0]
+    hidden = (pf[..., 1] < 0.5) & (team > 0)
+    sp = torch.zeros(B, cfg.n_species, device=ids.device).scatter_add_(-1, team.clamp(0, cfg.n_species - 1), hidden.float())
+    sp[:, 0] = 0.0
+    bel_sp = sp.clamp_max(1.0)
+
+    rev = ids[:, 36:42].long()
+    match = (rev[:, :, None] == team[:, None, :]) & (rev[:, :, None] > 0)
+    k = match.float().argmax(-1)
+    moves = pid[..., 1:5].gather(1, k[:, :, None].expand(B, 6, 4))  # [B, 6, 4]
+    mv = torch.zeros(B, 6, cfg.n_moves, device=ids.device).scatter_add_(
+        -1, moves.clamp(0, cfg.n_moves - 1), torch.ones_like(moves, dtype=torch.float32)
+    )
+    mv[..., 0] = 0.0
+    bel_mv = mv.clamp_max(1.0)
+    bel_slot = match.any(-1).float()
+
+    ls = model.belief_species(feat[:, model.VAL_IDX]).float()
+    lm = model.belief_moves(feat[:, model.OPP_SLICE]).float()
+    bs = F.binary_cross_entropy_with_logits(ls, bel_sp, reduction="none").mean(-1)
+    bm = (F.binary_cross_entropy_with_logits(lm, bel_mv, reduction="none").mean(-1) * bel_slot).sum(-1) / bel_slot.sum(-1).clamp_min(1.0)
+    return (bs + bm).mean()
