@@ -21,6 +21,7 @@ import muon as muonmod  # noqa: E402
 import train_selfplay as ts  # noqa: E402
 from loxias_model import LoxiasConfig, LoxiasModel  # noqa: E402
 from model import BOARD_FLOATS, DAMAGE_FLOATS, EXTRA_FLOATS, SelfPlayModel, Config, count_parameters, katago_step_loss, katago_targets  # noqa: E402
+from train_v5 import V5OpponentPool, flat_ppo_step  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -154,45 +155,102 @@ def test_end_to_end_v5_cli_smoke():
         loaded = evalmod.load_selfplay(best_pt, torch.device("cpu"))
         assert isinstance(loaded, LoxiasModel) and loaded.cfg.oppact_head and loaded.cfg.katago_heads
 
-        # 2) train_v5.py: iter 1 = Phase 1 Anchored PPO, iter 2 = Phase 2 Continuous MMD slow-EMA, with --overlap + PFSP pool!
+        # 2) train_v5.py: iter 1 = Phase 1 Anchored PPO, iter 2-3 = Phase 2 Continuous MMD slow-EMA,
+        #    with --overlap + PFSP pool + external recurrent anchor!
         cmd_r = [
             py, str(HERE / "train_v5.py"), r_out,
             "--init", best_pt,
-            "--games", "16", "--turns", "16", "--batch-size", "128", "--accum", "2",
+            "--games", "32", "--turns", "32", "--batch-size", "128", "--accum", "2",
             "--threads", "2", "--lanes", "1", "--compile", "off", "--device", "cpu",
             "--optimizer", "adamw", "--overlap",
-            "--value-warmup", "0", "--value-weight", "2.0", "--value-trunk-scale", "0.25",
+            "--value-warmup", "0", "--value-weight", "2.0", "--value-trunk-scale", "0.5",
             "--oppact-weight", "0.10", "--katago-weight", "0.12",
             "--anchor-iters", "1", "--anchor-start", "1.0", "--anchor-end", "0.02",
-            "--mmd-kl", "0.02", "--target-entropy", "0.36",
-            "--pool-frac", "0.25", "--pool-size", "4", "--pool-every", "1",
+            "--mmd-kl", "0.005", "--mmd-ema", "0.9995", "--target-entropy", "0.24",
+            "--pool-frac", "0.50", "--pool-size", "4", "--pool-every", "1", "--pool-switch-every", "1",
+            "--pool-anchor", f"v1=sp:{V1_MODEL}",
             "--eval-opponent", "none", "--eval-every", "0", "--save-every", "1",
             "--tables", TABLES, "--teams-a", TEAMS[0], "--teams-b", TEAMS[1],
-            "--iterations", "2",
+            "--iterations", "3",
         ]
         subprocess.run(cmd_r, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        ck2 = torch.load(os.path.join(r_out, "latest.pt"), map_location="cpu", weights_only=False)
-        assert ck2["state"]["iteration"] == 2 and "anchor" in ck2 and "pool" in ck2 and "0.9999" in ck2["ema_extra"]
-        log_txt = Path(r_out, "log.txt").read_text()
-        assert "anchor(1.000)" in log_txt and "mmd(0.020)" in log_txt, log_txt
-        for line in log_txt.splitlines():
-            if "KL(s) " in line:
-                kls = float(line.split("KL(s) ")[1].split()[0])
-                assert kls < 0.05, f"unexpected KL(s) spike under --overlap: {line}"
-
-        # 3) Resume to iter 3 switching adamw -> muon cleanly!
-        cmd_r_muon = [("muon" if i > 0 and cmd_r[i - 1] == "--optimizer" else x) for i, x in enumerate(cmd_r)]
-        cmd_r_muon[-1] = "3"
-        subprocess.run(cmd_r_muon, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         ck3 = torch.load(os.path.join(r_out, "latest.pt"), map_location="cpu", weights_only=False)
-        assert ck3["state"]["iteration"] == 3 and len(ck3["pool"]) >= 3
-    print("4. end-to-end CLI smoke test (distill_v5 + train_v5 Anchored->MMD + overlap + AdamW->Muon resume): ok")
+        assert ck3["state"]["iteration"] == 3 and "anchor" in ck3 and "pool" in ck3 and "pool_ext" in ck3
+        assert "0.9995" in ck3["ema_extra"] and "0.9999" in ck3["ema_extra"]
+        total_pool_games = sum(e["games"] for e in ck3["pool"]) + sum(e["games"] for e in ck3["pool_ext"])
+        assert total_pool_games > 0, f"PFSP pool recorded 0 games under --overlap: {ck3['pool']} {ck3['pool_ext']}"
+        log_txt = Path(r_out, "log.txt").read_text()
+        assert "anchor(1.000)" in log_txt and "mmd(0.005)" in log_txt, log_txt
+        for line in log_txt.splitlines():
+            if "KL(s) " in line and "KL(i) " in line:
+                kls = float(line.split("KL(s) ")[1].split()[0])
+                kli = float(line.split("KL(i) ")[1].split()[0])
+                assert kls < 0.05, f"unexpected KL(s) spike under --overlap: {line}"
+                # With lp_cur on-policy KL, pre-step avg KL(s) should not exceed post-update KL(i) by stale lag
+                assert kls <= kli + 2e-3, f"stale overlap backward KL detected (KL(s) > KL(i)): {line}"
+
+        # 3) Resume to iter 4 switching adamw -> muon cleanly (and preserving pool_ext stats)!
+        cmd_r_muon = [("muon" if i > 0 and cmd_r[i - 1] == "--optimizer" else x) for i, x in enumerate(cmd_r)]
+        cmd_r_muon[-1] = "4"
+        subprocess.run(cmd_r_muon, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        ck4 = torch.load(os.path.join(r_out, "latest.pt"), map_location="cpu", weights_only=False)
+        assert ck4["state"]["iteration"] == 4 and len(ck4["pool"]) == 4
+        total_pool_games_4 = sum(e["games"] for e in ck4["pool"]) + sum(e["games"] for e in ck4["pool_ext"])
+        assert total_pool_games_4 >= total_pool_games
+    print("4. end-to-end CLI smoke test (distill_v5 + train_v5 Anchored->MMD + overlap PFSP + recurrent anchor + AdamW->Muon resume): ok")
+
+
+def test_overlap_kl_and_logspaced_pool():
+    torch.manual_seed(3)
+    cfg = LoxiasConfig(d=64, layers=2, ff=128, emb=16, value_hidden=64, value_layers=1)
+    m = LoxiasModel(cfg)
+    B = 16
+    ids = torch.randint(0, 8, (B, 78), dtype=torch.int16)
+    floats = torch.randn(B, BOARD_FLOATS + DAMAGE_FLOATS + EXTRA_FLOATS)
+    legal = torch.ones(B, 9, dtype=torch.uint8)
+    legal[:, 8] = 0
+    action = torch.zeros(B, dtype=torch.long)
+    adv = torch.ones(B) * 0.1
+    tgt = torch.full((B, 3), 1.0 / 3.0)
+    keep = torch.ones(B, dtype=torch.bool)
+    oppact = torch.zeros(B, dtype=torch.int16)
+    z = torch.zeros(B)
+    z6 = torch.zeros(B, 6)
+
+    with torch.no_grad():
+        lg_cur, _ = m(ids, floats, legal)
+        lp_cur = torch.log_softmax(lg_cur.masked_fill(legal == 0, -1e9), -1).clamp_min(-1e9).half()
+        # Simulate a heavily stale behavior policy lp_old from theta_{t-2}
+        lg_old = lg_cur + torch.randn_like(lg_cur) * 1.5
+        lp_old = torch.log_softmax(lg_old.masked_fill(legal == 0, -1e9), -1).clamp_min(-1e9).half()
+
+    _, _, clip_frac, kl_step, _, _, _, _ = flat_ppo_step(
+        m, ids, floats.half(), legal, action, lp_old, lp_cur, adv, tgt, keep, oppact,
+        lp_cur, z6, z6, z6, z6, z, z,
+        False, 0.2, 0.1, 0.0, 1.0, 2.0, True, 0.0, 0.0, 0.0,
+    )
+    # kl_step uses lp_cur (must be ~0 on step 0), while PPO ratio still uses lp_old (so clip_frac > 0)
+    assert float(kl_step) < 1e-4, f"expected ~0 on-policy kl_step, got {float(kl_step)}"
+    assert float(clip_frac) > 0.0, "expected PPO ratio to still use stale lp_old"
+
+    # Verify V5OpponentPool retains snap_0 + recent half + log-spaced older eras
+    with tempfile.TemporaryDirectory() as td:
+        pool = V5OpponentPool(Path(td), max_size=8, seed=0)
+        for it in range(0, 5000, 200):
+            pool.add(it, m)
+        iters = [e["iter"] for e in pool.entries]
+        assert len(iters) == 8, iters
+        assert iters[0] == 0, iters
+        assert iters[-4:] == [4200, 4400, 4600, 4800], iters
+        assert iters[1] < 1600, f"expected log-spaced historical retention, got {iters}"
+    print(f"5. overlap on-policy lp_cur KL (kl_step={float(kl_step):.2e}, clip={float(clip_frac):.2f}) + log-spaced pool {iters}: ok")
 
 
 def main():
     test_loxias_model_and_trunk_scale()
     test_muon_split_and_evaluate_compat()
     test_throughput_comparison()
+    test_overlap_kl_and_logspaced_pool()
     test_end_to_end_v5_cli_smoke()
     print("ALL v5 Loxias tests passed")
 

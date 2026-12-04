@@ -75,9 +75,13 @@ class StatelessCollector:
         self.R, self.G = R, G
         self.obs = [e.reset() for e in self.envs]
         self.pool_model = None
+        self.pool_player = None
+        self.pool_h = None
         self.pool_side = None
         self.pool_games = 0
         self.pool_score = 0.0
+        self.last_pool_stats = (0, 0.0)
+        self.pending_pool_stats = (0, 0.0)
         self.bad_rows = torch.zeros((), dtype=torch.long, device=device)
         self._ended = torch.zeros(turns, G, dtype=torch.bool)
         self._outcome = torch.zeros(turns, G, dtype=torch.int8)
@@ -110,6 +114,16 @@ class StatelessCollector:
         for g in range(n_pool):
             side[2 * g + (g % 2)] = True
         self.pool_side = side
+
+    def set_pool_player(self, player) -> None:
+        """Select an external (possibly recurrent) pool opponent, or None to use self.pool_model."""
+        switched = player is not self.pool_player
+        self.pool_player = player
+        if player is not None:
+            if self.pool_h is None or self.pool_h.shape != (self.R, player.d):
+                self.pool_h = torch.zeros(self.R, player.d, device=self.device)
+            elif switched:
+                self.pool_h.zero_()
 
     def swap_buffer(self) -> None:
         self.bi ^= 1
@@ -159,7 +173,44 @@ class StatelessCollector:
                 value = torch.where(bad[:, None], torch.zeros_like(value), value)
                 self.bad_rows = self.bad_rows + (bad & valid).sum()
 
-                if self.pool_model is not None:
+                if self.pool_player is not None and self.pool_side is not None:
+                    fs = self.pool_side[r0:r1]
+                    reset_p = fs & first
+                    if bool(reset_p.any()):
+                        self.pool_h[r0:r1][reset_p] = 0.0
+                    active_p = fs & valid
+                    if bool(active_p.any()):
+                        p_rows = torch.nonzero(active_p).squeeze(-1)
+                        p_rows_cpu = p_rows.cpu()
+                        raw_i = self.obs[i]
+                        if self.device.type == "cpu":
+                            ev_sub = raw_i["events"][p_rows_cpu].clone()
+                            nev_sub = raw_i["n_events"][p_rows_cpu].clone()
+                        else:
+                            ev_sub = raw_i["events"][p_rows_cpu].to(self.device, non_blocking=True)
+                            nev_sub = raw_i["n_events"][p_rows_cpu].to(self.device, non_blocking=True)
+                        o_sub = {
+                            "ids": ids[p_rows], "floats": floats[p_rows], "legal": legal[p_rows],
+                            "events": ev_sub, "n_events": nev_sub,
+                        }
+                        local_idx = torch.arange(p_rows.numel(), device=self.device)
+                        g_rows = p_rows + r0
+                        pl_sub, hn_sub = self.pool_player(o_sub, local_idx, self.pool_h[g_rows], amp)
+                        self.pool_h[g_rows] = hn_sub
+                        pl_sub = pl_sub.float()
+                        temp_p = getattr(self.pool_player, "temperature", None)
+                        if temp_p is not None:
+                            if temp_p <= 0:
+                                am = pl_sub.argmax(-1, keepdim=True)
+                                pl_sub = torch.full_like(pl_sub, float("-inf")).scatter_(-1, am, 0.0)
+                            else:
+                                pl_sub = pl_sub / temp_p
+                        leg_sub = legal_m[p_rows]
+                        bad_p = torch.isnan(pl_sub).any(-1) | ~torch.isfinite(pl_sub).any(-1)
+                        pl_sub = torch.where(bad_p[:, None], torch.where(leg_sub, 0.0, float("-inf")), pl_sub)
+                        logits = logits.clone()
+                        logits[p_rows] = pl_sub
+                elif self.pool_model is not None and self.pool_side is not None:
                     fs = self.pool_side[r0:r1]
                     if bool((fs & valid).any()):
                         pl, _ = self.act_fn(self.pool_model, ids, floats, legal, amp)
@@ -193,14 +244,18 @@ class StatelessCollector:
         b["ended"].copy_(self._ended)
         b["outcome"].copy_(self._outcome)
 
+        run_pool_games = 0
+        run_pool_score = 0.0
         if self.pool_side is not None:
             pool_game = (self.pool_side[0::2] | self.pool_side[1::2]).cpu()
             ended_pool = self._ended & pool_game[None, :]
             learner_p1 = (~self.pool_side[0::2]).cpu()
             out_f = self._outcome.float()
             score = (torch.where(learner_p1[None, :], out_f, -out_f) + 1.0) / 2.0
-            self.pool_games += int(ended_pool.sum())
-            self.pool_score += float((score * ended_pool).sum())
+            run_pool_games = int(ended_pool.sum())
+            run_pool_score = float((score * ended_pool).sum())
+            self.pool_games += run_pool_games
+            self.pool_score += run_pool_score
 
         # Bootstrap value predictions for games still running
         vs, fs_list, ps = [], [], []
@@ -216,18 +271,22 @@ class StatelessCollector:
             boot["valid"] = boot["valid"] & ~self.pool_side
         if publish:
             self.boot = boot
+            self.last_pool_stats = (run_pool_games, run_pool_score)
         else:
             self.pending_boot = boot
+            self.pending_pool_stats = (run_pool_games, run_pool_score)
         return b
 
 
 class _StatelessActor(threading.Thread):
     """Plays next iteration asynchronously on a high-priority CUDA stream while learner trains."""
 
-    def __init__(self, collector: StatelessCollector, model: LoxiasModel, amp: bool, gen: torch.Generator, stream):
+    def __init__(self, collector: StatelessCollector, model: LoxiasModel, amp: bool, gen: torch.Generator, stream,
+                 pool_entry: dict | None = None):
         super().__init__(daemon=True)
         self.collector, self.model, self.amp, self.gen, self.stream = collector, model, amp, gen, stream
-        self.error, self.b, self.boot = None, None, None
+        self.pool_entry = pool_entry
+        self.error, self.b, self.boot, self.pool_stats = None, None, None, (0, 0.0)
         self.start()
 
     def run(self):
@@ -239,6 +298,7 @@ class _StatelessActor(threading.Thread):
             else:
                 self.b = self.collector.run(self.model, self.amp, self.gen, publish=False)
             self.boot = self.collector.pending_boot
+            self.pool_stats = self.collector.pending_pool_stats
         except BaseException as e:  # noqa: BLE001
             self.error = e
 
@@ -252,12 +312,86 @@ class _StatelessActor(threading.Thread):
             for v in self.boot.values():
                 if isinstance(v, torch.Tensor):
                     v.record_stream(cur)
-        return self.b, self.boot
+        return self.b, self.boot, self.pool_stats, self.pool_entry
+
+
+class V5OpponentPool(OpponentPool):
+    """PFSP opponent pool with log-spaced historical retention and optional fixed external anchors."""
+
+    def __init__(self, out_dir: Path, max_size: int = 16, seed: int = 0):
+        super().__init__(out_dir, max_size=max_size, seed=seed)
+        self.externals: list[dict] = []  # [{"name": str, "spec": str, "player": Any, "wr": float, "games": int, "external": True}]
+
+    def __len__(self) -> int:
+        return len(self.entries) + len(self.externals)
+
+    def add_external(self, name: str, spec: str, player) -> None:
+        self.externals.append({"name": name, "spec": spec, "player": player, "wr": 0.5, "games": 0, "external": True})
+
+    def add(self, it: int, ema_model: LoxiasModel) -> None:
+        path = self.dir / f"snap_{it}.pt"
+        sd = {k: v.detach().cpu().clone() for k, v in ema_model.state_dict().items()}
+        torch.save(sd, path.with_suffix(".tmp"))
+        os.replace(path.with_suffix(".tmp"), path)
+        self._cache[str(path)] = sd
+        self.entries.append({"iter": int(it), "path": str(path), "wr": 0.5, "games": 0})
+        if len(self.entries) > self.max_size:
+            # Retain snap_0 + newest half densely, and drop the interior entry with smallest log-iteration span.
+            keep_recent = max(1, self.max_size // 2)
+            hi = len(self.entries) - keep_recent
+            if hi > 1:
+                best_k, best_span = 1, float("inf")
+                for k in range(1, hi):
+                    span = math.log((self.entries[k + 1]["iter"] + 100.0) / (self.entries[k - 1]["iter"] + 100.0))
+                    if span < best_span:
+                        best_span, best_k = span, k
+                dropped = self.entries.pop(best_k)
+            else:
+                dropped = self.entries.pop(1)
+            self._cache.pop(dropped["path"], None)
+
+    def sample_for_collector(self, target_model: LoxiasModel, collector: StatelessCollector) -> dict:
+        all_entries = self.entries + self.externals
+        assert all_entries, "V5OpponentPool is empty"
+        weights = torch.tensor([(1.0 - e["wr"]) ** 2 + 0.05 for e in all_entries], dtype=torch.float64)
+        idx = int(torch.multinomial(weights / weights.sum(), 1, generator=self.gen).item())
+        e = all_entries[idx]
+        if e.get("external"):
+            collector.set_pool_player(e["player"])
+        else:
+            collector.set_pool_player(None)
+            p = e["path"]
+            sd = self._cache.get(p)
+            if sd is None:
+                sd = torch.load(p, map_location="cpu", weights_only=True)
+                self._cache[p] = sd
+            target_model.load_state_dict(sd)
+        return e
+
+    @staticmethod
+    def update_entry(entry: dict | None, games: int, score: float) -> None:
+        if entry is None or games <= 0:
+            return
+        wr = score / games
+        alpha = 0.25 if entry["games"] > 0 else 1.0
+        entry["wr"] = (1.0 - alpha) * entry["wr"] + alpha * wr
+        entry["games"] += int(games)
+
+    def ext_state_dict(self) -> list[dict]:
+        return [{"name": e["name"], "spec": e["spec"], "wr": e["wr"], "games": e["games"]} for e in self.externals]
+
+    def load_ext_state_dict(self, saved: list[dict]) -> None:
+        by_key = {(d.get("name"), d.get("spec")): d for d in saved}
+        for e in self.externals:
+            prev = by_key.get((e["name"], e["spec"]))
+            if prev is not None:
+                e["wr"] = float(prev.get("wr", 0.5))
+                e["games"] = int(prev.get("games", 0))
 
 
 def flat_ppo_step(
     model: LoxiasModel,
-    ids, floats, legal_u8, action, lp_old, adv, tgt, keep, oppact,
+    ids, floats, legal_u8, action, lp_old, lp_cur, adv, tgt, keep, oppact,
     ref_logp,
     kt_own, kt_own_m, kt_opp, kt_opp_m, kt_margin, kt_ok,
     amp: bool, clip: float, kl_coef: float, magnet: float,
@@ -283,7 +417,7 @@ def flat_ppo_step(
 
     sel = keep.float()
     n_pol = sel.sum().clamp_min(1.0)
-    kl_b = (p * (logp - lp_old.float())).masked_fill(~legal, 0.0).sum(-1)
+    kl_b = (p * (logp - lp_cur.float())).masked_fill(~legal, 0.0).sum(-1)
     n_legal = legal.sum(-1).clamp_min(1).float()
     neg_ent = (p * logp).masked_fill(~legal, 0.0).sum(-1)
     kl_u = neg_ent + torch.log(n_legal)
@@ -338,8 +472,8 @@ def main() -> None:
     ap.add_argument("--teams-a", default=str(root / "selfplay" / "teams" / "superpool" / "gen1ou"))
     ap.add_argument("--teams-b", default=str(root / "selfplay" / "data" / "teams" / "hl_05_26" / "gen1ou"))
     ap.add_argument("--share-a", type=float, default=0.5)
-    ap.add_argument("--games", type=int, default=8192)
-    ap.add_argument("--turns", type=int, default=16)
+    ap.add_argument("--games", type=int, default=4096)
+    ap.add_argument("--turns", type=int, default=32)
     ap.add_argument("--batch-size", type=int, default=8192, help="flat decisions per microbatch")
     ap.add_argument("--accum", type=int, default=4, help="microbatches per gradient step (8192*4=32768 dec/step)")
     ap.add_argument("--threads", type=int, default=0)
@@ -373,7 +507,7 @@ def main() -> None:
     ap.add_argument("--grad-clip", type=float, default=0.267)
     ap.add_argument("--kl-behavior", type=float, default=0.1)
     ap.add_argument("--value-weight", type=float, default=2.0)
-    ap.add_argument("--value-trunk-scale", type=float, default=0.25)
+    ap.add_argument("--value-trunk-scale", type=float, default=0.5)
     ap.add_argument("--value-all", action="store_true", default=True)
     ap.add_argument("--value-warmup", type=int, default=3)
     ap.add_argument("--oppact-weight", type=float, default=0.10)
@@ -389,16 +523,18 @@ def main() -> None:
                     help="Phase 1 Anchored PPO iterations annealing KL to frozen init checkpoint (0: skip directly to MMD)")
     ap.add_argument("--anchor-start", type=float, default=1.0, help="Phase 1 starting KL weight to frozen init")
     ap.add_argument("--anchor-end", type=float, default=0.02, help="Phase 1 ending KL weight before handing off to MMD")
-    ap.add_argument("--mmd-kl", type=float, default=0.02,
+    ap.add_argument("--mmd-kl", type=float, default=0.005,
                     help="Phase 2 Continuous MMD KL(pi || pi_ema_slow) weight to prevent cycling (0: off)")
-    ap.add_argument("--mmd-ema", type=float, default=0.9999, help="slow EMA decay used as Continuous MMD magnet")
+    ap.add_argument("--mmd-ema", type=float, default=0.9995, help="slow EMA decay used as Continuous MMD magnet")
     ap.add_argument("--magnet-scale", type=float, default=0.5)
-    ap.add_argument("--target-entropy", type=float, default=0.36)
+    ap.add_argument("--target-entropy", type=float, default=0.24)
     # PFSP league
-    ap.add_argument("--pool-frac", type=float, default=0.20)
+    ap.add_argument("--pool-frac", type=float, default=0.30)
     ap.add_argument("--pool-size", type=int, default=16)
     ap.add_argument("--pool-every", type=int, default=200)
     ap.add_argument("--pool-switch-every", type=int, default=0)
+    ap.add_argument("--pool-anchor", action="append", default=[],
+                    help="optional fixed external opponent(s) in PFSP pool, e.g. v1=sp:selfplay/models/selfplay_v1.pt")
     # EMA, eval, infra
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--ema-extra", default="0.9995,0.9999")
@@ -515,11 +651,20 @@ def main() -> None:
     pool_switch_every = args.pool_switch_every or max(1, round(64 / max(args.turns, 1)))
     pool_entry, pool_iters_left = None, 0
     if args.pool_frac > 0:
-        pool = OpponentPool(out, max_size=args.pool_size, seed=args.seed)
+        pool = V5OpponentPool(out, max_size=args.pool_size, seed=args.seed)
         if ck is not None and "pool" in ck:
             pool.load_state_dict(ck["pool"])
         if not pool.entries:
             pool.add(state["iteration"], ema)
+        for spec in args.pool_anchor:
+            if not spec or spec == "none":
+                continue
+            name, _, player_spec = spec.partition("=")
+            if not player_spec:
+                name, player_spec = os.path.basename(spec.split(":", 1)[-1]), spec
+            pool.add_external(name, player_spec, evalmod.make_player(player_spec, device))
+        if ck is not None and "pool_ext" in ck:
+            pool.load_ext_state_dict(ck["pool_ext"])
         pool_model = LoxiasModel(cfg).to(device).eval().requires_grad_(False)
         collector.set_pool(pool_model, args.pool_frac)
 
@@ -557,6 +702,8 @@ def main() -> None:
             payload["anchor"] = anchor_model.state_dict()
         if pool is not None:
             payload["pool"] = pool.state_dict()
+            if pool.externals:
+                payload["pool_ext"] = pool.ext_state_dict()
         torch.save(payload, latest.with_suffix(".tmp"))
         os.replace(latest.with_suffix(".tmp"), latest)
 
@@ -577,10 +724,13 @@ def main() -> None:
     gen = torch.Generator(device=device).manual_seed(args.seed)
     gpu = GpuMonitor(device)
 
+    ext_names = [e["name"] for e in pool.externals] if pool is not None else []
     log(out, f"train_v5: LoxiasModel {count_parameters(model):,} params (d={cfg.d} L={cfg.layers} ff={cfg.ff} "
              f"pair_bias={cfg.pair_bias} oppact={cfg.oppact_head} katago={cfg.katago_heads}); opt={args.optimizer} "
              f"trunk_scale={model.value_trunk_scale:g} overlap={args.overlap} bs={args.batch_size}x{args.accum} "
-             f"anchor={args.anchor_iters}({args.anchor_start:g}->{args.anchor_end:g}) mmd_kl={args.mmd_kl:g}; "
+             f"anchor={args.anchor_iters}({args.anchor_start:g}->{args.anchor_end:g}) "
+             f"mmd_kl={args.mmd_kl:g}@{args.mmd_ema:g} target_ent={args.target_entropy:g} "
+             f"pool={args.pool_frac:g}(n={args.pool_size},ext={ext_names}); "
              f"{args.games}x{args.turns} on {device} ({threads} threads)")
 
     if state["iteration"] == 0 and args.eval_every > 0:
@@ -595,34 +745,34 @@ def main() -> None:
         while state["iteration"] < args.iterations:
             it = state["iteration"] + 1
             t0 = time.time()
-            stats0 = collector.stats()
-            p0 = (collector.pool_games, collector.pool_score)
-
+            was_overlap = actor is not None
             if actor is not None:
-                b, collector.boot = actor.wait()
+                b, collector.boot, (pg, ps), trained_pool_entry = actor.wait()
                 actor = None
             else:
                 if pool is not None and (pool_iters_left <= 0 or pool_entry is None):
-                    pool_entry = pool.sample(pool_model)
+                    pool_entry = pool.sample_for_collector(pool_model, collector)
                     pool_iters_left = pool_switch_every
                 if pool is not None:
                     pool_iters_left -= 1
+                trained_pool_entry = pool_entry
                 b = collector.run(model, amp, gen)
+                pg, ps = collector.last_pool_stats
             if pool is not None:
-                pool.update(collector.pool_games - p0[0], collector.pool_score - p0[1])
+                pool.update_entry(trained_pool_entry, pg, ps)
             t_act = time.time() - t0
 
             # Launch next iteration's actor asynchronously BEFORE training starts
             if args.overlap:
                 if pool is not None:
                     if pool_iters_left <= 0 or pool_entry is None:
-                        pool_entry = pool.sample(pool_model)
+                        pool_entry = pool.sample_for_collector(pool_model, collector)
                         pool_iters_left = pool_switch_every
                     pool_iters_left -= 1
                 with torch.no_grad():
                     torch._foreach_copy_(actor_params, m_params)
                 collector.swap_buffer()
-                actor = _StatelessActor(collector, actor_model, amp, actor_gen, actor_stream)
+                actor = _StatelessActor(collector, actor_model, amp, actor_gen, actor_stream, pool_entry=pool_entry)
 
             # Targets & KataGo end-state labels
             adv, tgt = targets(b, collector.boot, args.lambda_adv, args.lambda_value)
@@ -674,6 +824,8 @@ def main() -> None:
             bs = min(args.batch_size, n_dec)
             n_micro = n_dec // bs
             n_steps = max(1, n_micro // args.accum)
+            n_micro_used = min(n_micro, n_steps * args.accum)
+            used = n_micro_used * bs
             dec_per_step = bs * args.accum
 
             lr, magnet = lr_schedule(
@@ -683,11 +835,26 @@ def main() -> None:
             )
             magnet *= args.magnet_scale * state.get("magnet_mult", 1.0)
             warm = it <= args.value_warmup
-            lr *= state["lr_mult"] * args.lr_scale
+            lr_mult_used = state["lr_mult"]
+            lr *= lr_mult_used * args.lr_scale
             set_optimizer_lr(opt, lr)
 
-            model.train()
+            # Under --overlap, f_lp is from theta_{t-2} while model starts at theta_{t-1}.
+            # Recompute pre-update logp (theta_{t-1}) so kl_behavior, kl_early_stop, and kl_iter measure
+            # this iteration's true step without pulling backward toward theta_{t-2}, while PPO ratio uses f_lp.
             t1 = time.time()
+            lp_cur = None
+            if was_overlap and not warm:
+                model.eval()
+                lp_cur = torch.empty((used, f_lp.shape[-1]), dtype=torch.float16, device=device)
+                with torch.no_grad():
+                    for m_idx in range(n_micro_used):
+                        sl = slice(m_idx * bs, (m_idx + 1) * bs)
+                        ix = perm[sl]
+                        lg_c, _ = ref_fn(model, f_ids[ix], f_fl[ix].float(), f_leg[ix], amp)
+                        lp_cur[sl] = torch.log_softmax(lg_c.float().masked_fill(f_leg[ix] == 0, NEG), -1).clamp_min(NEG).half()
+
+            model.train()
             zero = torch.zeros((), device=device)
             sums = {k: zero for k in ("loss", "vce", "clip", "kl", "ent", "ref_kl", "opp", "kt", "skipped")}
             ran_steps = 0
@@ -704,15 +871,17 @@ def main() -> None:
                 st_vce = st_clip = st_ent = st_ref = st_opp = st_kt = zero
                 for j in range(parts):
                     m_idx = s * args.accum + j
-                    ix = perm[m_idx * bs:(m_idx + 1) * bs]
+                    sl = slice(m_idx * bs, (m_idx + 1) * bs)
+                    ix = perm[sl]
+                    mb_lp_cur = lp_cur[sl] if lp_cur is not None else f_lp[ix]
                     if ref_net is not None and not warm:
                         with torch.no_grad():
                             rl, _ = ref_fn(ref_net, f_ids[ix], f_fl[ix].float(), f_leg[ix], amp)
                             ref_lp = torch.log_softmax(rl.float().masked_fill(f_leg[ix] == 0, NEG), -1).clamp_min(NEG)
                     else:
-                        ref_lp = f_lp[ix]
+                        ref_lp = mb_lp_cur
                     loss_p, vce_p, clp_p, kl_p, ent_p, ref_p, opp_p, kt_p = step_fn(
-                        model, f_ids[ix], f_fl[ix], f_leg[ix], f_act[ix], f_lp[ix], f_adv[ix], f_tgt[ix], f_keep[ix], f_opp[ix],
+                        model, f_ids[ix], f_fl[ix], f_leg[ix], f_act[ix], f_lp[ix], mb_lp_cur, f_adv[ix], f_tgt[ix], f_keep[ix], f_opp[ix],
                         ref_lp, f_ko[ix], f_kom[ix], f_kp[ix], f_kpm[ix], f_km[ix], f_kok[ix],
                         amp, args.clip, args.kl_behavior, magnet,
                         0.0 if warm else 1.0, args.value_weight, args.value_all,
@@ -765,13 +934,14 @@ def main() -> None:
 
             # Measure post-update KL on a sample for adaptive lr_mult
             with torch.no_grad():
-                ns = min(bs, n_dec)
+                ns = min(bs, used)
                 si = perm[:ns]
                 lg_a, _ = ref_fn(model, f_ids[si], f_fl[si].float(), f_leg[si], amp)
                 leg_s = f_leg[si] > 0
                 lp_a = torch.log_softmax(lg_a.float().masked_fill(~leg_s, NEG), -1)
                 p_a = lp_a.exp().masked_fill(~leg_s, 0.0)
-                kl_iter = float(((p_a * (lp_a - f_lp[si].float())).masked_fill(~leg_s, 0.0).sum(-1) * (~b["forced"][v][si]).float()).sum()
+                ref_s = lp_cur[:ns].float() if lp_cur is not None else f_lp[si].float()
+                kl_iter = float(((p_a * (lp_a - ref_s)).masked_fill(~leg_s, 0.0).sum(-1) * (~b["forced"][v][si]).float()).sum()
                                 / (~b["forced"][v][si]).float().sum().clamp_min(1.0))
             kl_step = sums["kl"] / steps
             kl_ctrl = max(kl_iter, 0.5 * kl_step)
@@ -799,13 +969,15 @@ def main() -> None:
             gps = games_it / max(t_tot, 1e-6)
             mem = torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0.0
             pool_note = ""
-            if pool_entry is not None:
-                pool_note = f" | pool(snap_{pool_entry['iter']}, n={len(pool.entries)}, wr {100 * pool_entry['wr']:.1f}%)"
+            if trained_pool_entry is not None:
+                p_lbl = trained_pool_entry["name"] if trained_pool_entry.get("external") else f"snap_{trained_pool_entry['iter']}"
+                pool_note = f" | pool({p_lbl}, n={len(pool)}, wr {100 * trained_pool_entry['wr']:.1f}%/{trained_pool_entry['games']}g)"
+            mult_note = f"x{lr_mult_used:.2f}" if abs(state["lr_mult"] - lr_mult_used) < 1e-6 else f"x{lr_mult_used:.2f}->{state['lr_mult']:.2f}"
             log(out, f"iter {it} dec {n_dec:,} (kept {int(f_keep.sum()):,}, x{adv_scale:.3f}) games {games_it:,} ({gps:,.0f} g/s, {dps:,.0f} dec/s) | "
                      f"loss {sums['loss'] / steps:.4f} vce {sums['vce'] / steps:.4f} ent {sums['ent'] / steps:.3f} clip {sums['clip'] / steps:.3f} "
                      f"KL(s) {kl_step:.4f} KL(i) {kl_iter:.4f} | {ref_tag}({ref_kl_w:.3f}) {sums['ref_kl'] / steps:.4f} "
                      f"opp {sums['opp'] / steps:.4f} kt {sums['kt'] / steps:.4f} | "
-                     f"lr {lr:.2e} (x{state['lr_mult']:.2f}) mag {magnet:.4f} steps {steps}{'!' if early_stopped else ''} | "
+                     f"lr {lr:.2e} ({mult_note}) mag {magnet:.4f} steps {steps}{'!' if early_stopped else ''} | "
                      f"act {t_act:.1f}s tr {t_tr:.1f}s mem {mem:.1f}GiB{pool_note}")
 
             if args.save_every > 0 and it % args.save_every == 0:
