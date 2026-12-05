@@ -49,6 +49,9 @@ class LoxiasConfig:
     belief_heads: bool = False
     last_token: bool = False  # (v6: 19th token encoding i["last"] + f["last"] previous-turn moves, HP deltas, cant reasons)
     qk_norm: bool = False     # (v6: per-head RMSNorm on Q and K before SDPA for long-horizon RL / Muon stability)
+    belief_input: bool = False  # (v6.5 belin: closed-info intermediate belief feedback into encoder after belief_layer)
+    belief_layer: int = 3       # (v6.5 belin: layer index 1..layers-1 where belief probabilities are injected back into tokens)
+    softcap: float = 0.0        # (v6.5: policy logit softcap c * tanh(x / c) before legal masking; 0 = off)
 
     @property
     def n_oppact(self) -> int:
@@ -164,11 +167,28 @@ class LoxiasModel(nn.Module):
             self.katago_own = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 2))
             self.katago_opp = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 2))
             self.katago_margin = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 2))
-        if cfg.belief_heads:
+        if cfg.belief_heads or cfg.belief_input:
             self.belief_species = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, cfg.n_species))
             self.belief_moves = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, cfg.n_moves))
+        if cfg.belief_input:
+            # Zero-init residual projections (named belief_* so Muon routes them to AdamW for smooth ramp-up from 0)
+            self.belief_sp_in = nn.Linear(cfg.n_species, d)
+            self.belief_mv_in = nn.Linear(cfg.n_moves, d)
+            nn.init.zeros_(self.belief_sp_in.weight)
+            nn.init.zeros_(self.belief_sp_in.bias)
+            nn.init.zeros_(self.belief_mv_in.weight)
+            nn.init.zeros_(self.belief_mv_in.bias)
 
-    def forward(self, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor, features: bool = False):
+    def forward(
+        self,
+        ids: torch.Tensor,
+        floats: torch.Tensor,
+        legal: torch.Tensor,
+        features: bool = False,
+        return_belief: bool = False,
+        belief_true: tuple[torch.Tensor, torch.Tensor] | None = None,
+        belief_mix: torch.Tensor | float = 0.0,
+    ):
         """Stateless forward on a flat batch [B, ...] -> (policy logits [B, 9], value logits [B, 3][, tokens [B, 18, d]])."""
         i, f = split_ids(ids), split_floats(floats)
         b = ids.shape[0]
@@ -235,21 +255,78 @@ class LoxiasModel(nn.Module):
             attn_bias[:, :, 6:12, 12:18] = pb
             attn_bias[:, :, 12:18, 6:12] = pb.transpose(-2, -1)
 
-        for block in self.blocks:
-            x = block(x, attn_bias)
+        mid_belief = None
+        if self.cfg.belief_input:
+            split_idx = max(1, min(self.cfg.belief_layer, len(self.blocks) - 1))
+            for block in self.blocks[:split_idx]:
+                x = block(x, attn_bias)
+            # Closed-info intermediate belief prediction from public tokens only (zero inference leak)
+            mid_sp_logits = self.belief_species(x[:, 0])        # [B, n_species]
+            mid_mv_logits = self.belief_moves(x[:, 12:18])      # [B, 6, n_moves]
+            mid_belief = (mid_sp_logits, mid_mv_logits)
+
+            opp_sp = i["opp_species"].long().clamp(0, self.cfg.n_species - 1)  # [B, 6]
+            opp_mv = i["opp_moves"].long().clamp(0, self.cfg.n_moves - 1)      # [B, 6, 4]
+            rev_sp = torch.zeros((b, self.cfg.n_species), dtype=torch.float32, device=ids.device)
+            rev_sp.scatter_(1, opp_sp, (opp_sp > 0).float())
+            rev_sp[:, 0] = 1.0
+            any_unrev = (opp_sp == 0).any(dim=-1, keepdim=True).float()
+            sp_p = torch.sigmoid(mid_sp_logits.float()) * (1.0 - rev_sp) * any_unrev
+
+            rev_mv = torch.zeros((b, 6, self.cfg.n_moves), dtype=torch.float32, device=ids.device)
+            rev_mv.scatter_(2, opp_mv, (opp_mv > 0).float())
+            rev_mv[..., 0] = 0.0
+            rev_slot_f = (opp_sp > 0).float().unsqueeze(-1)
+            mv_p = torch.sigmoid(mid_mv_logits.float())
+            mv_p = torch.where(rev_mv > 0.5, torch.ones_like(mv_p), mv_p)
+            mv_p[..., 0] = 0.0
+            mv_p = mv_p * rev_slot_f
+
+            # Detach predicted probabilities so RL gradients do not distort belief calibration;
+            # optional training-only teacher-forcing blend (anneals to 0.0, never passed at inference)
+            sp_use = sp_p.detach()
+            mv_use = mv_p.detach()
+            if belief_true is not None:
+                true_sp, true_mv = belief_true
+                sp_use = sp_use + belief_mix * (true_sp - sp_use)
+                mv_use = mv_use + belief_mix * (true_mv - mv_use)
+
+            sp_emb = self.belief_sp_in(sp_use.to(x.dtype))       # [B, d]
+            mv_emb = self.belief_mv_in(mv_use.to(x.dtype))       # [B, 6, d]
+            unrev_slot = (opp_sp == 0).to(x.dtype).unsqueeze(-1)
+            rev_slot = (opp_sp > 0).to(x.dtype).unsqueeze(-1)
+            g_tok = x[:, 0:1] + sp_emb.unsqueeze(1)
+            opp_tok = x[:, 12:18] + unrev_slot * sp_emb.unsqueeze(1) + rev_slot * mv_emb
+            if x.shape[1] > 18:
+                x = torch.cat([g_tok, x[:, 1:12], opp_tok, x[:, 18:]], dim=1)
+            else:
+                x = torch.cat([g_tok, x[:, 1:12], opp_tok], dim=1)
+
+            for block in self.blocks[split_idx:]:
+                x = block(x, attn_bias)
+        else:
+            for block in self.blocks:
+                x = block(x, attn_bias)
         x = self.final_norm(x)
 
         move_logits = self.move_head(x[:, 2:6]).squeeze(-1)  # [B, 4]
         switch_logits = self.switch_head(x[:, 7:12]).squeeze(-1)  # [B, 5] (reserves = own slots 1..5)
-        logits = torch.cat([move_logits, switch_logits], dim=-1).float().masked_fill(legal == 0, float("-inf"))
+        raw_logits = torch.cat([move_logits, switch_logits], dim=-1).float()
+        if self.cfg.softcap > 0.0:
+            raw_logits = self.cfg.softcap * torch.tanh(raw_logits / self.cfg.softcap)
+        logits = raw_logits.masked_fill(legal == 0, float("-inf"))
 
         vx = x[:, 0]
         if self.value_trunk_scale != 1.0:
             vx = vx * self.value_trunk_scale + vx.detach() * (1.0 - self.value_trunk_scale)
         value = self.value_head(vx).float()
 
+        if features and return_belief:
+            return logits, value, x, mid_belief
         if features:
             return logits, value, x
+        if return_belief:
+            return logits, value, mid_belief
         return logits, value
 
     def step(self, ids: torch.Tensor, floats: torch.Tensor, events: torch.Tensor, n_events: torch.Tensor,
@@ -262,21 +339,20 @@ class LoxiasModel(nn.Module):
         return logits, value, h_prev
 
 
-def belief_step_loss(
-    model: LoxiasModel,
-    feat: torch.Tensor,
+def belief_targets(
     ids: torch.Tensor,
     priv_ids: torch.Tensor,
     priv_floats: torch.Tensor,
-) -> torch.Tensor:
-    """Flat-batch belief auxiliary loss: unrevealed opp species (from global token) + revealed opp move sets (OPP_SLICE)."""
+    n_species: int = 152,
+    n_moves: int = 168,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute belief targets (bel_sp [B, n_species], bel_mv [B, 6, n_moves], bel_slot [B, 6]) from private team state."""
     B = ids.shape[0]
-    cfg = model.cfg
     pid = priv_ids.long().view(B, 6, 6)
     pf = priv_floats.float().view(B, 6, 3)
     team = pid[..., 0]
     hidden = (pf[..., 1] < 0.5) & (team > 0)
-    sp = torch.zeros(B, cfg.n_species, device=ids.device).scatter_add_(-1, team.clamp(0, cfg.n_species - 1), hidden.float())
+    sp = torch.zeros(B, n_species, device=ids.device).scatter_add_(-1, team.clamp(0, n_species - 1), hidden.float())
     sp[:, 0] = 0.0
     bel_sp = sp.clamp_max(1.0)
 
@@ -284,15 +360,44 @@ def belief_step_loss(
     match = (rev[:, :, None] == team[:, None, :]) & (rev[:, :, None] > 0)
     k = match.float().argmax(-1)
     moves = pid[..., 1:5].gather(1, k[:, :, None].expand(B, 6, 4))  # [B, 6, 4]
-    mv = torch.zeros(B, 6, cfg.n_moves, device=ids.device).scatter_add_(
-        -1, moves.clamp(0, cfg.n_moves - 1), torch.ones_like(moves, dtype=torch.float32)
+    mv = torch.zeros(B, 6, n_moves, device=ids.device).scatter_add_(
+        -1, moves.clamp(0, n_moves - 1), torch.ones_like(moves, dtype=torch.float32)
     )
     mv[..., 0] = 0.0
-    bel_mv = mv.clamp_max(1.0)
     bel_slot = match.any(-1).float()
+    bel_mv = mv.clamp_max(1.0) * bel_slot.unsqueeze(-1)
+    return bel_sp, bel_mv, bel_slot
 
+
+def belief_loss_from_logits(
+    sp_logits: torch.Tensor,
+    mv_logits: torch.Tensor,
+    bel_sp: torch.Tensor,
+    bel_mv: torch.Tensor,
+    bel_slot: torch.Tensor,
+) -> torch.Tensor:
+    """BCE belief loss from precomputed species/move logits and belief_targets()."""
+    bs = F.binary_cross_entropy_with_logits(sp_logits.float(), bel_sp, reduction="none").mean(-1)
+    bm = (F.binary_cross_entropy_with_logits(mv_logits.float(), bel_mv, reduction="none").mean(-1) * bel_slot).sum(-1) / bel_slot.sum(-1).clamp_min(1.0)
+    return (bs + bm).mean()
+
+
+def belief_step_loss(
+    model: LoxiasModel,
+    feat: torch.Tensor,
+    ids: torch.Tensor,
+    priv_ids: torch.Tensor,
+    priv_floats: torch.Tensor,
+    mid_belief: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Flat-batch belief auxiliary loss: unrevealed opp species (from global token) + revealed opp move sets (OPP_SLICE).
+    When `mid_belief` is provided (v6.5 belin), supervises both the intermediate feedback logits and final logits (50/50)."""
+    cfg = model.cfg
+    bel_sp, bel_mv, bel_slot = belief_targets(ids, priv_ids, priv_floats, cfg.n_species, cfg.n_moves)
     ls = model.belief_species(feat[:, model.VAL_IDX]).float()
     lm = model.belief_moves(feat[:, model.OPP_SLICE]).float()
-    bs = F.binary_cross_entropy_with_logits(ls, bel_sp, reduction="none").mean(-1)
-    bm = (F.binary_cross_entropy_with_logits(lm, bel_mv, reduction="none").mean(-1) * bel_slot).sum(-1) / bel_slot.sum(-1).clamp_min(1.0)
-    return (bs + bm).mean()
+    final_loss = belief_loss_from_logits(ls, lm, bel_sp, bel_mv, bel_slot)
+    if mid_belief is not None:
+        mid_loss = belief_loss_from_logits(mid_belief[0], mid_belief[1], bel_sp, bel_mv, bel_slot)
+        return 0.5 * mid_loss + 0.5 * final_loss
+    return final_loss

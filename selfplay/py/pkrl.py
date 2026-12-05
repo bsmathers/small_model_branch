@@ -46,36 +46,71 @@ def _load(path: Path) -> ctypes.CDLL:
     lib.pkrl_create.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_char_p,
                                 ctypes.c_char_p, ctypes.c_float, ctypes.c_uint32]
     lib.pkrl_create.restype = ctypes.c_void_p
+    lib.pkrl_create_multi.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_char_p,
+                                      ctypes.c_uint32, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_float),
+                                      ctypes.c_uint32]
+    lib.pkrl_create_multi.restype = ctypes.c_void_p
     lib.pkrl_reset.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Buffers)]
     lib.pkrl_reset.restype = ctypes.c_int32
     lib.pkrl_step.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_Buffers)]
     lib.pkrl_step.restype = ctypes.c_int32
+    lib.pkrl_step_resign.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_Buffers)]
+    lib.pkrl_step_resign.restype = ctypes.c_int32
     lib.pkrl_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Stats)]
     lib.pkrl_destroy.argtypes = [ctypes.c_void_p]
     lib.pkrl_error.restype = ctypes.c_char_p
     lib.pkrl_pool_sizes.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32 * 2)]
+    lib.pkrl_pool_sizes_multi.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32 * 4)]
     lib.pkrl_set_paired.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     lib.pkrl_set_team_det.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    lib.pkrl_set_scenario_frac.argtypes = [ctypes.c_void_p, ctypes.c_float]
+    lib.pkrl_set_scenario_frac.restype = ctypes.c_int32
+    lib.pkrl_rescore_1v1.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
+    lib.pkrl_rescore_1v1.restype = ctypes.c_uint32
     lib.pkrl_branch.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 5 + [ctypes.POINTER(_Buffers)]
     lib.pkrl_branch.restype = ctypes.c_int32
     lib.pkrl_branch_det.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 8 + [ctypes.POINTER(_Buffers)]
     lib.pkrl_branch_det.restype = ctypes.c_int32
     lib.pkrl_damage.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
+    lib.pkrl_tree_node_bytes.restype = ctypes.c_uint64
+    lib.pkrl_tree_reserve.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    lib.pkrl_tree_reserve.restype = ctypes.c_int32
+    lib.pkrl_tree_root.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 4 + [ctypes.POINTER(_Buffers)]
+    lib.pkrl_tree_root.restype = ctypes.c_int32
+    lib.pkrl_tree_step.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 5 + [ctypes.POINTER(_Buffers)]
+    lib.pkrl_tree_step.restype = ctypes.c_int32
     return lib
 
 
 class Env:
     def __init__(self, n_games: int, threads: int, seed: int, tables: str, teams: tuple[str, ...], share_a: float = 0.5,
-                 max_turns: int = 1000, lib: str | None = None, pin: bool | None = None):
+                 max_turns: int = 1000, lib: str | None = None, pin: bool | None = None,
+                 shares: tuple[float, ...] | None = None, scenario_frac: float = 0.0):
         self.lib = _load(Path(lib) if lib else DEFAULT_LIB)
         layout = _Layout()
         self.lib.pkrl_layout(ctypes.byref(layout))
         self.IDS, self.FLOATS, self.MAX_EVENTS, self.FIELDS, self.SLOTS = (layout.ids, layout.floats, layout.max_events,
                                                                             layout.fields, layout.slots)
         self.PRIV_IDS, self.PRIV_FLOATS = layout.priv_ids, layout.priv_floats
-        teams_a = str(teams[0]).encode()
-        teams_b = str(teams[1]).encode() if len(teams) > 1 and teams[1] else b""
-        self.handle = self.lib.pkrl_create(n_games, threads, seed, str(tables).encode(), teams_a, teams_b, share_a, max_turns)
+        active_teams = [str(t) for t in teams if t]
+        if not active_teams:
+            raise ValueError("at least one team directory is required")
+        if len(active_teams) > 2 or shares is not None:
+            if shares is None:
+                w_list = [1.0 / len(active_teams)] * len(active_teams)
+            else:
+                w_list = [float(w) for w in shares[:len(active_teams)]]
+                if len(w_list) < len(active_teams):
+                    w_list += [1.0 / len(active_teams)] * (len(active_teams) - len(w_list))
+            dirs_arr = (ctypes.c_char_p * len(active_teams))(*(t.encode() for t in active_teams))
+            w_arr = (ctypes.c_float * len(active_teams))(*w_list)
+            self.handle = self.lib.pkrl_create_multi(
+                n_games, threads, seed, str(tables).encode(), len(active_teams), dirs_arr, w_arr, max_turns,
+            )
+        else:
+            teams_a = active_teams[0].encode()
+            teams_b = active_teams[1].encode() if len(active_teams) > 1 else b""
+            self.handle = self.lib.pkrl_create(n_games, threads, seed, str(tables).encode(), teams_a, teams_b, share_a, max_turns)
         if not self.handle:
             raise RuntimeError(self.lib.pkrl_error().decode())
         self.n_games, self.rows = n_games, 2 * n_games
@@ -83,7 +118,12 @@ class Env:
         self.obs = self._make_obs(self.rows, n_games)
         self._bufs = _Buffers(*(ctypes.c_void_p(self.obs[n].data_ptr()) for n, _ in _Buffers._fields_))
         self._actions = torch.zeros((self.rows,), dtype=torch.uint8, pin_memory=self.pin)
+        self._resign = torch.zeros((self.n_games,), dtype=torch.int8)
+        self._rescore_rows = torch.zeros((128,), dtype=torch.int32)
+        self._rescore_vals = torch.zeros((128,), dtype=torch.float32)
         self._branch = None  # (scratch buffers for branch(), grown on demand)
+        if scenario_frac > 0.0:
+            self.set_scenario_frac(scenario_frac)
 
     def _make_obs(self, R: int, G: int) -> dict:
         def t(shape, dtype):
@@ -103,16 +143,42 @@ class Env:
             raise RuntimeError(self.lib.pkrl_error().decode())
         return self.obs
 
-    def step(self, actions: torch.Tensor) -> dict:
-        """actions: [rows] uint8 (a policy slot per valid, unforced row), on any device."""
+    def step(self, actions: torch.Tensor, resign: torch.Tensor | None = None) -> dict:
+        """actions: [rows] uint8 (a policy slot per valid, unforced row), on any device.
+        Optional resign: [n_games] int8 (+1 = P1 wins, -1 = P2 wins, 0 = continue)."""
         if actions.device.type != "cpu" or actions.dtype != torch.uint8:
             self._actions.copy_(actions.to(torch.uint8), non_blocking=False)
             ptr = self._actions.data_ptr()
         else:
             ptr = actions.contiguous().data_ptr()
-        if self.lib.pkrl_step(self.handle, ctypes.c_void_p(ptr), ctypes.byref(self._bufs)) != 0:
+        if resign is not None:
+            if resign.device.type != "cpu" or resign.dtype != torch.int8:
+                self._resign.copy_(resign.to(torch.int8), non_blocking=False)
+                rptr = self._resign.data_ptr()
+            else:
+                rptr = resign.contiguous().data_ptr()
+            code = self.lib.pkrl_step_resign(self.handle, ctypes.c_void_p(ptr), ctypes.c_void_p(rptr), ctypes.byref(self._bufs))
+        else:
+            code = self.lib.pkrl_step(self.handle, ctypes.c_void_p(ptr), ctypes.byref(self._bufs))
+        if code != 0:
             raise RuntimeError(self.lib.pkrl_error().decode())
         return self.obs
+
+    def set_scenario_frac(self, frac: float) -> None:
+        """Enable v6.5 mid/endgame scenario reservoir (0.0 disables)."""
+        if self.lib.pkrl_set_scenario_frac(self.handle, float(frac)) != 0:
+            raise RuntimeError(self.lib.pkrl_error().decode())
+
+    def rescore_1v1(self, max_positions: int = 32, node_budget: int = 8000) -> tuple[torch.Tensor, torch.Tensor]:
+        """Solve up to `max_positions` active 1v1 games via simultaneous-move expectimax/Nash in Zig.
+        Returns (row_indices [M] int64 CPU, expected_scores [M] float32 CPU in [0, 1])."""
+        max_pos = min(int(max_positions), 64)
+        n = int(self.lib.pkrl_rescore_1v1(
+            self.handle, max_pos, int(node_budget),
+            ctypes.c_void_p(self._rescore_rows.data_ptr()),
+            ctypes.c_void_p(self._rescore_vals.data_ptr()),
+        ))
+        return self._rescore_rows[:n].long().clone(), self._rescore_vals[:n].clone()
 
     def branch(self, games: torch.Tensor, players: torch.Tensor, own: torch.Tensor, opp: torch.Tensor, seeds: torch.Tensor,
                det_seeds: torch.Tensor | None = None, det_for: torch.Tensor | None = None, observe: torch.Tensor | None = None) -> dict:
@@ -152,6 +218,51 @@ class Env:
             raise RuntimeError(self.lib.pkrl_error().decode())
         return {k: v[:n] for k, v in br["obs"].items()}
 
+    # ---- search trees (env.zig pkrl_tree_*): stored game states, node ids chosen by the caller
+
+    def tree_reserve(self, capacity: int) -> int:
+        """Room for `capacity` stored nodes (ids 0 .. capacity - 1); any earlier store is freed. Returns the bytes used."""
+        if self.lib.pkrl_tree_reserve(self.handle, capacity) != 0:
+            raise RuntimeError(self.lib.pkrl_error().decode())
+        return capacity * int(self.lib.pkrl_tree_node_bytes())
+
+    def _tree_bufs(self, n: int) -> dict:
+        if getattr(self, "_tree", None) is None or self._tree["n"] < n:
+            cap = max(n, 2 * (self._tree["n"] if getattr(self, "_tree", None) else 512))
+            obs = self._make_obs(2 * cap, cap)
+            self._tree = {"n": cap, "obs": obs,
+                          "bufs": _Buffers(*(ctypes.c_void_p(obs[k].data_ptr()) for k, _ in _Buffers._fields_))}
+        return self._tree
+
+    @staticmethod
+    def _arr(x, dtype) -> torch.Tensor:
+        return x.to("cpu", dtype).contiguous()
+
+    def tree_root(self, ids: torch.Tensor, games: torch.Tensor, det_seeds: torch.Tensor, det_for: torch.Tensor) -> dict:
+        """Node ids[i] = a copy of game games[i], determinized from player det_for[i]'s view with det_seeds[i] (0: the true
+        state). Returns the scratch buffers (valid until the next tree call): rows 2i (P1) and 2i + 1 (P2), each player's
+        board observation there (no log events)."""
+        n = int(ids.numel())
+        tb = self._tree_bufs(n)
+        a = [self._arr(ids, torch.int32), self._arr(games, torch.int32), self._arr(det_seeds, torch.int64), self._arr(det_for, torch.uint8)]
+        code = self.lib.pkrl_tree_root(self.handle, n, *[ctypes.c_void_p(x.data_ptr()) for x in a], ctypes.byref(tb["bufs"]))
+        if code != 0:
+            raise RuntimeError(self.lib.pkrl_error().decode())
+        return {k: (v[: 2 * n] if v.shape[0] == 2 * tb["n"] else v[:n]) for k, v in tb["obs"].items()}
+
+    def tree_step(self, parents: torch.Tensor, children: torch.Tensor, a1: torch.Tensor, a2: torch.Tensor, seeds: torch.Tensor) -> dict:
+        """Node children[i] = node parents[i] stepped with P1's slot a1[i], P2's slot a2[i], dice seeds[i] (0: the node's own).
+        Returns the scratch buffers: rows 2i / 2i + 1 each player's next observation (with its events), ended[i] and
+        outcome[i] (P1's side; 2: an engine error, scored as a tie)."""
+        n = int(parents.numel())
+        tb = self._tree_bufs(n)
+        a = [self._arr(parents, torch.int32), self._arr(children, torch.int32), self._arr(a1, torch.uint8), self._arr(a2, torch.uint8),
+             self._arr(seeds, torch.int64)]
+        code = self.lib.pkrl_tree_step(self.handle, n, *[ctypes.c_void_p(x.data_ptr()) for x in a], ctypes.byref(tb["bufs"]))
+        if code != 0:
+            raise RuntimeError(self.lib.pkrl_error().decode())
+        return {k: (v[: 2 * n] if v.shape[0] == 2 * tb["n"] else v[:n]) for k, v in tb["obs"].items()}
+
     def set_team_det(self, on: bool = True) -> None:
         """Determinization (pkrl_branch_det) samples whole pool teams first (off: Pokemon by Pokemon only)."""
         self.lib.pkrl_set_team_det(self.handle, 1 if on else 0)
@@ -173,6 +284,11 @@ class Env:
         out = (ctypes.c_uint32 * 2)()
         self.lib.pkrl_pool_sizes(self.handle, ctypes.byref(out))
         return out[0], out[1]
+
+    def pool_sizes_multi(self) -> tuple[int, ...]:
+        out = (ctypes.c_uint32 * 4)()
+        self.lib.pkrl_pool_sizes_multi(self.handle, ctypes.byref(out))
+        return tuple(int(x) for x in out if x > 0)
 
     def stats(self) -> dict:
         s = _Stats()

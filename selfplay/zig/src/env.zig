@@ -29,6 +29,7 @@ const std = @import("std");
 const pkmn = @import("pkmn");
 const H = @import("harness");
 const events = @import("events.zig");
+const eg1v1 = @import("endgame_1v1.zig");
 /// (for tools: the event decoder, the team loader and the battle type)
 pub const event_rows = events;
 pub const team_loader = H.teams;
@@ -272,16 +273,110 @@ const Game = struct {
     result: pkmn.Result = .{},
     knowledge: know.Knowledge = .{},
     elapsed: Elapsed = .{},
+    public_damage: [2]u16 = .{ 0, 0 },
+    start_turn: u16 = 0,
     rng: std.Random.DefaultPrng = undefined,
     players: [2]Player = .{ .{}, .{} },
     log: [LOG_BYTES]u8 = undefined,
 };
 
+const MAX_POOLS = 4;
+const SNAP_PER_SHARD = 256;
+
+const EndgameSnap = struct {
+    battle: Battle = undefined,
+    result: pkmn.Result = .{},
+    knowledge: know.Knowledge = .{},
+    elapsed: Elapsed = .{},
+    public_damage: [2]u16 = .{ 0, 0 },
+};
+
+const SnapShard = struct {
+    items: [SNAP_PER_SHARD]EndgameSnap = undefined,
+    head: usize = 0,
+    count: usize = 0,
+};
+
+fn isDamagingMove(m: pkmn.gen1.Move) bool {
+    if (m == .None or m == .SKIP_TURN) return false;
+    if (pkmn.gen1.Move.get(m).bp > 0) return true;
+    return switch (m) {
+        .SeismicToss, .NightShade, .SuperFang, .SonicBoom, .DragonRage, .Psywave, .Counter, .Bide, .Fissure, .Guillotine, .HornDrill, .Struggle => true,
+        else => false,
+    };
+}
+
+fn movePriority(m: pkmn.gen1.Move) i8 {
+    return switch (m) {
+        .QuickAttack => 1,
+        .Counter => -1,
+        else => 0,
+    };
+}
+
+/// Publicly known `last_damage` (Gen 1 Counter memory) from player `p`'s perspective after `(c0, c1)`.
+/// Only inspects the single public bit `after.last_damage == 0` plus public HP/move observations.
+fn publicLastDamageFor(before: *const Battle, after: *const Battle, c0: pkmn.Choice, c1: pkmn.Choice, p: usize, previous: u16) u16 {
+    if (after.last_damage == 0) return 0;
+    const q = 1 - p;
+    const own_b = before.sides[p];
+    const own_a = after.sides[p];
+    const foe_b = before.sides[q];
+    const foe_a = after.sides[q];
+    var own_drop: u16 = 0;
+    if (own_a.order[0] != 0) {
+        const slot = own_a.order[0] - 1;
+        own_drop = own_b.pokemon[slot].hp -| own_a.pokemon[slot].hp;
+    }
+    var foe_pct: u32 = 0;
+    var foe_species: pkmn.gen1.Species = .None;
+    if (foe_a.order[0] != 0) {
+        const slot = foe_a.order[0] - 1;
+        const was = events.publicPct(foe_b.pokemon[slot].hp, foe_b.pokemon[slot].stats.hp);
+        const now = events.publicPct(foe_a.pokemon[slot].hp, foe_a.pokemon[slot].stats.hp);
+        foe_pct = was -| now;
+        foe_species = foe_a.pokemon[slot].species;
+    }
+    const act_own = rnative.actOf(before, after, p, if (p == 0) c0 else c1).executed;
+    const act_foe = rnative.actOf(before, after, q, if (q == 0) c0 else c1).executed;
+    const atk_own = isDamagingMove(act_own);
+    const atk_foe = isDamagingMove(act_foe);
+    if (!atk_own and !atk_foe and own_drop == 0 and foe_pct == 0) return previous;
+    if (atk_foe and !atk_own and (act_foe == .SeismicToss or act_foe == .NightShade)) return 100;
+    if (own_drop > 0 and foe_pct == 0) {
+        if (atk_foe or own_b.active.volatiles.Confusion) return own_drop;
+        return 0;
+    }
+    if (foe_pct > 0 and own_drop == 0) {
+        const top = pkmn.gen1.helpers.Pokemon.init(.{ .species = foe_species, .moves = &.{.Splash} }).stats.hp;
+        return @intCast(@max(1, foe_pct * top / 100));
+    }
+    if (own_drop > 0 and foe_pct > 0) {
+        const p_own = movePriority(act_own);
+        const p_foe = movePriority(act_foe);
+        var own_second = false;
+        if (p_own != p_foe) {
+            own_second = p_own < p_foe;
+        } else if (foe_b.order[0] != 0) {
+            const fm = foe_b.pokemon[foe_b.order[0] - 1];
+            const std_spe = pkmn.gen1.helpers.Pokemon.init(.{ .species = fm.species, .moves = &.{.Splash} }).stats.spe;
+            var foe_spe = boostedStat(std_spe, foe_b.active.boosts.spe);
+            if (pkmn.gen1.Status.is(fm.status, .PAR)) foe_spe = @max(1, foe_spe / 4);
+            own_second = own_b.active.stats.spe < foe_spe;
+        }
+        if (atk_foe and (!atk_own or !own_second)) return own_drop;
+        const top = pkmn.gen1.helpers.Pokemon.init(.{ .species = foe_species, .moves = &.{.Splash} }).stats.hp;
+        return @intCast(@max(1, foe_pct * top / 100));
+    }
+    return 0;
+}
+
 pub const Env = struct {
     allocator: std.mem.Allocator,
     tables: *rnative.Tables,
-    pools: [2][]teamsmod.Team,
-    share_a: f32,
+    pools: [MAX_POOLS][]teamsmod.Team,
+    n_pools: usize,
+    pool_cdf: [MAX_POOLS]f32,
     games: []Game,
     threads: usize,
     max_turns: u32,
@@ -290,12 +385,17 @@ pub const Env = struct {
     paired: bool = false,
     pair_seed: u64 = 0,
     starts: []u32 = &.{},
-    /// every pool Pokemon (both pools) by species: determinize's sets for a seen Pokemon's hidden moves and stats
+    /// every pool Pokemon (all pools) by species: determinize's sets for a seen Pokemon's hidden moves and stats
     by_species: [][]pkmn.gen1.helpers.Pokemon = &.{},
     /// determinize samples whole pool teams first (pkrl_set_team_det; off: Pokemon by Pokemon only)
     team_det: bool = false,
     /// search trees' stored game states (pkrl_tree_*): node ids are the caller's
     tree: []Game = &.{},
+    /// v6.5 mid/endgame synthetic scenario reservoir (lock-free per-worker shards)
+    scenario_frac: f32 = 0.0,
+    snap_shards: []SnapShard = &.{},
+    /// v6.5 rotating scan cursor for 1v1 exact rescoring
+    rescore_cursor: usize = 0,
 };
 
 var last_error: [256:0]u8 = @splat(0);
@@ -315,31 +415,80 @@ pub export fn pkrl_layout(out: *Layout) void {
 /// `tables_dir`: an export's tables/ (duel/tools/export_recurrent.py); `teams_a` / `teams_b`: Showdown team folders ("" for
 /// none), a game's team coming from A with probability `share_a`. `max_turns`: a game is cut off (a tie) after this turn.
 pub export fn pkrl_create(n_games: u32, threads: u32, seed: u64, tables_dir: [*:0]const u8, teams_a: [*:0]const u8, teams_b: [*:0]const u8, share_a: f32, max_turns: u32) ?*Env {
-    return create(n_games, threads, seed, std.mem.span(tables_dir), std.mem.span(teams_a), std.mem.span(teams_b), share_a, max_turns) catch |e| {
+    const da = std.mem.span(teams_a);
+    const db = std.mem.span(teams_b);
+    var dirs: [2][]const u8 = .{ da, db };
+    var weights: [2]f32 = .{ share_a, 1.0 - share_a };
+    const n: usize = if (db.len > 0) 2 else 1;
+    if (n == 1) weights[0] = 1.0;
+    return createMulti(n_games, threads, seed, std.mem.span(tables_dir), dirs[0..n], weights[0..n], max_turns) catch |e| {
         fail("pkrl_create: {s}", .{@errorName(e)});
         return null;
     };
 }
 
-fn create(n_games: u32, threads: u32, seed: u64, tables_dir: []const u8, teams_a: []const u8, teams_b: []const u8, share_a: f32, max_turns: u32) !*Env {
+/// Multi-pool creator supporting up to 4 Showdown team folders with arbitrary positive mixture weights (normalized to CDF).
+pub export fn pkrl_create_multi(
+    n_games: u32,
+    threads: u32,
+    seed: u64,
+    tables_dir: [*:0]const u8,
+    n_pools: u32,
+    dirs_ptr: [*]const [*:0]const u8,
+    weights_ptr: [*]const f32,
+    max_turns: u32,
+) ?*Env {
+    if (n_pools == 0 or n_pools > MAX_POOLS) {
+        fail("pkrl_create_multi: invalid n_pools {d}", .{n_pools});
+        return null;
+    }
+    var dirs: [MAX_POOLS][]const u8 = undefined;
+    var weights: [MAX_POOLS]f32 = undefined;
+    for (0..n_pools) |k| {
+        dirs[k] = std.mem.span(dirs_ptr[k]);
+        weights[k] = weights_ptr[k];
+    }
+    return createMulti(n_games, threads, seed, std.mem.span(tables_dir), dirs[0..n_pools], weights[0..n_pools], max_turns) catch |e| {
+        fail("pkrl_create_multi: {s}", .{@errorName(e)});
+        return null;
+    };
+}
+
+fn createMulti(n_games: u32, threads: u32, seed: u64, tables_dir: []const u8, dirs: []const []const u8, weights: []const f32, max_turns: u32) !*Env {
     const allocator = std.heap.c_allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const env = try allocator.create(Env);
-    var pools: [2][]teamsmod.Team = .{ &.{}, &.{} };
-    for ([2][]const u8{ teams_a, teams_b }, 0..) |dir, k| {
+    var pools: [MAX_POOLS][]teamsmod.Team = @splat(&.{});
+    var w_clean: [MAX_POOLS]f32 = @splat(0);
+    var n_loaded: usize = 0;
+    var w_sum: f32 = 0;
+    for (dirs, weights) |dir, wt| {
         if (dir.len == 0) continue;
+        if (n_loaded >= MAX_POOLS) return error.TooManyPools;
         var stats = teamsmod.LoadStats{};
-        pools[k] = try teamsmod.loadDir(allocator, io, dir, &stats);
-        if (pools[k].len == 0) return error.EmptyTeamPool;
+        pools[n_loaded] = try teamsmod.loadDir(allocator, io, dir, &stats);
+        if (pools[n_loaded].len == 0) return error.EmptyTeamPool;
+        const ww = @max(0.0, wt);
+        w_clean[n_loaded] = ww;
+        w_sum += ww;
+        n_loaded += 1;
     }
-    if (pools[0].len == 0) return error.NoTeams;
+    if (n_loaded == 0) return error.NoTeams;
+    var cdf: [MAX_POOLS]f32 = @splat(1.0);
+    var acc: f32 = 0;
+    for (0..n_loaded) |k| {
+        acc += if (w_sum > 0) w_clean[k] / w_sum else 1.0 / @as(f32, @floatFromInt(n_loaded));
+        cdf[k] = if (k + 1 == n_loaded) 1.0 else acc;
+    }
+    const used_threads = @max(1, @min(threads, n_games));
     env.* = .{
         .allocator = allocator,
         .tables = try rnative.Tables.load(allocator, io, tables_dir),
         .pools = pools,
-        .share_a = if (pools[1].len == 0) 1.0 else share_a,
+        .n_pools = n_loaded,
+        .pool_cdf = cdf,
         .games = try allocator.alloc(Game, n_games),
-        .threads = @max(1, @min(threads, n_games)),
+        .threads = used_threads,
         .max_turns = max_turns,
         .pair_seed = seed ^ 0x9E3779B97F4A7C15,
         .starts = try allocator.alloc(u32, n_games),
@@ -350,13 +499,13 @@ fn create(n_games: u32, threads: u32, seed: u64, tables_dir: []const u8, teams_a
         var counts = try allocator.alloc(usize, n_species);
         defer allocator.free(counts);
         @memset(counts, 0);
-        for (pools) |pool| for (pool) |team| for (team.mons) |m| {
+        for (pools[0..n_loaded]) |pool| for (pool) |team| for (team.mons) |m| {
             counts[@intFromEnum(m.species)] += 1;
         };
         env.by_species = try allocator.alloc([]pkmn.gen1.helpers.Pokemon, n_species);
         for (env.by_species, counts) |*list, c| list.* = try allocator.alloc(pkmn.gen1.helpers.Pokemon, c);
         @memset(counts, 0);
-        for (pools) |pool| for (pool) |team| for (team.mons) |m| {
+        for (pools[0..n_loaded]) |pool| for (pool) |team| for (team.mons) |m| {
             const sp = @intFromEnum(m.species);
             env.by_species[sp][counts[sp]] = m;
             counts[sp] += 1;
@@ -380,7 +529,22 @@ pub export fn pkrl_set_paired(env: *Env, on: u32) void {
     env.paired = on != 0;
 }
 
+/// Enable v6.5 mid/endgame scenario reservoir (0.0 disables). Allocates per-thread ring buffers lazily.
+pub export fn pkrl_set_scenario_frac(env: *Env, frac: f32) i32 {
+    env.scenario_frac = std.math.clamp(frac, 0.0, 0.9);
+    if (env.scenario_frac > 0 and env.snap_shards.len == 0) {
+        const n_shards = @min(env.threads, 64);
+        env.snap_shards = env.allocator.alloc(SnapShard, n_shards) catch {
+            fail("pkrl_set_scenario_frac: OutOfMemory", .{});
+            return -1;
+        };
+        for (env.snap_shards) |*s| s.* = .{};
+    }
+    return 0;
+}
+
 pub export fn pkrl_destroy(env: *Env) void {
+    if (env.snap_shards.len > 0) env.allocator.free(env.snap_shards);
     if (env.tree.len > 0) env.allocator.free(env.tree);
     env.allocator.free(env.starts);
     env.allocator.free(env.games);
@@ -392,30 +556,109 @@ pub export fn pkrl_pool_sizes(env: *Env, out: *[2]u32) void {
     out.* = .{ @intCast(env.pools[0].len), @intCast(env.pools[1].len) };
 }
 
+/// The number of teams loaded into all pools (up to 4).
+pub export fn pkrl_pool_sizes_multi(env: *Env, out: *[MAX_POOLS]u32) void {
+    for (0..MAX_POOLS) |k| out[k] = @intCast(env.pools[k].len);
+}
+
 pub export fn pkrl_stats(env: *Env, out: *Stats) void {
     out.* = env.stats;
 }
 
 /// Starts every game; writes the first rows.
 pub export fn pkrl_reset(env: *Env, bufs: *const Buffers) i32 {
-    return run(env, null, bufs);
+    return run(env, null, null, bufs);
 }
 
 /// Plays one step of every game with `actions` (one slot per row); writes the next rows.
 pub export fn pkrl_step(env: *Env, actions: [*]const u8, bufs: *const Buffers) i32 {
-    return run(env, actions, bufs);
+    return run(env, actions, null, bufs);
+}
+
+/// Plays one step with optional per-game early resignation (`resign[g]`: +1 = P1 wins, -1 = P2 wins, 0 = play on).
+pub export fn pkrl_step_resign(env: *Env, actions: [*]const u8, resign: [*]const i8, bufs: *const Buffers) i32 {
+    return run(env, actions, resign, bufs);
+}
+
+/// Parallel exact 1v1 endgame rescoring: scans active 1v1 games (up to `max_positions`), solves each
+/// with a simultaneous-move expectimax/Nash solver (`node_budget` engine updates per position), and writes
+/// `(row_idx, expected_score)` pairs for both P1 and P2 into `out_rows` / `out_vals`. Returns count of rows written.
+pub export fn pkrl_rescore_1v1(
+    env: *Env,
+    max_positions: u32,
+    node_budget: u32,
+    out_rows: [*]u32,
+    out_vals: [*]f32,
+) u32 {
+    const cap: usize = @min(@as(usize, max_positions), 64);
+    if (cap == 0 or env.games.len == 0) return 0;
+    var picked: [64]usize = undefined;
+    var n_pick: usize = 0;
+    const total = env.games.len;
+    var scanned: usize = 0;
+    var idx = env.rescore_cursor % total;
+    while (scanned < total and n_pick < cap) : (scanned += 1) {
+        const g = &env.games[idx];
+        if (g.result.type == .None and g.players[0].row and g.players[1].row and eg1v1.is1v1(&g.battle)) {
+            picked[n_pick] = idx;
+            n_pick += 1;
+        }
+        idx += 1;
+        if (idx == total) idx = 0;
+    }
+    env.rescore_cursor = idx;
+    if (n_pick == 0) return 0;
+
+    var results: [64]f32 = @splat(0.5);
+    const RescoreJob = struct {
+        env: *Env,
+        picked: []const usize,
+        results: []f32,
+        budget: u32,
+        seed_base: u64,
+        fn runJob(j: *@This()) void {
+            var solver = eg1v1.Solver{};
+            for (j.picked, 0..) |gi, k| {
+                const g = &j.env.games[gi];
+                j.results[k] = solver.solve(&g.battle, g.result, j.budget, j.seed_base +% @as(u64, gi) *% 0x9E3779B97F4A7C15);
+            }
+        }
+    };
+    const n_thr = @min(@min(env.threads, 8), n_pick);
+    var rjobs: [8]RescoreJob = undefined;
+    var spawned: [8]?std.Thread = @splat(null);
+    const seed_base = env.pair_seed ^ @as(u64, @intCast(env.stats.decisions));
+    for (0..n_thr) |t| {
+        const lo = n_pick * t / n_thr;
+        const hi = n_pick * (t + 1) / n_thr;
+        rjobs[t] = .{ .env = env, .picked = picked[lo..hi], .results = results[lo..hi], .budget = node_budget, .seed_base = seed_base };
+    }
+    for (1..n_thr) |t| spawned[t] = std.Thread.spawn(.{}, RescoreJob.runJob, .{&rjobs[t]}) catch null;
+    for (1..n_thr) |t| if (spawned[t] == null) RescoreJob.runJob(&rjobs[t]);
+    RescoreJob.runJob(&rjobs[0]);
+    for (1..n_thr) |t| if (spawned[t]) |th| th.join();
+
+    for (0..n_pick) |k| {
+        const gi = picked[k];
+        const v = results[k];
+        out_rows[2 * k] = @intCast(2 * gi);
+        out_vals[2 * k] = v;
+        out_rows[2 * k + 1] = @intCast(2 * gi + 1);
+        out_vals[2 * k + 1] = 1.0 - v;
+    }
+    return @intCast(2 * n_pick);
 }
 
 // ---------------------------------------------------------------- parallel stepping
 
-const Job = struct { env: *Env, actions: ?[*]const u8, bufs: *const Buffers, lo: usize, hi: usize, stats: Stats = .{}, err: ?anyerror = null };
+const Job = struct { env: *Env, actions: ?[*]const u8, resign: ?[*]const i8 = null, bufs: *const Buffers, lo: usize, hi: usize, tid: usize = 0, stats: Stats = .{}, err: ?anyerror = null };
 
-fn run(env: *Env, actions: ?[*]const u8, bufs: *const Buffers) i32 {
+fn run(env: *Env, actions: ?[*]const u8, resign: ?[*]const i8, bufs: *const Buffers) i32 {
     const n = env.games.len;
     const t = env.threads;
     var jobs: [64]Job = undefined;
     const used = @min(t, jobs.len);
-    for (0..used) |k| jobs[k] = .{ .env = env, .actions = actions, .bufs = bufs, .lo = n * k / used, .hi = n * (k + 1) / used };
+    for (0..used) |k| jobs[k] = .{ .env = env, .actions = actions, .resign = resign, .bufs = bufs, .lo = n * k / used, .hi = n * (k + 1) / used, .tid = k };
     var spawned: [64]?std.Thread = @splat(null);
     for (1..used) |k| spawned[k] = std.Thread.spawn(.{}, work, .{&jobs[k]}) catch null;
     for (1..used) |k| if (spawned[k] == null) work(&jobs[k]); // (no thread: done here)
@@ -464,6 +707,14 @@ fn stepGame(job: *Job, g: usize) !void {
         try startGame(job, game, g);
         return;
     };
+    if (job.resign) |resign| {
+        const w = resign[g];
+        if (w != 0) {
+            const outcome: i8 = if (w > 0) 1 else -1;
+            try finish(job, game, g, outcome, false);
+            return;
+        }
+    }
     // each player's choice
     var c: [2]pkmn.Choice = undefined;
     for (0..2) |p| {
@@ -490,6 +741,7 @@ fn stepGame(job: *Job, g: usize) !void {
         return;
     };
     game.result = result;
+    for (0..2) |side| game.public_damage[side] = publicLastDamageFor(&before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
     readLog(job, game, writer.buffer[0..writer.pos]);
     if (result.type != .None) {
@@ -501,9 +753,26 @@ fn stepGame(job: *Job, g: usize) !void {
         try finish(job, game, g, outcome, false);
         return;
     }
-    if (game.battle.turn > env.max_turns) {
+    if (game.battle.turn -| game.start_turn > env.max_turns) {
         try finish(job, game, g, 0, true);
         return;
+    }
+    // v6.5: record reachable mid/endgame snapshots into this thread's lock-free ring buffer
+    if (env.scenario_frac > 0 and !env.paired and job.tid < env.snap_shards.len) {
+        const a0 = eg1v1.aliveCount(&game.battle.sides[0]);
+        const a1 = eg1v1.aliveCount(&game.battle.sides[1]);
+        if (a0 >= 1 and a1 >= 1 and a0 + a1 <= 6 and game.battle.turn >= 6 and game.rng.random().uintLessThan(u32, 16) == 0) {
+            const sh = &env.snap_shards[job.tid];
+            sh.items[sh.head] = .{
+                .battle = game.battle,
+                .result = result,
+                .knowledge = game.knowledge,
+                .elapsed = game.elapsed,
+                .public_damage = game.public_damage,
+            };
+            sh.head = (sh.head + 1) % SNAP_PER_SHARD;
+            if (sh.count < SNAP_PER_SHARD) sh.count += 1;
+        }
     }
     const last = [2]rnative.Act{ rnative.actOf(&before, &game.battle, 0, c[0]), rnative.actOf(&before, &game.battle, 1, c[1]) };
     const sent = [2]rnative.Option{ rnative.optionOf(&before, 0, c[0]), rnative.optionOf(&before, 1, c[1]) };
@@ -523,7 +792,14 @@ fn finish(job: *Job, game: *Game, g: usize, outcome: i8, cut: bool) !void {
 }
 
 fn pickTeam(env: *const Env, r: std.Random) []const pkmn.gen1.helpers.Pokemon {
-    const k: usize = if (env.pools[1].len == 0 or r.float(f32) < env.share_a) 0 else 1;
+    const u = r.float(f32);
+    var k: usize = env.n_pools - 1;
+    for (0..env.n_pools) |i| {
+        if (u < env.pool_cdf[i]) {
+            k = i;
+            break;
+        }
+    }
     const pool = env.pools[k];
     return pool[r.uintLessThan(usize, pool.len)].mons;
 }
@@ -531,6 +807,23 @@ fn pickTeam(env: *const Env, r: std.Random) []const pkmn.gen1.helpers.Pokemon {
 fn startGame(job: *Job, game: *Game, g: usize) !void {
     const env = job.env;
     const r = game.rng.random();
+    if (!env.paired and env.scenario_frac > 0 and job.tid < env.snap_shards.len) {
+        const sh = &env.snap_shards[job.tid];
+        if (sh.count >= 16 and r.float(f32) < env.scenario_frac) {
+            const snap = sh.items[r.uintLessThan(usize, sh.count)];
+            env.starts[g] +%= 1;
+            game.battle = snap.battle;
+            game.battle.rng = pkmn.gen1.PRNG.init(r.int(u64));
+            game.result = snap.result;
+            game.knowledge = snap.knowledge;
+            game.elapsed = snap.elapsed;
+            game.public_damage = snap.public_damage;
+            game.start_turn = game.battle.turn;
+            game.players = .{ .{}, .{} };
+            try observeBoth(job, game, g, .{ .{}, .{} }, .{ .{}, .{} });
+            return;
+        }
+    }
     var a = pickTeam(env, r);
     var b = pickTeam(env, r);
     if (env.paired) {
@@ -548,6 +841,8 @@ fn startGame(job: *Job, game: *Game, g: usize) !void {
     game.result = try game.battle.update(.{}, .{}, &options);
     game.knowledge = know.initial(&game.battle);
     game.elapsed = .{};
+    game.public_damage = .{ 0, 0 };
+    game.start_turn = 0;
     readLog(job, game, writer.buffer[0..writer.pos]);
     try observeBoth(job, game, g, .{ .{}, .{} }, .{ .{}, .{} });
 }
@@ -595,7 +890,9 @@ fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [
     var slot: u8 = 0;
     while (slot == pl.current or slot == pl.anchor) slot += 1;
     const node = &pl.nodes[slot];
-    rnative.snapInto(&node.snap, env.tables, &game.battle, game.result, game.knowledge, p, last);
+    var pub_battle = game.battle;
+    pub_battle.last_damage = game.public_damage[p];
+    rnative.snapInto(&node.snap, env.tables, &pub_battle, game.result, game.knowledge, p, last);
     const parent: ?*const rnative.Node = if (pl.current == NONE) null else &pl.nodes[pl.current];
     pl.parent = pl.current;
     pl.sent = sent[p];
@@ -761,6 +1058,10 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
     var dur_prng = std.Random.DefaultPrng.init(r.int(u64)); // (the hidden durations' own stream: resampleDurations)
     const side = &game.battle.sides[q];
     const active: usize = if (side.order[0] > 0) side.order[0] - 1 else 6;
+    const disabled_move_id: pkmn.gen1.Move = if (active < 6 and side.active.volatiles.disable_move != 0 and side.active.volatiles.disable_move <= 4)
+        side.active.moves[side.active.volatiles.disable_move - 1].id
+    else
+        .None;
     var used: [6]pkmn.gen1.Species = @splat(.None);
     var nu: usize = 0;
     for (0..6) |s| if (side.pokemon[s].species != .None and k.seen[q][s]) {
@@ -845,6 +1146,7 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
             const a = &side.active;
             if (!a.volatiles.Transform) {
                 a.moves = mon.moves;
+                a.stats.hp = mon.stats.hp;
                 a.stats.atk = boostedStat(mon.stats.atk, a.boosts.atk);
                 a.stats.def = boostedStat(mon.stats.def, a.boosts.def);
                 a.stats.spe = boostedStat(mon.stats.spe, a.boosts.spe);
@@ -853,8 +1155,51 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
                 if (pkmn.gen1.Status.is(mon.status, .PAR)) a.stats.spe = @max(1, a.stats.spe / 4);
             }
             if (a.volatiles.Substitute) a.volatiles.substitute = 1 + rs.uintLessThan(u8, @as(u8, @intCast(@max(1, @min(255, mon.stats.hp / 4)))));
+            if (a.volatiles.Bide) a.volatiles.state = 0;
+            if (disabled_move_id != .None) {
+                var at: ?usize = null;
+                for (a.moves, 0..) |m, j| if (m.id == disabled_move_id) {
+                    at = j;
+                };
+                if (at == null) {
+                    var j: usize = 4;
+                    while (j > 0) {
+                        j -= 1;
+                        if (!knownMove(a.moves[j].id, known)) break;
+                    }
+                    var used_n: u8 = 0;
+                    for (k.moves[q][s], k.used[q][s]) |km, cnt| if (km == disabled_move_id) {
+                        used_n = cnt;
+                    };
+                    const mx: u16 = @min(@as(u16, pkmn.gen1.Move.pp(disabled_move_id)) / 5 * 8, 61);
+                    a.moves[j] = .{ .id = disabled_move_id, .pp = @intCast(mx -| used_n) };
+                    if (!a.volatiles.Transform) mon.moves[j] = a.moves[j];
+                    at = j;
+                }
+                a.volatiles.disable_move = @intCast(at.? + 1);
+            }
         }
     }
+    const av = side.active.volatiles;
+    if (!(av.Thrashing or av.Rage or av.Charging or av.Binding or av.Bide)) side.last_selected_move = side.last_used_move;
+    var last_idx: u8 = 0;
+    if (side.last_selected_move != .None and side.last_selected_move != .SKIP_TURN) {
+        for (side.active.moves, 0..) |m, j| {
+            if (m.id == side.last_selected_move) {
+                last_idx = @intCast(j + 1);
+                break;
+            }
+        }
+    }
+    var counterable: u8 = 0;
+    if (side.last_used_move != .None and side.last_used_move != .SKIP_TURN) {
+        const info = pkmn.gen1.Move.get(side.last_used_move);
+        counterable = @intFromBool(side.last_used_move != .Counter and info.bp > 0 and (info.type == .Normal or info.type == .Fighting));
+    }
+    game.battle.last_moves[q] = .{ .index = @intCast(last_idx), .counterable = @intCast(counterable) };
+    game.battle.last_damage = game.public_damage[p];
+    game.public_damage[q] = game.public_damage[p];
+    game.battle.rng = @TypeOf(game.battle.rng).init(dur_prng.random().int(u64));
     resampleDurations(game, dur_prng.random());
 }
 
@@ -997,7 +1342,9 @@ fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool) !bool {
     const pl = &game.players[q];
     if (!pl.row) return false;
     var node: rnative.Node = undefined;
-    rnative.snapInto(&node.snap, env.tables, &game.battle, game.result, game.knowledge, q, pl.last);
+    var pub_battle = game.battle;
+    pub_battle.last_damage = game.public_damage[q];
+    rnative.snapInto(&node.snap, env.tables, &pub_battle, game.result, game.knowledge, q, pl.last);
     const parent: ?*const rnative.Node = if (pl.parent == NONE) null else &pl.nodes[pl.parent];
     var slots: [pkmn.CHOICES_SIZE]f32 = undefined;
     var input: rmodel.Input = .{};
@@ -1048,8 +1395,7 @@ pub fn detLeakCheck(env: *Env, g: usize, p: usize, r: std.Random, control: bool)
     var rb = std.Random.DefaultPrng.init(seed);
     determinize(env, &a, p, ra.random(), &fa);
     determinize(env, &b, p, rb.random(), &fb);
-    const q = 1 - p;
-    return .{ .same = std.mem.eql(u8, std.mem.asBytes(&a.battle.sides[q]), std.mem.asBytes(&b.battle.sides[q])), .fallbacks = fa };
+    return .{ .same = std.mem.eql(u8, std.mem.asBytes(&a.battle), std.mem.asBytes(&b.battle)), .fallbacks = fa };
 }
 
 // ---------------------------------------------------------------- counterfactual steps
@@ -1105,6 +1451,29 @@ fn branchWork(bj: *BranchJob) void {
     }
 }
 
+/// Copy a Game struct while rebasing internal rnative.Game.prev_node pointers into `dst.players[q].nodes`.
+/// Without rebasing, copying a Game to/from the stack leaves `prev_node` dangling on multi-ply tree_step calls!
+fn copyGame(dst: *Game, src: *const Game) void {
+    dst.* = src.*;
+    for (0..2) |q| {
+        const sp = &src.players[q];
+        const dp = &dst.players[q];
+        const base = @intFromPtr(&sp.nodes[0]);
+        const end = base + @sizeOf(@TypeOf(sp.nodes));
+        for (&dp.nodes) |*dn| {
+            if (dn.game.prev_node) |pn| {
+                const addr = @intFromPtr(pn);
+                if (addr >= base and addr < end) {
+                    const idx = (addr - base) / @sizeOf(rnative.Node);
+                    dn.game.prev_node = &dp.nodes[idx];
+                } else {
+                    dn.game.prev_node = if (dp.anchor != NONE) &dp.nodes[dp.anchor] else null;
+                }
+            }
+        }
+    }
+}
+
 fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8, seed: u64, det_seed: u64, det_for: u8, observe: u8) !void {
     const env = job.env;
     const bufs = job.bufs;
@@ -1114,7 +1483,8 @@ fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8
     bufs.first[i] = 0;
     bufs.forced[i] = 0;
     bufs.n_events[i] = 0;
-    var game = env.games[g]; // (a copy: the real game is not touched)
+    var game: Game = undefined;
+    copyGame(&game, &env.games[g]); // (a copy with rebased prev_node pointers: the real game is not touched)
     if (det_seed != 0) {
         var dr = std.Random.DefaultPrng.init(det_seed);
         var fb: u32 = 0;
@@ -1148,6 +1518,7 @@ fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8
         return;
     };
     game.result = result;
+    for (0..2) |side| game.public_damage[side] = publicLastDamageFor(&before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
     readLog(job, &game, writer.buffer[0..writer.pos]);
     bufs.turn[i] = @intCast(@min(game.battle.turn, 65535));
@@ -1255,11 +1626,12 @@ fn treeWork(tj: *TreeJob) void {
 fn treeRoot(tj: *TreeJob, i: usize) !void {
     const env = tj.job.env;
     const bufs = tj.job.bufs;
-    var game = env.games[tj.games[i]];
+    const game = &env.tree[tj.ids[i]];
+    copyGame(game, &env.games[tj.games[i]]);
     if (tj.det_seeds[i] != 0) {
         var dr = std.Random.DefaultPrng.init(tj.det_seeds[i]);
         var fb: u32 = 0;
-        determinize(env, &game, tj.det_for[i], dr.random(), &fb);
+        determinize(env, game, tj.det_for[i], dr.random(), &fb);
     }
     bufs.ended[i] = 0;
     bufs.outcome[i] = 0;
@@ -1269,15 +1641,17 @@ fn treeRoot(tj: *TreeJob, i: usize) !void {
         bufs.forced[r] = 0;
         bufs.first[r] = 0;
         bufs.n_events[r] = 0;
-        _ = try observeOnly(&tj.job, &game, q, r, true);
+        _ = try observeOnly(&tj.job, game, q, r, true);
     }
-    env.tree[tj.ids[i]] = game;
 }
 
 fn treeStep(tj: *TreeJob, i: usize) !void {
     const env = tj.job.env;
     const bufs = tj.job.bufs;
-    var game = env.tree[tj.parents[i]];
+    const game = &env.tree[tj.ids[i]];
+    if (tj.ids[i] != tj.parents[i]) {
+        copyGame(game, &env.tree[tj.parents[i]]);
+    }
     bufs.ended[i] = 0;
     bufs.outcome[i] = 0;
     for (0..2) |q| {
@@ -1307,12 +1681,12 @@ fn treeStep(tj: *TreeJob, i: usize) !void {
     const result = game.battle.update(c[0], c[1], &options) catch {
         bufs.ended[i] = 1;
         bufs.outcome[i] = 2;
-        env.tree[tj.ids[i]] = game;
         return;
     };
     game.result = result;
+    for (0..2) |side| game.public_damage[side] = publicLastDamageFor(&before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
-    readLog(&tj.job, &game, writer.buffer[0..writer.pos]);
+    readLog(&tj.job, game, writer.buffer[0..writer.pos]);
     if (result.type != .None or game.battle.turn > env.max_turns) {
         bufs.ended[i] = 1;
         bufs.outcome[i] = switch (result.type) {
@@ -1320,13 +1694,11 @@ fn treeStep(tj: *TreeJob, i: usize) !void {
             .Lose => -1,
             else => 0,
         };
-        env.tree[tj.ids[i]] = game;
         return;
     }
     const last = [2]rnative.Act{ rnative.actOf(&before, &game.battle, 0, c[0]), rnative.actOf(&before, &game.battle, 1, c[1]) };
     const sent = [2]rnative.Option{ rnative.optionOf(&before, 0, c[0]), rnative.optionOf(&before, 1, c[1]) };
-    for (0..2) |q| try observePlayer(&tj.job, &game, q, last, sent, 2 * i + q);
-    env.tree[tj.ids[i]] = game;
+    for (0..2) |q| try observePlayer(&tj.job, game, q, last, sent, 2 * i + q);
 }
 
 // ---------------------------------------------------------------- the damage formula, for tests
@@ -1399,8 +1771,29 @@ fn alterHidden(battle: *BattleT, k: *const know.Knowledge, q: usize, r: std.Rand
     }
     if (active < 6) {
         foe.active.stats.atk +%= 7;
-        if (foe.active.volatiles.Substitute) foe.active.volatiles.substitute = 1 + r.uintLessThan(u8, 100);
+        const fv = &foe.active.volatiles;
+        if (fv.Substitute) fv.substitute = 1 + r.uintLessThan(u8, 100);
+        if (fv.Bide) fv.state +%= 19;
+        if (fv.Confusion) fv.confusion = 1 + r.uintLessThan(u3, 4);
+        if (fv.disable_move != 0) fv.disable_duration = 1 + r.uintLessThan(u4, 8);
+        if (fv.Binding or fv.Thrashing or fv.Bide) fv.attacks = 1 + r.uintLessThan(u3, 3);
+        if (!(fv.Thrashing or fv.Rage or fv.Charging or fv.Binding or fv.Bide)) {
+            foe.last_selected_move = if (foe.last_selected_move == .Splash) .Tackle else .Splash;
+        }
     }
+    battle.last_moves[q].index = 1 + r.uintLessThan(u8, 4);
+    if (foe.last_used_move == .None or foe.last_used_move == .SKIP_TURN) battle.last_moves[q].counterable ^= 1;
+    // Also alter private own-side duration timers, battle RNG, and hidden exact last_damage.
+    const own = &battle.sides[1 - q];
+    for (&own.pokemon) |*omon| {
+        if (pkmn.gen1.Status.is(omon.status, .SLP) and !pkmn.gen1.Status.is(omon.status, .EXT)) omon.status = pkmn.gen1.Status.slp(1 + r.uintLessThan(u3, 7));
+    }
+    const ov = &own.active.volatiles;
+    if (ov.Confusion) ov.confusion = 1 + r.uintLessThan(u3, 4);
+    if (ov.disable_move != 0) ov.disable_duration = 1 + r.uintLessThan(u4, 8);
+    if (ov.Binding or ov.Thrashing or ov.Bide) ov.attacks = 1 + r.uintLessThan(u3, 3);
+    if (battle.last_damage > 0) battle.last_damage = if (battle.last_damage > 2) battle.last_damage - 1 else battle.last_damage + 1;
+    battle.rng = @TypeOf(battle.rng).init(r.int(u64));
     // control: a public change as well (the opponent active's HP to a different public percentage), which must show
     if (control and active < 6 and foe.pokemon[active].hp > 0) foe.pokemon[active].hp = if (foe.pokemon[active].hp > foe.pokemon[active].stats.hp / 2) 1 else foe.pokemon[active].stats.hp;
 }
@@ -1425,8 +1818,12 @@ pub fn hiddenInfoCheck(env: *Env, g: usize, p: usize, r: std.Random, control: bo
     var sb: [pkmn.CHOICES_SIZE]f32 = undefined;
     var xa: rmodel.Input = .{};
     var xb: rmodel.Input = .{};
-    rnative.snapInto(&a.snap, env.tables, &game.battle, game.result, k, p, pl.last);
-    rnative.snapInto(&b.snap, env.tables, &altered, game.result, k, p, pl.last);
+    var pub_game = game.battle;
+    pub_game.last_damage = game.public_damage[p];
+    var pub_altered = altered;
+    pub_altered.last_damage = game.public_damage[p];
+    rnative.snapInto(&a.snap, env.tables, &pub_game, game.result, k, p, pl.last);
+    rnative.snapInto(&b.snap, env.tables, &pub_altered, game.result, k, p, pl.last);
     var ma: [DAMAGE_W]f32 = @splat(0);
     var mb: [DAMAGE_W]f32 = @splat(0);
     const da = try rnative.observeDamage(env.tables, parent, pl.sent, &a.snap, &a, &sa, &xa, &ma);

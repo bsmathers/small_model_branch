@@ -159,13 +159,13 @@ def make_player(spec: str, device):
 
 
 @torch.no_grad()
-def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float = 0.5, threads: int = 0, seed: int = 12345,
+def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float = 0.5, shares=None, threads: int = 0, seed: int = 12345,
          temperature: float = 1.0, device=None, amp: bool | None = None, max_turns: int = 1000, lib: str | None = None) -> dict:
     """`games` paired games (rounded up to a multiple of 4); returns the candidate's score and its standard error."""
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     amp = (device.type == "cuda") if amp is None else amp
     games = max(4, -(-games // 4) * 4)
-    env = Env(games, threads or available_cpus(), seed, tables, teams, share_a=share_a, max_turns=max_turns, lib=lib)
+    env = Env(games, threads or available_cpus(), seed, tables, teams, share_a=share_a, shares=shares, max_turns=max_turns, lib=lib)
     env.set_paired(True)
     t0 = time.time()
     try:
