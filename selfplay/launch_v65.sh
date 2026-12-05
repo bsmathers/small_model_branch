@@ -53,19 +53,25 @@ DISTILL_BEL_MIX=${DISTILL_BEL_MIX:-0.30}; DISTILL_BEL_MIX_ITERS=${DISTILL_BEL_MI
 
 # Stage 1 v6.5 RL (Items 2-5; VRAM-safe bs=4096x4, ~9 GiB on 15.5 GiB GPU)
 GAMES=${GAMES:-4096}; TURNS=${TURNS:-32}; BS=${BS:-4096}; ACCUM=${ACCUM:-4}; EPOCHS=${EPOCHS:-1}
-RL_OPT=${RL_OPT:-muon}; RL_MUON_RATIO=${RL_MUON_RATIO:-0.5}
+# Anti-oscillation defaults (v6 orbited Nash with a ~1,600-iter period: 54.7% peak -> 50.9% trough). Four stacked damping layers:
+#   (1) slow tether: MMD magnet on ema_0.9999 (lag ~ the orbit period, so the magnet sits at the orbit CENTER) with 6x the weight
+#   (2) entropy floor: a policy that cannot go near-deterministic cannot chase pure best-response cycles
+#   (3) smaller steps: lower LR and Muon ratio (Muon's unit-spectral-norm update is the step that overshoots)
+#   (4) a league that remembers: bigger, more frequently refreshed PFSP pool (snapshots every 100 iters)
+# plus a scheduled WSD cooldown + SWA: annealing the LR to ~0 is what makes the final iterate stop moving at all.
+RL_OPT=${RL_OPT:-muon}; RL_MUON_RATIO=${RL_MUON_RATIO:-0.25}
 POLICY_LOSS=${POLICY_LOSS:-ppo}
 LR_SCHEDULE=${LR_SCHEDULE:-wsd}
-LR_MAX=${LR_MAX:-4e-5}; LR_MIN=${LR_MIN:-3e-6}; LR_WARMUP=${LR_WARMUP:-100}; TOTAL_DEC=${TOTAL_DEC:-10e9}
-COOLDOWN_FROM=${COOLDOWN_FROM:-0}; COOLDOWN_ITERS=${COOLDOWN_ITERS:-400}; COOLDOWN_SHAPE=${COOLDOWN_SHAPE:-sqrt}
-COOLDOWN_SAVE_EVERY=${COOLDOWN_SAVE_EVERY:-50}; STOP_AFTER_COOLDOWN=${STOP_AFTER_COOLDOWN:-0}; SWA_LAST=${SWA_LAST:-5}
+LR_MAX=${LR_MAX:-2.5e-5}; LR_MIN=${LR_MIN:-2e-6}; LR_WARMUP=${LR_WARMUP:-100}; TOTAL_DEC=${TOTAL_DEC:-10e9}
+COOLDOWN_FROM=${COOLDOWN_FROM:-2400}; COOLDOWN_ITERS=${COOLDOWN_ITERS:-800}; COOLDOWN_SHAPE=${COOLDOWN_SHAPE:-sqrt}
+COOLDOWN_SAVE_EVERY=${COOLDOWN_SAVE_EVERY:-50}; STOP_AFTER_COOLDOWN=${STOP_AFTER_COOLDOWN:-1}; SWA_LAST=${SWA_LAST:-8}
 LR_MULT_MAX=${LR_MULT_MAX:-1.0}; KL_EARLY_STOP=${KL_EARLY_STOP:-2.0}
 VALUE_TRUNK_SCALE=${VALUE_TRUNK_SCALE:-0.5}; OPPACT_W=${OPPACT_W:-0.10}; KATAGO_W=${KATAGO_W:-0.12}; BELIEF_W=${BELIEF_W:-0.08}
 SCENARIO_FRAC=${SCENARIO_FRAC:-0.15}; EG_RESCORE=${EG_RESCORE:-10000}; OVO_PER_STEP=${OVO_PER_STEP:-32}
 RESIGN_THRESH=${RESIGN_THRESH:-0.03}; RESIGN_STREAK=${RESIGN_STREAK:-2}; RESIGN_CAL_FRAC=${RESIGN_CAL_FRAC:-0.10}; RESIGN_MIN_TURN=${RESIGN_MIN_TURN:-6}
 ANCHOR_ITERS=${ANCHOR_ITERS:-200}; ANCHOR_START=${ANCHOR_START:-0.5}; ANCHOR_END=${ANCHOR_END:-0.005}
-MMD_KL=${MMD_KL:-0.005}; MMD_EMA=${MMD_EMA:-0.9995}; TARGET_ENT=${TARGET_ENT:-0.24}
-POOL_FRAC=${POOL_FRAC:-0.30}; POOL_SIZE=${POOL_SIZE:-16}; POOL_EVERY=${POOL_EVERY:-200}
+MMD_KL=${MMD_KL:-0.03}; MMD_EMA=${MMD_EMA:-0.9999}; TARGET_ENT=${TARGET_ENT:-0.38}
+POOL_FRAC=${POOL_FRAC:-0.40}; POOL_SIZE=${POOL_SIZE:-24}; POOL_EVERY=${POOL_EVERY:-100}
 POOL_ANCHOR=${POOL_ANCHOR:-v1=sp:selfplay/models/selfplay_v1.pt}
 EVAL_GAMES=${EVAL_GAMES:-2000}; EVAL_EVERY=${EVAL_EVERY:-200}
 PYTHON=${PYTHON:-$(command -v python || command -v python3)}; LOG=${LOG:-$OUT/v65.log}
