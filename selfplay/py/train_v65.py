@@ -849,10 +849,10 @@ def main() -> None:
     ap.add_argument("--anchor-iters", type=int, default=200)
     ap.add_argument("--anchor-start", type=float, default=0.5)
     ap.add_argument("--anchor-end", type=float, default=0.005)
-    ap.add_argument("--mmd-kl", type=float, default=0.03)
+    ap.add_argument("--mmd-kl", type=float, default=0.025)
     ap.add_argument("--mmd-ema", type=float, default=0.9999)
     ap.add_argument("--magnet-scale", type=float, default=0.5)
-    ap.add_argument("--target-entropy", type=float, default=0.38)
+    ap.add_argument("--target-entropy", type=float, default=0.35)
     # PFSP league
     ap.add_argument("--pool-frac", type=float, default=0.40)
     ap.add_argument("--pool-size", type=int, default=24)
