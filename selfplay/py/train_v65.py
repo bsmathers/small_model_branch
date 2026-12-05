@@ -10,7 +10,7 @@ v6.5 upgrades over train_v6.py (MewsTruck Items 2-5 + 3-way equal team mixture):
   - Item 4 (Early Resignation): Mutual-agreement early resignation (--resign-thresh 0.03 --resign-streak 2)
     on pure self-play games with 10% unresigned calibration audit logging resign_rate and resign_fp, while
     excluding resigned games from KataGo end-state ownership targets.
-  - Item 5 (WSD + Cooldown + SWA + Softcap): Warmup-Stable-Decay LR schedule (--lr-schedule wsd, lr_max=1e-4,
+  - Item 5 (WSD + Cooldown + SWA + Softcap): Warmup-Stable-Decay LR schedule (--lr-schedule wsd, lr_max=4e-5,
     muon_lr_ratio=0.5, explicit --cooldown-from/--cooldown-iters with frozen upward lr_mult), policy logit
     softcap=30.0, single-epoch bs=4096x4, and frequent cooldown checkpoint saves for swa_ckpts.py.
 
@@ -65,8 +65,8 @@ def lr_schedule_v65(
     decisions_per_step: int,
     start_iteration: float = 50.0,
     schedule: str = "wsd",
-    lr_max: float = 1e-4,
-    lr_min: float = 1e-5,
+    lr_max: float = 4e-5,
+    lr_min: float = 3e-6,
     lr_warmup_iters: int = 100,
     lr_total_decisions: float = 10e9,
     iteration: int = 1,
@@ -803,8 +803,8 @@ def main() -> None:
     ap.add_argument("--fused-adam", choices=("auto", "on", "off"), default="auto")
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--lr-schedule", choices=("wsd", "cosine", "ataraxos"), default="wsd")
-    ap.add_argument("--lr-max", type=float, default=1e-4)
-    ap.add_argument("--lr-min", type=float, default=1e-5)
+    ap.add_argument("--lr-max", type=float, default=4e-5)
+    ap.add_argument("--lr-min", type=float, default=3e-6)
     ap.add_argument("--lr-warmup-iters", type=int, default=100)
     ap.add_argument("--lr-total-decisions", type=float, default=10e9)
     ap.add_argument("--cooldown-from", type=int, default=0, help="WSD cooldown start iter (0 = stay on flat plateau)")
@@ -813,7 +813,7 @@ def main() -> None:
     ap.add_argument("--cooldown-save-every", type=int, default=50, help="checkpoint interval during cooldown for SWA")
     ap.add_argument("--stop-after-cooldown", action="store_true", help="exit cleanly once cooldown finishes")
     ap.add_argument("--lr-scale", type=float, default=1.0)
-    ap.add_argument("--lr-mult-max", type=float, default=1.5)
+    ap.add_argument("--lr-mult-max", type=float, default=1.0)
     ap.add_argument("--target-kl", type=float, default=0.01)
     ap.add_argument("--kl-early-stop", type=float, default=2.0)
     # PPO/SPO & value / aux losses
@@ -989,6 +989,7 @@ def main() -> None:
                        ("resign_total", 0), ("resign_sp_ended", 0), ("cal_would", 0), ("cal_fp", 0),
                        ("eg_rescored_total", 0)):
             state.setdefault(k_, v_)
+        state["lr_mult"] = min(float(state.get("lr_mult", 1.0)), args.lr_mult_max)
         log(out, f"resumed train_v65 at iter {state['iteration']} ({state['seen']:,} dec, {state['games']:,} games)"
                  + ("" if opt_loaded else "; fresh optimizer moments"))
 

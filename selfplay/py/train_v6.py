@@ -717,6 +717,7 @@ def main() -> None:
         state.setdefault("magnet_mult", 1.0)
         state.setdefault("ema_extra_steps", 0)
         state.setdefault("critic_iters", 0)
+        state["lr_mult"] = min(float(state.get("lr_mult", 1.0)), args.lr_mult_max)
         log(out, f"resumed train_v6 at iter {state['iteration']} ({state['seen']:,} dec, {state['games']:,} games)"
                  + ("" if opt_loaded else "; fresh optimizer moments"))
 
