@@ -17,7 +17,9 @@ BASE=${BASE:-selfplay/models/soup_second_half.pt}
 if [ -z "${TEACHER:-}" ]; then
   LATEST_V6_EMA=$(ls -v /root/work/v6/rl/ema_[0-9]*.pt 2>/dev/null | tail -n 1 || true)
   LATEST_V5_EMA=$(ls -v /root/work/v5/rl/ema_[0-9]*.pt 2>/dev/null | tail -n 1 || true)
-  if [ -n "$LATEST_V6_EMA" ] && [ -f "$LATEST_V6_EMA" ]; then
+  if [ -f /root/work/v6/rl/ema0.9999_3000.pt ]; then
+    TEACHER=/root/work/v6/rl/ema0.9999_3000.pt; TEACHER_NAME="v6"
+  elif [ -n "$LATEST_V6_EMA" ] && [ -f "$LATEST_V6_EMA" ]; then
     TEACHER="$LATEST_V6_EMA"; TEACHER_NAME="v6"
   elif [ -f /root/work/v6/rl/latest.pt ]; then
     TEACHER=/root/work/v6/rl/latest.pt; TEACHER_NAME="v6"
