@@ -144,7 +144,7 @@ class ExItRingBuffer:
 
     def sample(self, n: int, device: torch.device) -> dict[str, torch.Tensor]:
         ix = torch.randint(0, self.size, (n,))
-        return {k: getattr(self, k)[ix].to(device, non_blocking=True) for k in self._KEYS}
+        return {k: getattr(self, k)[ix].to(device) for k in self._KEYS}
 
     def state_dict(self) -> dict:
         n = self.size
@@ -219,21 +219,27 @@ def collect_exit_batch(
         pi_p_all = torch.softmax(lg.masked_fill(~leg_d, float("-inf")), -1)
         act_probs = pi_p_all.clone()
 
-        sr_sel = torch.ones_like(rows, dtype=torch.bool) if both_sides else ((rows % 2) == 0)
-        sr_in = rows[sr_sel]
+        sr_sel_cpu = torch.ones_like(rows, dtype=torch.bool) if both_sides else ((rows % 2) == 0)
+        sr_in = rows[sr_sel_cpu]
         sr_lookup: dict[int, tuple] = {}
         if sr_in.numel() > 0:
-            sr_idx_all = torch.nonzero(sr_sel).reshape(-1)
-            qa_sel = None if qa_all is None else qa_all[sr_sel]
+            sr_sel_d = sr_sel_cpu.to(dev)
+            sr_idx_cpu = torch.nonzero(sr_sel_cpu).reshape(-1)
+            sr_idx_d = sr_idx_cpu.to(dev)
+            lg_sel = lg[sr_sel_d]
+            vv_sel = vv[sr_sel_d]
+            leg_sel = leg_d[sr_sel_d]
+            pi_sel = pi_p_all[sr_sel_d]
+            qa_sel = None if qa_all is None else qa_all[sr_sel_d]
 
             # KataGo Playout-Cap Randomization + Regret-Guided Search Control (RGSC):
             # Route highest-uncertainty/regret positions to deep `searcher` (stored in buffer),
             # and remaining `fast_frac` positions to `fast_searcher` (exploration only).
             if fast_searcher is not None and fast_frac > 0.0 and sr_in.numel() > 1:
                 if rgsc_w > 0.0 and qa_sel is not None:
-                    top1 = pi_p_all[sr_sel].max(-1).values
-                    qa_m = qa_sel.masked_fill(~leg_d[sr_sel], -1e9)
-                    qa_exp = (pi_p_all[sr_sel] * qa_sel.masked_fill(~leg_d[sr_sel], 0.0)).sum(-1)
+                    top1 = pi_sel.max(-1).values
+                    qa_m = qa_sel.masked_fill(~leg_sel, -1e9)
+                    qa_exp = (pi_sel * qa_sel.masked_fill(~leg_sel, 0.0)).sum(-1)
                     reg_est = (qa_m.max(-1).values - qa_exp).clamp_min(0.0)
                     prio = (1.0 - top1) + rgsc_w * reg_est
                 else:
@@ -242,30 +248,34 @@ def collect_exit_batch(
                 order = torch.argsort(prio, descending=True)
                 deep_sub = order[:n_deep]
                 fast_sub = order[n_deep:]
+                deep_sub_cpu = deep_sub.cpu()
+                fast_sub_cpu = fast_sub.cpu()
                 if fast_sub.numel() > 0:
                     f_out = fast_searcher.search(
-                        env, obs, sr_in[fast_sub.to(sr_in.device)],
-                        lg[sr_sel][fast_sub], vv[sr_sel][fast_sub],
+                        env, obs, sr_in[fast_sub_cpu],
+                        lg_sel[fast_sub], vv_sel[fast_sub],
                         q_adv_hint=None if qa_sel is None else qa_sel[fast_sub],
                     )
-                    act_probs[sr_idx_all[fast_sub]] = f_out["policy"]
-                deep_sr_in = sr_in[deep_sub.to(sr_in.device)]
-                deep_lg = lg[sr_sel][deep_sub]
-                deep_vv = vv[sr_sel][deep_sub]
+                    act_probs[sr_idx_d[fast_sub]] = f_out["policy"]
+                deep_sr_in = sr_in[deep_sub_cpu]
+                deep_lg = lg_sel[deep_sub]
+                deep_vv = vv_sel[deep_sub]
                 deep_qa = None if qa_sel is None else qa_sel[deep_sub]
-                deep_idx = sr_idx_all[deep_sub]
+                deep_idx_d = sr_idx_d[deep_sub]
+                deep_idx_cpu = sr_idx_cpu[deep_sub_cpu]
             else:
                 deep_sr_in = sr_in
-                deep_lg = lg[sr_sel]
-                deep_vv = vv[sr_sel]
+                deep_lg = lg_sel
+                deep_vv = vv_sel
                 deep_qa = qa_sel
-                deep_idx = sr_idx_all
+                deep_idx_d = sr_idx_d
+                deep_idx_cpu = sr_idx_cpu
 
             out = searcher.search(env, obs, deep_sr_in, deep_lg, deep_vv, q_adv_hint=deep_qa)
-            act_probs[deep_idx] = out["policy"]
+            act_probs[deep_idx_d] = out["policy"]
             sr_mask = out["searched"].cpu()
             if bool(sr_mask.any()):
-                sr_idx = deep_idx[sr_mask]
+                sr_idx = deep_idx_cpu[sr_mask]
                 sr_loc = torch.nonzero(sr_mask).reshape(-1).to(dev)
                 for k_i, r_idx in enumerate(rows[sr_idx].tolist()):
                     loc_i = int(sr_loc[k_i])
