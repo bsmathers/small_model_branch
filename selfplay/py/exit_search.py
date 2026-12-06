@@ -477,6 +477,7 @@ class BatchedExItSearcher:
         self.device = runner.device
         self.gen = torch.Generator().manual_seed(seed * 7919 + 17)
         self.tree_cap = 0
+        self._tree_env = None
         self._p_seeds: torch.Tensor | None = None
         self._p_h_opp: torch.Tensor | None = None
         self._p_q0: torch.Tensor | None = None
@@ -578,6 +579,9 @@ class BatchedExItSearcher:
         }
 
     def _ensure_tree(self, env, need: int) -> None:
+        if self._tree_env is not env:
+            self.tree_cap = 0
+            self._tree_env = env
         if need > self.tree_cap:
             cap = max(need + 2048, int(self.tree_cap * 1.5) + 2048)
             env.tree_reserve(cap)
@@ -2433,6 +2437,9 @@ class ExItEvalPlayer:
 
     def attach(self, env, R: int, device) -> None:
         self.env = env
+        self.searcher.tree_cap = 0
+        self.searcher._tree_env = env
+        self.searcher._p_seeds = None
 
     @torch.no_grad()
     def __call__(self, o: dict, rows: torch.Tensor, h: torch.Tensor, amp: bool):
