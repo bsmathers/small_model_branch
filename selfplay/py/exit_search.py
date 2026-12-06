@@ -608,7 +608,8 @@ class BatchedExItSearcher:
             self._p_valid = torch.zeros((R, W), dtype=torch.bool, device=dev)
 
         rc = cand_rows.cpu()
-        first = o["first"][rc].bool()
+        rc_o = rc.to(o["first"].device)
+        first = o["first"][rc_o].bool().cpu()
         if bool(first.any()):
             fr = rc[first]
             self._p_seeds[fr] = nonzero_seeds((int(fr.numel()), W), self.gen)
@@ -639,9 +640,9 @@ class BatchedExItSearcher:
         if idx.numel() > 0:
             if not self.runner.is_loxias:
                 # Only attach reversed public events when our own row is valid on this step (strictly public)
-                own_v = o["valid"][rc].bool().repeat_interleave(W)
-                rev_ev = reverse_public_events(o["events"][rc].cpu()).repeat_interleave(W, 0)
-                rev_nev = o["n_events"][rc].cpu().repeat_interleave(W, 0)
+                own_v = o["valid"][rc_o].bool().cpu().repeat_interleave(W)
+                rev_ev = reverse_public_events(o["events"][rc_o].cpu()).repeat_interleave(W, 0)
+                rev_nev = o["n_events"][rc_o].cpu().repeat_interleave(W, 0)
                 rev_nev = torch.where(own_v, rev_nev, torch.zeros_like(rev_nev))
                 ob["events"][opp_r] = rev_ev
                 ob["n_events"][opp_r] = rev_nev
