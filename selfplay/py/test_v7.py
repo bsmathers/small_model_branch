@@ -158,6 +158,34 @@ def test_search_candidates_and_upgraded_exit() -> None:
         assert "v_search" in ck["exit_buf"] and ck["state"]["exit_collected"] > 0
         print("  OK: train_v7 upgraded ExIt loop (gumbel_eq + vcoef + RGSC/fast_cap + opt_head + score_util) passed", flush=True)
 
+        # 3) Test v7.5 ataraxos_eb ExIt pipeline in train_v7 (--exit-ata-* + --exit-roll-temp* + --exit-particles)
+        v75_out = tdp / "v75_rl"
+        r2 = subprocess.run([
+            sys.executable, str(HERE / "train_v7.py"), str(v75_out),
+            "--init", str(init_p), "--iterations", "2",
+            "--games", "32", "--turns", "8", "--batch-size", "64", "--accum", "2", "--epochs", "1",
+            "--value-warmup", "1", "--scenario-frac", "0.15", "--eg-rescore", "2000", "--ovo-per-step", "4",
+            "--resign-thresh", "0.0", "--pool-frac", "0.0",
+            "--exit-games", "16", "--exit-turns", "6", "--exit-every", "1", "--exit-bs", "16", "--exit-cap", "256",
+            "--exit-mode", "ataraxos", "--exit-ata-root", "paired",
+            "--exit-worlds", "2", "--exit-dice", "2", "--exit-ata-depth", "4",
+            "--exit-ata-beta", "0.04", "--exit-ata-alpha", "0.004", "--exit-eb-shrink", "1.0",
+            "--exit-roll-temp", "0.5", "--exit-roll-temp-hi", "1.0",
+            "--exit-whole-teams", "--exit-particles",
+            "--exit-score-util-w", "0.10", "--exit-score-util-scale", "0.25",
+            "--exit-vcoef", "0.25", "--exit-val-surprise-w", "1.0",
+            "--exit-fast-frac", "0.35", "--exit-fast-worlds", "2", "--exit-rgsc-w", "0.5",
+            "--exit-opt-w", "0.05", "--exit-opt-mix", "0.15", "--exit-regret-warm", "0.15",
+            "--eval-opponent", f"init=sp:{init_p}", "--eval-every", "2", "--eval-games", "4", "--save-every", "2",
+            "--compile", "off", "--device", "cpu", "--threads", "2",
+            "--teams-a", TEAMS_A, "--teams-b", TEAMS_B, "--teams-c", TEAMS_C, "--shares", "1,1,1",
+        ], capture_output=True, text=True)
+        assert r2.returncode == 0, r2.stdout + "\n" + r2.stderr
+        ck2 = torch.load(v75_out / "latest.pt", map_location="cpu", weights_only=False)
+        assert ck2["state"]["iteration"] == 2 and ck2["state"]["exit_collected"] > 0
+        assert ck2["args"]["exit_mode"] == "ataraxos" and ck2["args"]["exit_roll_temp"] == 0.5
+        print(f"  OK: v7.5 ataraxos_eb train_v7 loop passed; exit_collected={ck2['state']['exit_collected']}", flush=True)
+
 
 if __name__ == "__main__":
     test_ring_buffer()
