@@ -101,7 +101,66 @@ def test_e2e_v7_smoke() -> None:
         print(f"  OK: v7 E2E (plateau -> resume cooldown -> SWA -> evaluate) passed; exit_collected={ck['state']['exit_collected']}", flush=True)
 
 
+def test_search_candidates_and_upgraded_exit() -> None:
+    from eval_v7_exit import CANDIDATE_PRESETS
+    from exit_search import ExItEvalPlayer, ExItSearchConfig, ModelRunner
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        cfg = LoxiasConfig(d=64, layers=2, ff=128, emb=16, last_token=True, qk_norm=True,
+                           belief_heads=True, belief_input=True, belief_layer=1, softcap=30.0)
+        init_p = tdp / "init_v7.pt"
+        torch.save({"cfg": asdict(cfg), "model": LoxiasModel(cfg).state_dict()}, init_p)
+
+        # 1) Test all 5 new ExIt search candidate presets on tiny LoxiasModel
+        model = evalmod.load_selfplay(str(init_p), "cpu")
+        opp = evalmod.make_player(f"sp:{init_p}", torch.device("cpu"))
+        runner = ModelRunner(model, torch.device("cpu"), dtype=torch.float32)
+        for name, kw in CANDIDATE_PRESETS.items():
+            # Keep local test lightweight while still exercising every path
+            kw_t = dict(kw, worlds=2, skip_prior=1.01)
+            if kw_t.get("mode") == "puct":
+                kw_t["puct_sims"] = 8
+            if kw_t.get("dice_adaptive", 0) > 0:
+                kw_t["dice_adaptive"] = 4
+                kw_t["dice_var_thresh"] = 0.0
+            scfg = ExItSearchConfig(**kw_t)
+            cand = ExItEvalPlayer(runner, scfg, seed=11, temperature=0.0)
+            res = evalmod.play(
+                cand, opp, games=4, tables=TABLES, teams=(TEAMS_A, TEAMS_B, TEAMS_C),
+                shares=(1, 1, 1), threads=2, seed=19, temperature=0.0, device="cpu", max_turns=40,
+            )
+            assert res["games"] == 4 and res["invalid_actions"] == 0, (name, res)
+            assert cand.searcher.stats["searched_decisions"] > 0, (name, cand.searcher.stats)
+        print(f"  OK: all {len(CANDIDATE_PRESETS)} ExIt candidate presets passed ({list(CANDIDATE_PRESETS)})", flush=True)
+
+        # 2) Test train_v7 with vcoef>0, RGSC + fast playout cap, OptimisticPolicyHead, score_util, regret_warm
+        rl_out = tdp / "v8_rl"
+        r = subprocess.run([
+            sys.executable, str(HERE / "train_v7.py"), str(rl_out),
+            "--init", str(init_p), "--iterations", "2",
+            "--games", "32", "--turns", "8", "--batch-size", "64", "--accum", "2", "--epochs", "1",
+            "--value-warmup", "1", "--scenario-frac", "0.15", "--eg-rescore", "2000", "--ovo-per-step", "4",
+            "--resign-thresh", "0.0", "--pool-frac", "0.0",
+            "--exit-games", "16", "--exit-turns", "6", "--exit-every", "1", "--exit-bs", "16", "--exit-cap", "256",
+            "--exit-mode", "gumbel_eq", "--exit-worlds", "2", "--exit-dice", "2", "--exit-eb-shrink", "1.0",
+            "--exit-whole-teams", "--exit-particles", "--exit-score-util-w", "0.10",
+            "--exit-vcoef", "0.15", "--exit-val-surprise-w", "1.0",
+            "--exit-fast-frac", "0.5", "--exit-fast-worlds", "2", "--exit-rgsc-w", "1.0",
+            "--exit-opt-w", "0.05", "--exit-opt-mix", "0.10", "--exit-regret-warm", "0.25",
+            "--eval-opponent", "none", "--eval-every", "0", "--save-every", "2",
+            "--compile", "off", "--device", "cpu", "--threads", "2",
+            "--teams-a", TEAMS_A, "--teams-b", TEAMS_B, "--teams-c", TEAMS_C, "--shares", "1,1,1",
+        ], capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout + "\n" + r.stderr
+        ck = torch.load(rl_out / "latest.pt", map_location="cpu", weights_only=False)
+        assert ck["state"]["iteration"] == 2 and "opt_head" in ck["v7_aux"], list(ck["v7_aux"])
+        assert "v_search" in ck["exit_buf"] and ck["state"]["exit_collected"] > 0
+        print("  OK: train_v7 upgraded ExIt loop (gumbel_eq + vcoef + RGSC/fast_cap + opt_head + score_util) passed", flush=True)
+
+
 if __name__ == "__main__":
     test_ring_buffer()
     test_e2e_v7_smoke()
+    test_search_candidates_and_upgraded_exit()
     print("ALL v7 TESTS PASSED!", flush=True)

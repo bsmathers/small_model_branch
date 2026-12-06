@@ -68,8 +68,31 @@ from train_v65 import (  # noqa: E402
 )
 
 
+class OptimisticPolicyHead(nn.Module):
+    """KataGo-style auxiliary optimistic policy head over active move (2..5) & reserve switch (7..11) tokens."""
+
+    def __init__(self, d: int):
+        super().__init__()
+        self.norm = nn.LayerNorm(d)
+        self.move_head = nn.Linear(d, 1)
+        self.switch_head = nn.Linear(d, 1)
+        nn.init.zeros_(self.move_head.weight)
+        nn.init.zeros_(self.move_head.bias)
+        nn.init.zeros_(self.switch_head.weight)
+        nn.init.zeros_(self.switch_head.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm(x)
+        return torch.cat([self.move_head(h[:, 2:6]).squeeze(-1), self.switch_head(h[:, 7:12]).squeeze(-1)], dim=-1)
+
+
 class ExItRingBuffer:
-    """CPU-resident ring buffer of searched 2-ply ExIt positions + counterfactual Q-advantages + tactical swings."""
+    """CPU-resident ring buffer of searched ExIt policies, search values, Q-advantages, and tactical swings."""
+
+    _KEYS = (
+        "ids", "floats", "legal", "action", "pi_search", "pi_parent",
+        "q_adv", "regret", "swing_tgt", "swing_mask", "v_search", "v_net",
+    )
 
     def __init__(self, cap: int, n_ids: int, n_floats: int, n_slots: int):
         self.cap = int(cap)
@@ -85,65 +108,58 @@ class ExItRingBuffer:
         self.regret = torch.zeros((cap,), dtype=torch.float32)
         self.swing_tgt = torch.zeros((cap, 8), dtype=torch.float32)
         self.swing_mask = torch.zeros((cap,), dtype=torch.float32)
+        self.v_search = torch.zeros((cap,), dtype=torch.float32)
+        self.v_net = torch.zeros((cap,), dtype=torch.float32)
 
     def add_batch(self, batch: dict[str, torch.Tensor]) -> int:
         n = int(batch["ids"].shape[0])
         if n == 0:
             return 0
+        # Allow callers omitting v_search/v_net (e.g. unit tests) to default cleanly to 0
+        def _get(k: str) -> torch.Tensor:
+            return batch[k] if k in batch else torch.zeros((n,), dtype=torch.float32)
+
         if n >= self.cap:
-            for k in ("ids", "floats", "legal", "action", "pi_search", "pi_parent", "q_adv", "regret", "swing_tgt", "swing_mask"):
-                getattr(self, k).copy_(batch[k][-self.cap :])
+            for k in self._KEYS:
+                getattr(self, k).copy_(_get(k)[-self.cap :])
             self.size = self.cap
             self.ptr = 0
             return n
         end = self.ptr + n
         if end <= self.cap:
             sl = slice(self.ptr, end)
-            for k in ("ids", "floats", "legal", "action", "pi_search", "pi_parent", "q_adv", "regret", "swing_tgt", "swing_mask"):
-                getattr(self, k)[sl].copy_(batch[k])
+            for k in self._KEYS:
+                getattr(self, k)[sl].copy_(_get(k))
         else:
             k1 = self.cap - self.ptr
             k2 = n - k1
-            for k in ("ids", "floats", "legal", "action", "pi_search", "pi_parent", "q_adv", "regret", "swing_tgt", "swing_mask"):
+            for k in self._KEYS:
                 dst = getattr(self, k)
-                dst[self.ptr :].copy_(batch[k][:k1])
-                dst[:k2].copy_(batch[k][k1:])
+                src = _get(k)
+                dst[self.ptr :].copy_(src[:k1])
+                dst[:k2].copy_(src[k1:])
         self.ptr = end % self.cap
         self.size = min(self.cap, self.size + n)
         return n
 
     def sample(self, n: int, device: torch.device) -> dict[str, torch.Tensor]:
         ix = torch.randint(0, self.size, (n,))
-        return {
-            "ids": self.ids[ix].to(device, non_blocking=True),
-            "floats": self.floats[ix].to(device, non_blocking=True),
-            "legal": self.legal[ix].to(device, non_blocking=True),
-            "action": self.action[ix].to(device, non_blocking=True),
-            "pi_search": self.pi_search[ix].to(device, non_blocking=True),
-            "pi_parent": self.pi_parent[ix].to(device, non_blocking=True),
-            "q_adv": self.q_adv[ix].to(device, non_blocking=True),
-            "regret": self.regret[ix].to(device, non_blocking=True),
-            "swing_tgt": self.swing_tgt[ix].to(device, non_blocking=True),
-            "swing_mask": self.swing_mask[ix].to(device, non_blocking=True),
-        }
+        return {k: getattr(self, k)[ix].to(device, non_blocking=True) for k in self._KEYS}
 
     def state_dict(self) -> dict:
         n = self.size
-        return {
-            "size": n, "ptr": self.ptr,
-            "ids": self.ids[:n].clone(), "floats": self.floats[:n].clone(),
-            "legal": self.legal[:n].clone(), "action": self.action[:n].clone(),
-            "pi_search": self.pi_search[:n].clone(), "pi_parent": self.pi_parent[:n].clone(),
-            "q_adv": self.q_adv[:n].clone(), "regret": self.regret[:n].clone(),
-            "swing_tgt": self.swing_tgt[:n].clone(), "swing_mask": self.swing_mask[:n].clone(),
-        }
+        out = {"size": n, "ptr": self.ptr}
+        for k in self._KEYS:
+            out[k] = getattr(self, k)[:n].clone()
+        return out
 
     def load_state_dict(self, sd: dict) -> None:
         n = min(int(sd["size"]), self.cap)
         if n <= 0:
             return
-        for k in ("ids", "floats", "legal", "action", "pi_search", "pi_parent", "q_adv", "regret", "swing_tgt", "swing_mask"):
-            getattr(self, k)[:n].copy_(sd[k][:n])
+        for k in self._KEYS:
+            if k in sd:
+                getattr(self, k)[:n].copy_(sd[k][:n])
         self.size = n
         self.ptr = int(sd["ptr"]) % self.cap
 
@@ -157,8 +173,11 @@ def collect_exit_batch(
     steps: int,
     gen: torch.Generator,
     both_sides: bool = False,
+    fast_searcher: BatchedExItSearcher | None = None,
+    fast_frac: float = 0.0,
+    rgsc_w: float = 0.0,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict]:
-    """Step `env` for `steps` turns collecting searched 2-ply ExIt policy, Q-advantages, and 1/3-turn tactical swings."""
+    """Step `env` for `steps` turns collecting searched ExIt policy, search values, Q-advantages, and tactical swings."""
     dev = runner.device
     R = env.rows
     G = env.n_games
@@ -171,6 +190,8 @@ def collect_exit_batch(
 
     records = []
     searcher.reset_stats()
+    if fast_searcher is not None:
+        fast_searcher.reset_stats()
     for t in range(steps):
         valid = obs["valid"].bool()
         first = obs["first"].bool()
@@ -185,7 +206,11 @@ def collect_exit_batch(
             outcome_seq[t] = obs["outcome"]
             continue
 
-        lg, vv, _ = runner.forward(obs["ids"][rows], obs["floats"][rows], obs["legal"][rows])
+        if runner.qadv_head is not None and (rgsc_w > 0.0 or searcher.cfg.regret_warm_w > 0.0):
+            lg, vv, qa_all = runner.forward_with_qadv(obs["ids"][rows], obs["floats"][rows], obs["legal"][rows])
+        else:
+            lg, vv, _ = runner.forward(obs["ids"][rows], obs["floats"][rows], obs["legal"][rows])
+            qa_all = None
         v_seq[t, rows] = vv.float().cpu()
         leg_d = obs["legal"][rows].bool().to(dev)
         pi_p_all = torch.softmax(lg.masked_fill(~leg_d, float("-inf")), -1)
@@ -195,11 +220,49 @@ def collect_exit_batch(
         sr_in = rows[sr_sel]
         sr_lookup: dict[int, tuple] = {}
         if sr_in.numel() > 0:
-            out = searcher.search(env, obs, sr_in, lg[sr_sel], vv[sr_sel])
-            act_probs[sr_sel] = out["policy"]
+            sr_idx_all = torch.nonzero(sr_sel).reshape(-1)
+            qa_sel = None if qa_all is None else qa_all[sr_sel]
+
+            # KataGo Playout-Cap Randomization + Regret-Guided Search Control (RGSC):
+            # Route highest-uncertainty/regret positions to deep `searcher` (stored in buffer),
+            # and remaining `fast_frac` positions to `fast_searcher` (exploration only).
+            if fast_searcher is not None and fast_frac > 0.0 and sr_in.numel() > 1:
+                if rgsc_w > 0.0 and qa_sel is not None:
+                    top1 = pi_p_all[sr_sel].max(-1).values
+                    qa_m = qa_sel.masked_fill(~leg_d[sr_sel], -1e9)
+                    qa_exp = (pi_p_all[sr_sel] * qa_sel.masked_fill(~leg_d[sr_sel], 0.0)).sum(-1)
+                    reg_est = (qa_m.max(-1).values - qa_exp).clamp_min(0.0)
+                    prio = (1.0 - top1) + rgsc_w * reg_est
+                else:
+                    prio = torch.rand(int(sr_in.numel()), generator=gen).to(dev)
+                n_deep = max(1, int(round(int(sr_in.numel()) * (1.0 - fast_frac))))
+                order = torch.argsort(prio, descending=True)
+                deep_sub = order[:n_deep]
+                fast_sub = order[n_deep:]
+                if fast_sub.numel() > 0:
+                    f_out = fast_searcher.search(
+                        env, obs, sr_in[fast_sub.to(sr_in.device)],
+                        lg[sr_sel][fast_sub], vv[sr_sel][fast_sub],
+                        q_adv_hint=None if qa_sel is None else qa_sel[fast_sub],
+                    )
+                    act_probs[sr_idx_all[fast_sub]] = f_out["policy"]
+                deep_sr_in = sr_in[deep_sub.to(sr_in.device)]
+                deep_lg = lg[sr_sel][deep_sub]
+                deep_vv = vv[sr_sel][deep_sub]
+                deep_qa = None if qa_sel is None else qa_sel[deep_sub]
+                deep_idx = sr_idx_all[deep_sub]
+            else:
+                deep_sr_in = sr_in
+                deep_lg = lg[sr_sel]
+                deep_vv = vv[sr_sel]
+                deep_qa = qa_sel
+                deep_idx = sr_idx_all
+
+            out = searcher.search(env, obs, deep_sr_in, deep_lg, deep_vv, q_adv_hint=deep_qa)
+            act_probs[deep_idx] = out["policy"]
             sr_mask = out["searched"].cpu()
             if bool(sr_mask.any()):
-                sr_idx = torch.nonzero(sr_sel).reshape(-1)[sr_mask]
+                sr_idx = deep_idx[sr_mask]
                 sr_loc = torch.nonzero(sr_mask).reshape(-1).to(dev)
                 for k_i, r_idx in enumerate(rows[sr_idx].tolist()):
                     loc_i = int(sr_loc[k_i])
@@ -207,7 +270,10 @@ def collect_exit_batch(
                     q_adv = (out["q"][loc_i] - out["value"][loc_i]).cpu()
                     a_par = int(lg[in_r].masked_fill(~leg_d[in_r], float("-inf")).argmax())
                     regret = float((out["q"][loc_i].masked_fill(~leg_d[in_r], -1e9).max() - out["q"][loc_i, a_par]).clamp_min(0.0))
-                    sr_lookup[r_idx] = (out["policy"][loc_i].cpu(), pi_p_all[in_r].cpu(), q_adv, regret)
+                    sr_lookup[r_idx] = (
+                        out["policy"][loc_i].cpu(), pi_p_all[in_r].cpu(), q_adv, regret,
+                        float(out["value"][loc_i]), float(vv[in_r]),
+                    )
 
         act = torch.zeros(R, dtype=torch.uint8)
         act[rows] = torch.multinomial(act_probs.cpu(), 1, generator=gen).squeeze(-1).to(torch.uint8)
@@ -220,6 +286,7 @@ def collect_exit_batch(
                 "legal": obs["legal"][r_idx].clone(),
                 "action": int(act[r_idx]),
                 "pi_search": tup[0], "pi_parent": tup[1], "q_adv": tup[2], "regret": tup[3],
+                "v_search": tup[4], "v_net": tup[5],
             })
 
         obs = env.step(act)
@@ -279,6 +346,8 @@ def collect_exit_batch(
         "regret": torch.tensor([r["regret"] for r in records], dtype=torch.float32),
         "swing_tgt": swing_tgts,
         "swing_mask": swing_masks,
+        "v_search": torch.tensor([r["v_search"] for r in records], dtype=torch.float32),
+        "v_net": torch.tensor([r["v_net"] for r in records], dtype=torch.float32),
     }
     return batch, obs, dict(searcher.stats)
 
@@ -287,7 +356,9 @@ def flat_exit_step_v7(
     model: LoxiasModel,
     qadv_head: ActionAdvHead,
     swing_head: TacticalSwingHead,
+    opt_head: OptimisticPolicyHead,
     ids, floats, legal_u8, action, pi_search, pi_parent, q_adv, regret, swing_tgt, swing_mask,
+    v_search, v_net,
     amp: bool,
     exit_kl_dir: str,
     exit_weight: float,
@@ -295,10 +366,13 @@ def flat_exit_step_v7(
     qadv_w: float,
     swing_w: float,
     anchor_w: float,
+    exit_vcoef: float,
+    val_surprise_w: float,
+    opt_w: float,
 ):
-    """Compiled policy-only ExIt distillation + Good-Gameplay auxiliary step (`search_vcoef=0`, closed-info)."""
+    """Compiled ExIt distillation (policy + optional search-value + surprise weighting + Good-Gameplay + Optimistic heads)."""
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
-        logits, _, x = model(ids, floats.float(), legal_u8, features=True)
+        logits, val_logits, x = model(ids, floats.float(), legal_u8, features=True)
     logits_f = logits.float()
     feat = x[:, model.VAL_IDX].float()
     legal = legal_u8 > 0
@@ -326,8 +400,29 @@ def flat_exit_step_v7(
     sw_err = F.smooth_l1_loss(sw_pred, swing_tgt, reduction="none").mean(-1)
     sw_loss = (sw_err * swing_mask).sum() / swing_mask.sum().clamp_min(1.0)
 
-    loss = exit_weight * (kl_sr + anchor_w * kl_pa) + qadv_w * qa_loss + swing_w * sw_loss
-    return loss, kl_sr.detach(), qa_loss.detach(), sw_loss.detach()
+    # Search-backed value target + surprise weighting (AlphaZero / KataGo)
+    p_win = 0.5 * (v_search.clamp(-1.0, 1.0) + 1.0)
+    v_tgt = torch.stack([p_win, 1.0 - p_win, torch.zeros_like(p_win)], dim=-1)
+    v_lp = torch.log_softmax(val_logits.float(), -1)
+    v_ce_vec = -(v_tgt * v_lp).sum(-1)
+    v_surp = 1.0 + val_surprise_w * (v_search - v_net).abs().clamp(0.0, 2.0)
+    v_surp = v_surp / v_surp.mean().clamp_min(1e-6)
+    ex_v_loss = (v_ce_vec * v_surp).mean()
+
+    # KataGo Optimistic Policy Head: upweight positions where search beats net value
+    opt_lg = opt_head(x.float()).masked_fill(~legal, NEG)
+    opt_lp = torch.log_softmax(opt_lg, -1)
+    opt_surp_w = torch.where(v_search > v_net + 0.03, 1.0, 0.15)
+    opt_kl = ((pi_search * (lp_t - opt_lp)).masked_fill(~legal, 0.0).sum(-1) * opt_surp_w).mean()
+
+    loss = (
+        exit_weight * (kl_sr + anchor_w * kl_pa)
+        + exit_vcoef * ex_v_loss
+        + qadv_w * qa_loss
+        + swing_w * sw_loss
+        + opt_w * opt_kl
+    )
+    return loss, kl_sr.detach(), qa_loss.detach(), sw_loss.detach(), ex_v_loss.detach()
 
 
 def main() -> None:
@@ -452,6 +547,33 @@ def main() -> None:
     ap.add_argument("--exit-qadv-w", type=float, default=0.15)
     ap.add_argument("--exit-swing-w", type=float, default=0.10)
     ap.add_argument("--exit-anchor-w", type=float, default=0.05)
+    # ExIt Search Candidate & Target/Budget upgrades (Sections 3-5)
+    ap.add_argument("--exit-mode", choices=("expectimax", "nash", "gumbel", "gumbel_eq", "beam2", "puct", "ataraxos"), default="expectimax")
+    ap.add_argument("--exit-worlds", type=int, default=4)
+    ap.add_argument("--exit-dice", type=int, default=1)
+    ap.add_argument("--exit-dice-adaptive", type=int, default=0)
+    ap.add_argument("--exit-dice-var-thresh", type=float, default=0.12)
+    ap.add_argument("--exit-eb-shrink", type=float, default=0.0)
+    ap.add_argument("--exit-cont-steps", type=int, default=1)
+    ap.add_argument("--exit-tau", type=float, default=0.08)
+    ap.add_argument("--exit-whole-teams", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--exit-puct-sims", type=int, default=32)
+    ap.add_argument("--exit-puct-forced-k", type=float, default=0.0)
+    ap.add_argument("--exit-puct-prune", action="store_true")
+    ap.add_argument("--exit-puct-select", choices=("ucb", "mmd"), default="ucb")
+    ap.add_argument("--exit-gumbel-sims", type=int, default=16)
+    ap.add_argument("--exit-gumbel-m", type=int, default=4)
+    ap.add_argument("--exit-score-util-w", type=float, default=0.0)
+    ap.add_argument("--exit-score-util-scale", type=float, default=0.25)
+    ap.add_argument("--exit-regret-warm", type=float, default=0.0)
+    ap.add_argument("--exit-particles", action="store_true")
+    ap.add_argument("--exit-vcoef", type=float, default=0.0, help="Value CE weight against V_search")
+    ap.add_argument("--exit-val-surprise-w", type=float, default=1.0, help="Weight on |V_search - V_net| in search value loss")
+    ap.add_argument("--exit-fast-frac", type=float, default=0.0, help="Playout-cap fast search fraction (exploration only)")
+    ap.add_argument("--exit-fast-worlds", type=int, default=2)
+    ap.add_argument("--exit-rgsc-w", type=float, default=0.0, help="Regret-Guided Search Control routing weight")
+    ap.add_argument("--exit-opt-w", type=float, default=0.0, help="KataGo OptimisticPolicyHead loss weight")
+    ap.add_argument("--exit-opt-mix", type=float, default=0.0, help="Search prior mix weight from OptimisticPolicyHead")
     # EMA, eval, infra
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--ema-extra", default="0.9999")
@@ -542,8 +664,13 @@ def main() -> None:
     use_exit = args.exit_games > 0 and args.exit_turns > 0
     qadv_head = ActionAdvHead(cfg.d).to(device) if use_exit else None
     swing_head = TacticalSwingHead(cfg.d).to(device) if use_exit else None
+    opt_head = OptimisticPolicyHead(cfg.d).to(device) if use_exit else None
+    aux_params = (
+        list(qadv_head.parameters()) + list(swing_head.parameters()) + list(opt_head.parameters())
+        if use_exit else []
+    )
     aux_opt = (
-        torch.optim.AdamW(list(qadv_head.parameters()) + list(swing_head.parameters()), lr=3e-4, weight_decay=args.weight_decay)
+        torch.optim.AdamW(aux_params, lr=3e-4, weight_decay=args.weight_decay)
         if use_exit else None
     )
 
@@ -588,6 +715,8 @@ def main() -> None:
         if use_exit and "v7_aux" in ck:
             qadv_head.load_state_dict(ck["v7_aux"]["qadv"])
             swing_head.load_state_dict(ck["v7_aux"]["swing"])
+            if "opt_head" in ck["v7_aux"]:
+                opt_head.load_state_dict(ck["v7_aux"]["opt_head"])
             try:
                 aux_opt.load_state_dict(ck["v7_aux"]["opt"])
             except Exception:  # noqa: BLE001
@@ -638,7 +767,7 @@ def main() -> None:
         seed=args.seed,
     )
 
-    exit_env = exit_obs = exit_runner = exit_searcher = exit_buf = exit_model = exit_gen = None
+    exit_env = exit_obs = exit_runner = exit_searcher = fast_exit_searcher = exit_buf = exit_model = exit_gen = None
     if use_exit:
         exit_env = pkrl.Env(
             args.exit_games, min(threads, 16), args.seed + 99, args.tables, team_dirs,
@@ -647,12 +776,34 @@ def main() -> None:
         exit_obs = exit_env.reset()
         exit_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
         exit_model = LoxiasModel(cfg).to(device=device, dtype=exit_dt).eval().requires_grad_(False)
-        exit_runner = ModelRunner(exit_model, device, dtype=exit_dt, max_batch=2048)
+        exit_runner = ModelRunner(
+            exit_model, device, dtype=exit_dt, max_batch=2048,
+            score_util_w=args.exit_score_util_w, score_util_scale=args.exit_score_util_scale,
+            qadv_head=qadv_head, opt_head=opt_head, opt_mix=args.exit_opt_mix,
+        )
         scfg = ExItSearchConfig(
-            mode="expectimax", worlds=4, dice=1, k_own=4, k_opp=3, mass_own=0.98, mass_opp=0.96,
-            cont_steps=1, whole_teams=False, skip_prior=args.exit_skip_prior,
+            mode=args.exit_mode, worlds=args.exit_worlds, dice=args.exit_dice,
+            k_own=4, k_opp=3, mass_own=0.98, mass_opp=0.96,
+            cont_steps=args.exit_cont_steps, tau=args.exit_tau,
+            whole_teams=args.exit_whole_teams, skip_prior=args.exit_skip_prior,
+            particles=args.exit_particles,
+            puct_sims=args.exit_puct_sims, puct_select=args.exit_puct_select,
+            puct_forced_k=args.exit_puct_forced_k, puct_prune_target=args.exit_puct_prune,
+            gumbel_sims=args.exit_gumbel_sims, gumbel_m=args.exit_gumbel_m,
+            dice_adaptive=args.exit_dice_adaptive, dice_var_thresh=args.exit_dice_var_thresh,
+            eb_shrink=args.exit_eb_shrink, ata_eb_shrink=args.exit_eb_shrink,
+            score_util_w=args.exit_score_util_w, score_util_scale=args.exit_score_util_scale,
+            regret_warm_w=args.exit_regret_warm,
         )
         exit_searcher = BatchedExItSearcher(exit_runner, scfg, seed=args.seed + 199)
+        if args.exit_fast_frac > 0.0:
+            fast_cfg = ExItSearchConfig(
+                mode="expectimax", worlds=max(1, args.exit_fast_worlds), dice=1,
+                k_own=4, k_opp=3, cont_steps=0, whole_teams=args.exit_whole_teams,
+                skip_prior=args.exit_skip_prior,
+                score_util_w=args.exit_score_util_w, score_util_scale=args.exit_score_util_scale,
+            )
+            fast_exit_searcher = BatchedExItSearcher(exit_runner, fast_cfg, seed=args.seed + 251)
         exit_buf = ExItRingBuffer(args.exit_cap, envs[0].IDS, envs[0].FLOATS, envs[0].SLOTS)
         if ck is not None and "exit_buf" in ck:
             exit_buf.load_state_dict(ck["exit_buf"])
@@ -722,6 +873,7 @@ def main() -> None:
             payload["v7_aux"] = {
                 "qadv": qadv_head.state_dict(),
                 "swing": swing_head.state_dict(),
+                "opt_head": opt_head.state_dict(),
                 "opt": aux_opt.state_dict(),
             }
             payload["exit_buf"] = exit_buf.state_dict()
@@ -740,7 +892,11 @@ def main() -> None:
     ext_names = [e["name"] for e in pool.externals] if pool is not None else []
     share_fmt = "/".join(f"{100 * s:.1f}%" for s in team_shares)
     cd_str = f"cd={args.cooldown_from}+{args.cooldown_iters}({args.cooldown_shape})" if args.cooldown_from > 0 else "plateau"
-    ex_str = f"exp_c1_w4s1({args.exit_games}x{args.exit_turns},bs={args.exit_bs},w={args.exit_weight:g},{args.exit_kl})" if use_exit else "off"
+    ex_str = (
+        f"{args.exit_mode}_w{args.exit_worlds}s{args.exit_dice}"
+        f"({args.exit_games}x{args.exit_turns},bs={args.exit_bs},w={args.exit_weight:g},vc={args.exit_vcoef:g},{args.exit_kl})"
+        if use_exit else "off"
+    )
     log(out, f"train_v7: LoxiasModel {count_parameters(model):,} params (d={cfg.d} L={cfg.layers} ff={cfg.ff} "
              f"belin={cfg.belief_input}@{cfg.belief_layer} softcap={cfg.softcap:g}); opt={args.optimizer}(r={args.muon_lr_ratio:g}) "
              f"sched={args.lr_schedule}({cd_str}) lr={args.lr_max:g} mmd={args.mmd_kl:g}@{args.mmd_ema:g} ent={args.target_entropy:g} "
@@ -785,6 +941,7 @@ def main() -> None:
                 ex_batch, exit_obs, ex_st = collect_exit_batch(
                     exit_env, exit_obs, exit_runner, exit_searcher,
                     args.exit_turns, exit_gen, both_sides=args.exit_both_sides,
+                    fast_searcher=fast_exit_searcher, fast_frac=args.exit_fast_frac, rgsc_w=args.exit_rgsc_w,
                 )
                 if ex_batch:
                     ex_added = exit_buf.add_batch(ex_batch)
@@ -886,12 +1043,13 @@ def main() -> None:
             if use_exit:
                 qadv_head.train()
                 swing_head.train()
+                opt_head.train()
             zero = torch.zeros((), device=device)
             t_magnet = torch.tensor(magnet, dtype=torch.float32, device=device)
             t_pol_w = torch.tensor(0.0 if warm else 1.0, dtype=torch.float32, device=device)
             t_ref_kl = torch.tensor(ref_kl_w, dtype=torch.float32, device=device)
             t_bel_mix = torch.tensor(bel_mix, dtype=torch.float32, device=device)
-            sums = {k: zero for k in ("loss", "vce", "clip", "kl", "ent", "ref_kl", "opp", "kt", "bel", "ex_kl", "ex_qa", "ex_sw", "skipped")}
+            sums = {k: zero for k in ("loss", "vce", "clip", "kl", "ent", "ref_kl", "opp", "kt", "bel", "ex_kl", "ex_qa", "ex_sw", "ex_v", "skipped")}
             ran_steps = 0
             early_stopped = False
             n_epochs = max(1, int(args.epochs))
@@ -939,16 +1097,17 @@ def main() -> None:
                         st_kt = st_kt + kt_p / parts
                         st_bel = st_bel + bel_p / parts
 
-                    ex_kl_s = ex_qa_s = ex_sw_s = zero
+                    ex_kl_s = ex_qa_s = ex_sw_s = ex_v_s = zero
                     if can_exit_train:
                         eb = exit_buf.sample(args.exit_bs, device)
-                        ex_loss, ex_kl_s, ex_qa_s, ex_sw_s = exit_step_fn(
-                            model, qadv_head, swing_head,
+                        ex_loss, ex_kl_s, ex_qa_s, ex_sw_s, ex_v_s = exit_step_fn(
+                            model, qadv_head, swing_head, opt_head,
                             eb["ids"], eb["floats"], eb["legal"], eb["action"],
                             eb["pi_search"], eb["pi_parent"], eb["q_adv"], eb["regret"],
-                            eb["swing_tgt"], eb["swing_mask"],
+                            eb["swing_tgt"], eb["swing_mask"], eb["v_search"], eb["v_net"],
                             amp, args.exit_kl, args.exit_weight, args.exit_regret_w,
                             args.exit_qadv_w, args.exit_swing_w, args.exit_anchor_w,
+                            args.exit_vcoef, args.exit_val_surprise_w, args.exit_opt_w,
                         )
                         ex_loss.backward()
                         step_loss = step_loss + ex_loss.detach()
@@ -965,7 +1124,7 @@ def main() -> None:
                     elif not bool(bad):
                         opt.step()
                     if can_exit_train and aux_opt is not None and not bool(bad):
-                        torch.nn.utils.clip_grad_norm_(list(qadv_head.parameters()) + list(swing_head.parameters()), 1.0)
+                        torch.nn.utils.clip_grad_norm_(aux_params, 1.0)
                         aux_opt.step()
                     with torch.no_grad():
                         torch._foreach_lerp_(e_params, m_params, 1.0 - args.ema)
@@ -986,6 +1145,7 @@ def main() -> None:
                     sums["ex_kl"] = sums["ex_kl"] + torch.where(ok, ex_kl_s, zero)
                     sums["ex_qa"] = sums["ex_qa"] + torch.where(ok, ex_qa_s, zero)
                     sums["ex_sw"] = sums["ex_sw"] + torch.where(ok, ex_sw_s, zero)
+                    sums["ex_v"] = sums["ex_v"] + torch.where(ok, ex_v_s, zero)
                     sums["skipped"] = sums["skipped"] + bad.float()
                     if not warm and args.kl_early_stop > 0 and (s + 1 < n_steps_ep or ep + 1 < n_epochs):
                         if float(st_kl) > args.kl_early_stop * args.target_kl:
@@ -1048,7 +1208,7 @@ def main() -> None:
                 p_lbl = trained_pool_entry["name"] if trained_pool_entry.get("external") else f"snap_{trained_pool_entry['iter']}"
                 pool_note = f" | pool({p_lbl}, n={len(pool)}, wr {100 * trained_pool_entry['wr']:.1f}%/{trained_pool_entry['games']}g)"
             ex_note = (f" | exit(+{ex_added}/fl={ex_flips}, buf={exit_buf.size:,}, "
-                       f"kl={sums['ex_kl'] / steps:.4f} qa={sums['ex_qa'] / steps:.4f} sw={sums['ex_sw'] / steps:.4f}, {t_ex:.1f}s)") if use_exit else ""
+                       f"kl={sums['ex_kl'] / steps:.4f} ev={sums['ex_v'] / steps:.4f} qa={sums['ex_qa'] / steps:.4f} sw={sums['ex_sw'] / steps:.4f}, {t_ex:.1f}s)") if use_exit else ""
             res_note = ""
             if args.resign_thresh > 0.0:
                 r_rate = 100.0 * run_res / max(sp_end, 1)

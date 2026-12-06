@@ -89,6 +89,32 @@ def select_support(prior: torch.Tensor, legal: torch.Tensor, max_k: int, mass_th
     return mask
 
 
+def apply_eb_shrinkage(
+    M_r: torch.Tensor,
+    p0: torch.Tensor,
+    q0: torch.Tensor,
+    own_mask: torch.Tensor,
+    opp_mask: torch.Tensor,
+    kappa: float,
+) -> torch.Tensor:
+    """Empirical-Bayes paired-SE shrinkage across R = W * S rollouts per cell: adv *= adv^2 / (adv^2 + kappa * SE^2)."""
+    M_mat = M_r.mean(dim=2)
+    N, W, S, _, _ = M_r.shape
+    R = W * S
+    if kappa <= 0.0 or R < 2:
+        return M_mat
+    q0n = normalize_masked(q0, opp_mask, floor=1e-12)
+    p0n = normalize_masked(p0, own_mask, floor=1e-12)
+    u_r = (M_r @ q0n[:, :, None, :, None]).squeeze(-1).view(N, R, 9)
+    base_r = (u_r * p0n[:, None, :]).sum(dim=-1, keepdim=True)
+    delta_r = u_r - base_r
+    mu_d = delta_r.mean(dim=1)
+    se2_d = delta_r.var(dim=1, unbiased=True) / float(R)
+    sh = (mu_d * mu_d) / (mu_d * mu_d + float(kappa) * se2_d + 1e-12)
+    m_base = (M_mat * p0n[:, None, :, None]).sum(dim=2, keepdim=True)
+    return m_base + (M_mat - m_base) * sh[:, None, :, None]
+
+
 def normalize_masked(p: torch.Tensor, mask: torch.Tensor, floor: float = 1e-8) -> torch.Tensor:
     z = p.clamp_min(floor).masked_fill(~mask, 0.0)
     s = z.sum(-1, keepdim=True)
@@ -317,13 +343,29 @@ def solve_ataraxos_matrix(
 class ModelRunner:
     """Fast GPU-batched forward runner unifying LoxiasModel (stateless) and SelfPlayModel (recurrent)."""
 
-    def __init__(self, model: torch.nn.Module, device: torch.device, dtype: torch.dtype = torch.float16, max_batch: int = 2048):
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        device: torch.device,
+        dtype: torch.dtype = torch.float16,
+        max_batch: int = 2048,
+        score_util_w: float = 0.0,
+        score_util_scale: float = 0.25,
+        qadv_head: torch.nn.Module | None = None,
+        opt_head: torch.nn.Module | None = None,
+        opt_mix: float = 0.0,
+    ):
         self.device = device
         self.dtype = dtype if device.type != "cpu" else torch.float32
         self.max_batch = max_batch
         self.is_loxias = getattr(model.cfg, "arch", "") == "loxias"
         self.d = model.cfg.d
         self.model = patch_mps_model(model.to(device=device, dtype=self.dtype).eval(), device)
+        self.score_util_w = float(score_util_w)
+        self.score_util_scale = float(score_util_scale)
+        self.qadv_head = qadv_head.to(device=device, dtype=torch.float32).eval() if qadv_head is not None else None
+        self.opt_head = opt_head.to(device=device, dtype=torch.float32).eval() if opt_head is not None else None
+        self.opt_mix = float(opt_mix)
         self.evals = 0
         self.gpu_s = 0.0
 
@@ -369,20 +411,72 @@ class ModelRunner:
         self.gpu_s += time.perf_counter() - t0
         return lg, vv, hn
 
+    @torch.inference_mode()
+    def forward_with_qadv(
+        self,
+        ids: torch.Tensor,
+        floats: torch.Tensor,
+        legal: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """LoxiasModel forward returning `(logits, v_eff, q_adv)` if `qadv_head` is attached."""
+        if self.qadv_head is None or not self.is_loxias:
+            lg, v, _ = self.forward(ids, floats, legal)
+            return lg, v, None
+        fl = floats.to(device=self.device, dtype=self.dtype)
+        ids_d = ids.to(self.device)
+        leg_d = legal.to(self.device)
+        lgs, vs, qas = [], [], []
+        for s in range(0, ids_d.shape[0], self.max_batch):
+            e = min(s + self.max_batch, ids_d.shape[0])
+            lg_i, val_i, x_i = self.model(ids_d[s:e], fl[s:e], leg_d[s:e], features=True)
+            v_i = self._value_with_margin(val_i, x_i)
+            lg_i = self._mix_opt_logits(lg_i, leg_d[s:e], x_i)
+            qa_i = self.qadv_head(x_i[:, self.model.VAL_IDX].float())
+            lgs.append(lg_i.float())
+            vs.append(v_i)
+            qas.append(qa_i)
+        self.evals += ids_d.shape[0]
+        return torch.cat(lgs, 0), torch.cat(vs, 0), torch.cat(qas, 0)
+
+    def _value_with_margin(self, value: torch.Tensor, x: torch.Tensor | None) -> torch.Tensor:
+        pv = torch.softmax(value.float(), dim=-1)
+        v = pv[:, 0] - pv[:, 1]
+        if self.score_util_w > 0.0 and x is not None and hasattr(self.model, "katago_margin"):
+            m_dtype = next(self.model.katago_margin.parameters()).dtype
+            m = self.model.katago_margin(x[:, self.model.VAL_IDX].to(m_dtype)).float()
+            margin = (0.5 * (m[:, 0] + m[:, 1])).clamp(-1.0, 1.0)
+            v = (v + self.score_util_w * torch.tanh(margin / max(self.score_util_scale, 1e-4))).clamp(-1.0, 1.0)
+        return v
+
+    def _mix_opt_logits(self, logits: torch.Tensor, leg_d: torch.Tensor, x: torch.Tensor | None) -> torch.Tensor:
+        if self.opt_mix <= 0.0 or self.opt_head is None or x is None:
+            return logits
+        opt_lg = self.opt_head(x.float()).masked_fill(leg_d == 0, float("-inf"))
+        return (1.0 - self.opt_mix) * logits.float() + self.opt_mix * opt_lg
+
     def _chunk(self, ids, floats, legal, events, n_events, h):
         fl = floats.to(device=self.device, dtype=self.dtype)
         ids_d = ids.to(self.device)
         leg_d = legal.to(self.device)
+        need_feat = self.is_loxias and (
+            (self.score_util_w > 0.0 and hasattr(self.model, "katago_margin"))
+            or (self.opt_mix > 0.0 and self.opt_head is not None)
+        )
         if self.is_loxias:
-            logits, value = self.model(ids_d, fl, leg_d)
+            if need_feat:
+                logits, value, x = self.model(ids_d, fl, leg_d, features=True)
+                logits = self._mix_opt_logits(logits, leg_d, x)
+                v = self._value_with_margin(value, x)
+            else:
+                logits, value = self.model(ids_d, fl, leg_d)
+                v = self._value_with_margin(value, None)
             hn = None
         else:
             ev, nev = trim_events(events.to(self.device), n_events.to(self.device))
             h_in = torch.zeros((ids.shape[0], self.d), dtype=self.dtype, device=self.device) if h is None else h.to(device=self.device, dtype=self.dtype)
             logits, value, hn = self.model.step(ids_d, fl, ev, nev, leg_d, h_in)
             hn = hn.float()
-        pv = torch.softmax(value.float(), dim=-1)
-        v = pv[:, 0] - pv[:, 1]
+            v = self._value_with_margin(value, None)
         return logits.float(), v, hn
 
 
@@ -466,6 +560,16 @@ class ExItSearchConfig:
     ata_val_mode: str = "leaf"      # leaf (exact Ataraxos V(s_D)) | tail (mean 2nd half) | all_post1 (mean ply 2..D)
     ata_crn_rollout: bool = True    # share per-ply dice seeds across candidate root actions a
     ata_eb_shrink: float = 0.0      # Empirical-Bayes paired-SE shrinkage kappa: adv *= adv^2 / (adv^2 + kappa * SE^2)
+    # Variance-reduction, KataGo, Regret-Transfer, and Simultaneous Gumbel extensions (Sections 3-5)
+    eb_shrink: float = 0.0          # Empirical-Bayes paired-SE shrinkage kappa for expectimax / nash / gumbel_eq
+    dice_adaptive: int = 0          # if > dice (>=2): add up to dice_adaptive CRN dice rolls on cells w/ std > dice_var_thresh
+    dice_var_thresh: float = 0.12   # leaf std threshold triggering extra adaptive CRN dice rolls
+    puct_forced_k: float = 0.0      # KataGo forced playouts coeff k at root: n_forced = floor(sqrt(k * P(a) * totN))
+    puct_prune_target: bool = False # KataGo policy target pruning (strips excess forced exploration visits from sub-best moves)
+    gumbel_opp_mode: str = "nash"   # opponent model inside gumbel_eq: 'nash' | 'expectimax'
+    score_util_w: float = 0.0       # KataGo margin score utility weight added to non-terminal v_eff
+    score_util_scale: float = 0.25  # tanh scale on average HP/alive margin in [-1, 1]
+    regret_warm_w: float = 0.0      # Simultaneous AlphaZero regret transfer weight adding qadv_head into root prior logits
 
 
 class BatchedExItSearcher:
@@ -589,13 +693,18 @@ class BatchedExItSearcher:
 
     def _estimate_tree_need(self, N: int) -> int:
         c = self.cfg
+        max_s = max(c.dice, c.dice_adaptive) if c.dice_adaptive > c.dice else c.dice
         if c.mode in ("expectimax", "nash"):
-            # roots + ply-1 children + continuation plies + worst-case resolve_faint
-            cells = c.worlds * c.k_own * c.k_opp * c.dice
+            # roots + ply-1 children + continuation plies + worst-case resolve_faint (plus adaptive extra rolls)
+            cells = c.worlds * c.k_own * c.k_opp * max_s
             mult = (1 + c.cont_steps) + (1 if c.resolve_faint else 0)
             return N * (c.worlds + cells * mult) + 256
         if c.mode == "gumbel":
             return N * c.gumbel_sims * (c.gumbel_m + 2) * (2 if c.resolve_faint else 1) + 256
+        if c.mode == "gumbel_eq":
+            cells = c.worlds * min(c.gumbel_m, 9) * c.k_opp * max_s
+            mult = (1 + c.cont_steps) + (1 if c.resolve_faint else 0)
+            return N * (c.worlds + 2 * cells * mult) + 256
         if c.mode == "beam2":
             c1 = c.worlds * c.k_own * c.k_opp
             c2 = c.worlds * c.beam_cells * c.k2_own * c.k2_opp
@@ -603,7 +712,7 @@ class BatchedExItSearcher:
         if c.mode == "puct":
             need_p = N * c.worlds * (c.puct_sims + 2 * c.puct_batch + 4) + 256
             if c.puct_adaptive_prior > 0.0 and c.puct_tier1 == "exp_c1":
-                cells = c.worlds * c.k_own * c.k_opp * c.dice
+                cells = c.worlds * c.k_own * c.k_opp * max_s
                 need_e = N * (c.worlds + cells * (1 + max(1, c.cont_steps) + (1 if c.resolve_faint else 0))) + 256
                 return max(need_p, need_e)
             return need_p
@@ -829,6 +938,7 @@ class BatchedExItSearcher:
         logits: torch.Tensor,
         value: torch.Tensor,
         h_after: torch.Tensor | None = None,
+        q_adv_hint: torch.Tensor | None = None,
     ) -> dict:
         """Search a batch of valid root rows.
         rows [B] (dev or cpu), logits [B, 9] (dev), value [B] (dev, P(win)-P(loss)), h_after [B, d] | None (dev).
@@ -865,13 +975,21 @@ class BatchedExItSearcher:
             s_val = value[s_idx]
             s_h = None if h_after is None else h_after[s_idx]
 
+            # Optional Regret-Transfer warm-start (Simultaneous AlphaZero, arXiv:2512.12486)
+            s_lg_w, s_p0_w = s_lg, s_p0
+            if self.cfg.regret_warm_w > 0.0 and q_adv_hint is not None:
+                s_lg_w = (s_lg + self.cfg.regret_warm_w * q_adv_hint[s_idx].to(dev)).masked_fill(~s_leg, float("-inf"))
+                s_p0_w = normalize_masked(torch.softmax(s_lg_w, dim=-1).nan_to_num(0.0), s_leg, floor=1e-12)
+
             mode = self.cfg.mode
             if mode in ("expectimax", "nash"):
-                spol, sq, sval = self._search_1ply_matrix(env, o, srows, s_p0, s_leg, s_h, mode=mode)
+                spol, sq, sval = self._search_1ply_matrix(env, o, srows, s_p0_w, s_leg, s_h, mode=mode)
             elif mode == "gumbel":
-                spol, sq, sval = self._search_gumbel(env, o, srows, s_lg, s_p0, s_leg, s_val, s_h)
+                spol, sq, sval = self._search_gumbel(env, o, srows, s_lg_w, s_p0_w, s_leg, s_val, s_h)
+            elif mode == "gumbel_eq":
+                spol, sq, sval = self._search_gumbel_eq(env, o, srows, s_lg_w, s_p0_w, s_leg, s_val, s_h)
             elif mode == "beam2":
-                spol, sq, sval = self._search_beam2(env, o, srows, s_p0, s_leg, s_h)
+                spol, sq, sval = self._search_beam2(env, o, srows, s_p0_w, s_leg, s_h)
             elif mode == "puct":
                 if c_ap := self.cfg.puct_adaptive_prior:
                     s_top1 = s_p0.max(-1).values
@@ -883,7 +1001,7 @@ class BatchedExItSearcher:
                     if bool(hard_m.any()):
                         hi = torch.nonzero(hard_m).reshape(-1)
                         hp, hq, hv = self._search_puct(
-                            env, o, srows[hi.to(srows.device)], s_p0[hi], s_leg[hi], s_val[hi],
+                            env, o, srows[hi.to(srows.device)], s_p0_w[hi], s_leg[hi], s_val[hi],
                             None if s_h is None else s_h[hi],
                         )
                         spol[hi], sq[hi], sval[hi] = hp, hq, hv
@@ -895,22 +1013,21 @@ class BatchedExItSearcher:
                             old_sims = self.cfg.puct_sims
                             self.cfg.puct_sims = self.cfg.puct_fast_sims
                             try:
-                                ep, eq, ev = self._search_puct(env, o, erows, s_p0[ei], s_leg[ei], s_val[ei], eh)
+                                ep, eq, ev = self._search_puct(env, o, erows, s_p0_w[ei], s_leg[ei], s_val[ei], eh)
                             finally:
                                 self.cfg.puct_sims = old_sims
                         else:
-                            # Fast Tier-1: 2-ply matrix continuation (exp_c1_w4s1 style: ~78 ev/sr)
                             old_cs = self.cfg.cont_steps
                             self.cfg.cont_steps = max(1, old_cs)
                             try:
-                                ep, eq, ev = self._search_1ply_matrix(env, o, erows, s_p0[ei], s_leg[ei], eh, mode="expectimax")
+                                ep, eq, ev = self._search_1ply_matrix(env, o, erows, s_p0_w[ei], s_leg[ei], eh, mode="expectimax")
                             finally:
                                 self.cfg.cont_steps = old_cs
                         spol[ei], sq[ei], sval[ei] = ep, eq, ev
                 else:
-                    spol, sq, sval = self._search_puct(env, o, srows, s_p0, s_leg, s_val, s_h)
+                    spol, sq, sval = self._search_puct(env, o, srows, s_p0_w, s_leg, s_val, s_h)
             elif mode == "ataraxos":
-                spol, sq, sval = self._search_ataraxos(env, o, srows, s_p0, s_leg, s_h)
+                spol, sq, sval = self._search_ataraxos(env, o, srows, s_p0_w, s_leg, s_h)
             else:
                 raise ValueError(f"Unknown ExIt search mode: {mode!r}")
 
@@ -939,49 +1056,36 @@ class BatchedExItSearcher:
         kept_mass = (p0 * own_mask.float()).sum(-1, keepdim=True).clamp(0.0, 1.0)
         return torch.where(own_mask, solved_x * kept_mass, p0)
 
-    def _search_1ply_matrix(
-        self, env, o: dict, srows: torch.Tensor, p0: torch.Tensor, own_leg: torch.Tensor,
-        h_own: torch.Tensor | None, *, mode: str,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _eval_cells_cont(
+        self,
+        env,
+        parents: torch.Tensor,
+        a1: torch.Tensor,
+        a2: torch.Tensor,
+        d_seeds: torch.Tensor,
+        me_c: torch.Tensor,
+        h_own_j: torch.Tensor | None,
+        h_opp_j: torch.Tensor | None,
+        ir_c: torch.Tensor,
+        iw_c: torch.Tensor,
+        ik_c: torch.Tensor,
+        N: int,
+        W: int,
+        S: int,
+        next_node: int,
+    ) -> tuple[torch.Tensor, int]:
+        """Evaluate M_tot `(world, a, b, dice)` cells with `cfg.cont_steps` greedy continuation and return `(vals [M_tot] on dev, next_node)`."""
         c = self.cfg
-        N, W, S = int(srows.numel()), c.worlds, c.dice
         dev = self.device
-        root_ids, q0, opp_leg, h_opp, _, next_node = self._init_worlds(env, o, srows, W)
-
-        # Build sparse cell indices on CPU (zero MPS syncs on tiny [N, W, 9, 9] masks!)
-        p0_c, own_leg_c = p0.cpu(), own_leg.cpu()
-        q0_c, opp_leg_c = q0.cpu(), opp_leg.cpu()
-        own_mask_c = select_support(p0_c, own_leg_c, c.k_own, c.mass_own)        # [N, 9] CPU
-        opp_mask_c = select_support(q0_c, opp_leg_c, c.k_opp, c.mass_opp)        # [N, W, 9] CPU
-        cells_c = own_mask_c[:, None, :, None] & opp_mask_c[:, :, None, :]       # [N, W, 9, 9] CPU
-        ir_c0, iw_c0, ia_c0, ib_c0 = torch.nonzero(cells_c, as_tuple=True)
-        C = int(ir_c0.numel())
-        dice = nonzero_seeds((N, W, S), self.gen)                                # [N, W, S] CPU
-        ir_c = ir_c0.repeat_interleave(S)
-        iw_c = iw_c0.repeat_interleave(S)
-        ia_c = ia_c0.repeat_interleave(S).to(torch.uint8)
-        ib_c = ib_c0.repeat_interleave(S).to(torch.uint8)
-        ik_c = torch.arange(S).repeat(C)
-        M_tot = C * S
-
-        assert next_node + M_tot <= self.tree_cap, f"tree overflow in 1ply: {next_node}+{M_tot} > {self.tree_cap}"
+        M_tot = int(parents.numel())
+        if M_tot == 0:
+            return torch.zeros(0, dtype=torch.float32, device=dev), next_node
+        assert next_node + M_tot <= self.tree_cap, f"tree overflow in cells: {next_node}+{M_tot} > {self.tree_cap}"
         child_ids = torch.arange(next_node, next_node + M_tot, dtype=torch.int32)
         next_node += M_tot
-
-        parents = root_ids[ir_c, iw_c]
-        me_c = (srows.cpu()[ir_c] % 2).long()
-        a1 = torch.where(me_c == 0, ia_c, ib_c)
-        a2 = torch.where(me_c == 1, ia_c, ib_c)
-        d_seeds = dice[ir_c, iw_c, ik_c]
-
         ob = self._tree_step_copy(env, parents, child_ids, a1, a2, d_seeds, copy=False)
-        ir_d = ir_c.to(dev)
-        iw_d = iw_c.to(dev)
-        h_own_j = None if h_own is None else h_own[ir_d]
-        h_opp_j = None if h_opp is None else h_opp[ir_d, iw_d]
 
         if c.cont_steps > 0:
-            # Zero-copy fused GPU-batched greedy policy continuation (unbiased multi-ply rollout with CRN dice!)
             vals = torch.zeros(M_tot, dtype=torch.float32, device=dev)
             v_ply1 = torch.zeros(M_tot, dtype=torch.float32, device=dev)
             ended0 = ob["ended"].bool()
@@ -990,9 +1094,8 @@ class BatchedExItSearcher:
             vals[ended0.to(dev)] = term0[ended0.to(dev)]
             v_ply1[ended0.to(dev)] = term0[ended0.to(dev)]
 
-            # Keep cur_ob as a zero-copy view of env's latest tree_step buffer; track local indices `loc` into cur_ob
-            act_map = torch.nonzero(~ended0).reshape(-1)  # CPU indices into 0..M_tot-1
-            loc = act_map                                 # CPU indices into current cur_ob (0..K_prev-1)
+            act_map = torch.nonzero(~ended0).reshape(-1)
+            loc = act_map
             cur_ids = child_ids[act_map]
             cur_ob = ob
             cur_me = me_c[act_map]
@@ -1015,7 +1118,6 @@ class BatchedExItSearcher:
                 val_o_cs = torch.zeros(K_act, dtype=torch.float32, device=dev)
                 val_p_cs = torch.zeros(K_act, dtype=torch.float32, device=dev)
 
-                # Fuse valid own + valid opp into ONE single GPU forward pass!
                 ix_o = torch.nonzero(v_o).reshape(-1)
                 ix_p = torch.nonzero(v_p).reshape(-1)
                 no_k, np_k = int(ix_o.numel()), int(ix_p.numel())
@@ -1050,8 +1152,11 @@ class BatchedExItSearcher:
 
                 if cs == 0 and c.cont_blend < 1.0:
                     vo_d, vp_d = v_o.to(dev), v_p.to(dev)
-                    vp1 = torch.where(vo_d & vp_d, 0.5 * (val_o_cs + val_p_cs) if c.two_sided else val_o_cs,
-                                      torch.where(vo_d, val_o_cs, val_p_cs))
+                    vp1 = torch.where(
+                        vo_d & vp_d,
+                        0.5 * (val_o_cs + val_p_cs) if c.two_sided else val_o_cs,
+                        torch.where(vo_d, val_o_cs, val_p_cs),
+                    )
                     v_ply1[act_map.to(dev)] = vp1
 
                 a1_s = torch.where(cur_me == 0, act_o, act_p)
@@ -1085,7 +1190,6 @@ class BatchedExItSearcher:
                     cur_hp = cur_hp[keep.to(dev)]
 
             if act_map.numel() > 0:
-                # Slice final cur_ob once to the surviving `loc` rows (or pass direct if all survived)
                 if int(loc.numel()) == int(cur_ob["ended"].shape[0]):
                     fin_ob = cur_ob
                 else:
@@ -1105,10 +1209,90 @@ class BatchedExItSearcher:
             vals, next_node = self._eval_leaves(
                 env, ob, child_ids, me_c, h_own_j, h_opp_j, next_node, c.resolve_faint, c.two_sided,
             )
+        return vals, next_node
 
-        # Average S dice per cell on CPU -> M [N, W, 9, 9]
-        M_mat = torch.zeros((N, W, 9, 9), dtype=torch.float32)
-        M_mat[ir_c0, iw_c0, ia_c0, ib_c0] = vals.cpu().view(C, S).mean(-1)
+    def _search_1ply_matrix(
+        self, env, o: dict, srows: torch.Tensor, p0: torch.Tensor, own_leg: torch.Tensor,
+        h_own: torch.Tensor | None, *, mode: str,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        c = self.cfg
+        N, W, S = int(srows.numel()), c.worlds, c.dice
+        dev = self.device
+        root_ids, q0, opp_leg, h_opp, _, next_node = self._init_worlds(env, o, srows, W)
+
+        # Build sparse cell indices on CPU (zero MPS syncs on tiny [N, W, 9, 9] masks!)
+        p0_c, own_leg_c = p0.cpu(), own_leg.cpu()
+        q0_c, opp_leg_c = q0.cpu(), opp_leg.cpu()
+        own_mask_c = select_support(p0_c, own_leg_c, c.k_own, c.mass_own)        # [N, 9] CPU
+        opp_mask_c = select_support(q0_c, opp_leg_c, c.k_opp, c.mass_opp)        # [N, W, 9] CPU
+        cells_c = own_mask_c[:, None, :, None] & opp_mask_c[:, :, None, :]       # [N, W, 9, 9] CPU
+        ir_c0, iw_c0, ia_c0, ib_c0 = torch.nonzero(cells_c, as_tuple=True)
+        C = int(ir_c0.numel())
+        dice = nonzero_seeds((N, W, S), self.gen)                                # [N, W, S] CPU
+        ir_c = ir_c0.repeat_interleave(S)
+        iw_c = iw_c0.repeat_interleave(S)
+        ia_c = ia_c0.repeat_interleave(S).to(torch.uint8)
+        ib_c = ib_c0.repeat_interleave(S).to(torch.uint8)
+        ik_c = torch.arange(S).repeat(C)
+
+        parents = root_ids[ir_c, iw_c]
+        me_c = (srows.cpu()[ir_c] % 2).long()
+        a1 = torch.where(me_c == 0, ia_c, ib_c)
+        a2 = torch.where(me_c == 1, ia_c, ib_c)
+        d_seeds = dice[ir_c, iw_c, ik_c]
+        ir_d, iw_d = ir_c.to(dev), iw_c.to(dev)
+        h_own_j = None if h_own is None else h_own[ir_d]
+        h_opp_j = None if h_opp is None else h_opp[ir_d, iw_d]
+
+        vals, next_node = self._eval_cells_cont(
+            env, parents, a1, a2, d_seeds, me_c, h_own_j, h_opp_j,
+            ir_c, iw_c, ik_c, N, W, S, next_node,
+        )
+
+        vals_cs = vals.cpu().view(C, S)
+        cell_means = vals_cs.mean(-1)
+
+        # Adaptive multi-dice variance allocation: spend extra CRN rolls only on high-variance cells
+        if c.dice_adaptive > S and S >= 2 and C > 0:
+            spread = vals_cs.std(dim=-1, unbiased=False)
+            hi_c = torch.nonzero(spread > c.dice_var_thresh).reshape(-1)
+            if hi_c.numel() > 0:
+                S_ext = c.dice_adaptive - S
+                C_hi = int(hi_c.numel())
+                ir_h0, iw_h0, ia_h0, ib_h0 = ir_c0[hi_c], iw_c0[hi_c], ia_c0[hi_c], ib_c0[hi_c]
+                dice_ext = nonzero_seeds((N, W, S_ext), self.gen)
+                ir_e = ir_h0.repeat_interleave(S_ext)
+                iw_e = iw_h0.repeat_interleave(S_ext)
+                ia_e = ia_h0.repeat_interleave(S_ext).to(torch.uint8)
+                ib_e = ib_h0.repeat_interleave(S_ext).to(torch.uint8)
+                ik_e = torch.arange(S_ext).repeat(C_hi)
+                me_e = (srows.cpu()[ir_e] % 2).long()
+                a1_e = torch.where(me_e == 0, ia_e, ib_e)
+                a2_e = torch.where(me_e == 1, ia_e, ib_e)
+                ir_ed, iw_ed = ir_e.to(dev), iw_e.to(dev)
+                ho_e = None if h_own is None else h_own[ir_ed]
+                hp_e = None if h_opp is None else h_opp[ir_ed, iw_ed]
+                vals_e, next_node = self._eval_cells_cont(
+                    env, root_ids[ir_e, iw_e], a1_e, a2_e, dice_ext[ir_e, iw_e, ik_e],
+                    me_e, ho_e, hp_e, ir_e, iw_e, ik_e, N, W, S_ext, next_node,
+                )
+                sum_all = vals_cs[hi_c].sum(-1) + vals_e.cpu().view(C_hi, S_ext).sum(-1)
+                cell_means[hi_c] = sum_all / float(c.dice_adaptive)
+
+        if c.eb_shrink > 0.0 and W * S >= 2:
+            M_r = torch.zeros((N, W, S, 9, 9), dtype=torch.float32)
+            M_r[ir_c0, iw_c0, :, ia_c0, ib_c0] = vals_cs
+            M_mat = apply_eb_shrinkage(M_r, p0_c, q0_c, own_mask_c, opp_mask_c, c.eb_shrink)
+            if c.dice_adaptive > S:
+                M_raw = torch.zeros((N, W, 9, 9), dtype=torch.float32)
+                M_raw[ir_c0, iw_c0, ia_c0, ib_c0] = cell_means
+                # Apply shrinkage ratio computed on initial S rolls to the adaptive means cleanly
+                M_mat_raw = M_r.mean(dim=2)
+                diff = M_mat - M_mat_raw
+                M_mat = M_raw + diff
+        else:
+            M_mat = torch.zeros((N, W, 9, 9), dtype=torch.float32)
+            M_mat[ir_c0, iw_c0, ia_c0, ib_c0] = cell_means
 
         ts = time.perf_counter()
         x_sol, q_sol, v_sol = solve_batched_matrix(
@@ -1177,6 +1361,108 @@ class BatchedExItSearcher:
             own_d = cand[jr, jc]
             qsum.view(-1).index_add_(0, jr * 9 + own_d, val)
             visits.view(-1).index_add_(0, jr * 9 + own_d, torch.ones_like(val))
+            if ph < phases - 1:
+                sg, _ = _sigma()
+                sc = (score0 + sg).gather(1, cand).masked_fill(~rem, float("-inf"))
+                ranks = torch.argsort(torch.argsort(sc, dim=-1, descending=True), dim=-1)
+                rem = rem & (ranks < ((k_rem + 1) // 2)[:, None])
+
+        sg, qc = _sigma()
+        pol = torch.softmax((lg + sg).masked_fill(~own_leg, float("-inf")), dim=-1)
+        return pol, qc, (pol * qc).sum(-1)
+
+    def _search_gumbel_eq(
+        self, env, o: dict, srows: torch.Tensor, lg: torch.Tensor, p0: torch.Tensor,
+        own_leg: torch.Tensor, v0: torch.Tensor, h_own: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Simultaneous Equilibrium Gumbel Sequential Halving (multi-world, multi-dice, KL-Nash/BR per phase)."""
+        c = self.cfg
+        N, W, S = int(srows.numel()), c.worlds, max(1, c.dice)
+        dev = self.device
+        u = torch.rand((N, 9), generator=self.gen).clamp(1e-20, 1.0 - 1e-7)
+        score0 = (-torch.log(-torch.log(u))).to(dev) + lg
+        m = min(c.gumbel_m, 9)
+        cand = torch.argsort(score0, dim=-1, descending=True)[:, :m]
+        rem = torch.arange(m, device=dev)[None, :] < own_leg.sum(-1).clamp_max(m)[:, None]
+        qsum = torch.zeros((N, 9), dtype=torch.float32, device=dev)
+        visits = torch.zeros((N, 9), dtype=torch.float32, device=dev)
+        phases = max(1, math.ceil(math.log2(m))) if m > 1 else 1
+
+        root_ids, q0, opp_leg, h_opp, _, next_node = self._init_worlds(env, o, srows, W)
+        p0_c = p0.cpu()
+        q0_c, opp_leg_c = q0.cpu(), opp_leg.cpu()
+        opp_mask_c = select_support(q0_c, opp_leg_c, c.k_opp, c.mass_opp)
+
+        def _sigma():
+            sum_n = visits.sum(-1)
+            vis = visits > 0
+            q = qsum / visits.clamp_min(1.0)
+            pv = (p0 * vis.float()).sum(-1)
+            mix = (v0 + sum_n / pv.clamp_min(1e-12) * (p0 * q * vis.float()).sum(-1)) / (1.0 + sum_n)
+            mix = torch.where(pv > 0, mix, v0)
+            qc = torch.where(vis, q, mix[:, None]).masked_fill(~own_leg, 0.0)
+            if c.gumbel_rescale:
+                lo = qc.masked_fill(~own_leg, float("inf")).min(-1, keepdim=True).values
+                hi = qc.masked_fill(~own_leg, float("-inf")).max(-1, keepdim=True).values
+                qh = ((qc - lo) / (hi - lo).clamp_min(1e-8)).masked_fill(~own_leg, 0.0)
+            else:
+                qh = ((qc + 1.0) * 0.5).masked_fill(~own_leg, 0.0)
+            return (50.0 + visits.max(-1, keepdim=True).values) * c.gumbel_cscale * qh, qc
+
+        for ph in range(phases):
+            k_rem = rem.sum(-1)
+            need_row = k_rem > 1
+            if not bool(need_row.any()):
+                break
+            own_mask_c = torch.zeros((N, 9), dtype=torch.bool)
+            own_mask_c.scatter_(1, cand.cpu(), rem.cpu())
+            active_own = own_mask_c & need_row.cpu()[:, None]
+            cells_c = active_own[:, None, :, None] & opp_mask_c[:, :, None, :]
+            ir_c0, iw_c0, ia_c0, ib_c0 = torch.nonzero(cells_c, as_tuple=True)
+            C = int(ir_c0.numel())
+            if C == 0:
+                break
+
+            dice = nonzero_seeds((N, W, S), self.gen)
+            ir_c = ir_c0.repeat_interleave(S)
+            iw_c = iw_c0.repeat_interleave(S)
+            ia_c = ia_c0.repeat_interleave(S).to(torch.uint8)
+            ib_c = ib_c0.repeat_interleave(S).to(torch.uint8)
+            ik_c = torch.arange(S).repeat(C)
+            parents = root_ids[ir_c, iw_c]
+            me_c = (srows.cpu()[ir_c] % 2).long()
+            a1 = torch.where(me_c == 0, ia_c, ib_c)
+            a2 = torch.where(me_c == 1, ia_c, ib_c)
+            ir_d, iw_d = ir_c.to(dev), iw_c.to(dev)
+            h_own_j = None if h_own is None else h_own[ir_d]
+            h_opp_j = None if h_opp is None else h_opp[ir_d, iw_d]
+
+            vals, next_node = self._eval_cells_cont(
+                env, parents, a1, a2, dice[ir_c, iw_c, ik_c], me_c, h_own_j, h_opp_j,
+                ir_c, iw_c, ik_c, N, W, S, next_node,
+            )
+            vals_cs = vals.cpu().view(C, S)
+            if c.eb_shrink > 0.0 and W * S >= 2:
+                M_r = torch.zeros((N, W, S, 9, 9), dtype=torch.float32)
+                M_r[ir_c0, iw_c0, :, ia_c0, ib_c0] = vals_cs
+                M_mat = apply_eb_shrinkage(M_r, p0_c, q0_c, own_mask_c, opp_mask_c, c.eb_shrink)
+            else:
+                M_mat = torch.zeros((N, W, 9, 9), dtype=torch.float32)
+                M_mat[ir_c0, iw_c0, ia_c0, ib_c0] = vals_cs.mean(-1)
+
+            ts = time.perf_counter()
+            _, q_sol_c, _ = solve_batched_matrix(
+                M_mat, p0_c, q0_c, own_mask_c, opp_mask_c,
+                mode=c.gumbel_opp_mode, tau=c.tau, tau_opp=c.tau_opp,
+            )
+            self.stats["solve_s"] += time.perf_counter() - ts
+            q_sol = q_sol_c.to(dev)
+
+            per = (c.gumbel_sims // (phases * k_rem.clamp_min(1))).clamp_min(1).float()
+            w_act = (own_mask_c.to(dev) & need_row[:, None]).float() * per[:, None]
+            qsum += w_act * q_sol
+            visits += w_act
+
             if ph < phases - 1:
                 sg, _ = _sigma()
                 sc = (score0 + sg).gather(1, cand).masked_fill(~rem, float("-inf"))
@@ -1421,7 +1707,22 @@ class BatchedExItSearcher:
             import random
             rng_py = random.Random(int(torch.randint(0, 2**31, (1,), generator=self.gen).item()))
 
-        def _pick(pri, leg, N_arr, W_arr, VL_arr, totN, totVL, cpuct, init_v, maximize: bool):
+        def _pick(pri, leg, N_arr, W_arr, VL_arr, totN, totVL, cpuct, init_v, maximize: bool, is_root: bool = False):
+            # KataGo Forced Playouts at root: guarantee sqrt(k * P(a) * totN) exploratory visits
+            if is_root and maximize and c.puct_forced_k > 0.0 and (totN + totVL) >= 1.0:
+                best_fa = -1
+                best_def = 0.0
+                nt = totN + totVL
+                for a in range(9):
+                    if not leg[a]:
+                        continue
+                    nf = math.floor(math.sqrt(c.puct_forced_k * pri[a] * nt))
+                    deficit = nf - (N_arr[a] + VL_arr[a])
+                    if deficit > 0.0 and (deficit > best_def or (deficit == best_def and pri[a] > pri[best_fa])):
+                        best_def = deficit
+                        best_fa = a
+                if best_fa >= 0:
+                    return best_fa
             sq = math.sqrt(totN + totVL + 1.0)
             visited_prior = 0.0
             for k in range(9):
@@ -1586,7 +1887,7 @@ class BatchedExItSearcher:
                             lazy_parked.append((wid, nid, path, visited_ch))
                             break
                         iv = node_v0[nid]
-                        a = _pick(node_po[nid], node_lo[nid], own_N[nid], own_W[nid], own_VL[nid], node_totN[nid], node_totVL[nid], c.puct_c, iv, True) if node_vo[nid] else 0
+                        a = _pick(node_po[nid], node_lo[nid], own_N[nid], own_W[nid], own_VL[nid], node_totN[nid], node_totVL[nid], c.puct_c, iv, True, nid < NW) if node_vo[nid] else 0
                         if node_vp[nid]:
                             b = _sample_prior(node_pp[nid], node_lp[nid]) if opp_sample else _pick(node_pp[nid], node_lp[nid], opp_N[nid], opp_W[nid], opp_VL[nid], node_totN[nid], node_totVL[nid], c.puct_c_opp, iv, False)
                         else:
@@ -1917,9 +2218,42 @@ class BatchedExItSearcher:
         has_vis = vis_mask.any(-1, keepdim=True)
         eff_mask = torch.where(has_vis, vis_mask, own_leg)
 
+        # KataGo Policy Target Pruning: remove excess forced exploratory visits from sub-optimal moves
+        readout_visits = tot_visits
+        if c.puct_prune_target or c.puct_forced_k > 0.0:
+            rv_cpu = tot_visits.cpu().clone()
+            p0_r = p0.cpu()
+            q01_r = q_01.cpu()
+            leg_r = own_leg.cpu()
+            for r in range(N):
+                nt_r = float(rv_cpu[r].sum())
+                if nt_r <= 0.0:
+                    continue
+                a_best = int(rv_cpu[r].masked_fill(~leg_r[r], -1.0).argmax())
+                sq_r = math.sqrt(nt_r + 1.0)
+                puct_best = float(q01_r[r, a_best]) + c.puct_c * float(p0_r[r, a_best]) * sq_r / (1.0 + float(rv_cpu[r, a_best]))
+                for a in range(9):
+                    if a == a_best or not bool(leg_r[r, a]):
+                        continue
+                    na = float(rv_cpu[r, a])
+                    if na <= 0.0:
+                        continue
+                    qa = float(q01_r[r, a])
+                    if qa < puct_best:
+                        gap = max(puct_best - qa, 1e-6)
+                        n_keep = max(0.0, math.ceil(c.puct_c * float(p0_r[r, a]) * sq_r / gap - 1.0))
+                        n_pruned = min(na, n_keep)
+                        if n_pruned <= 1.0:
+                            n_pruned = 0.0
+                        rv_cpu[r, a] = n_pruned
+            readout_visits = rv_cpu.to(dev)
+            vis_mask = own_leg & (readout_visits > 0)
+            has_vis = vis_mask.any(-1, keepdim=True)
+            eff_mask = torch.where(has_vis, vis_mask, own_leg)
+
         if c.puct_root_rule == "prior_value":
             # Exact w2-pw rule (search.zig:3385): unvisited actions masked out; log(p0) + scale * n/(n+k) * adv
-            shrink = torch.where(tot_visits > 0, tot_visits / (tot_visits + c.puct_root_shrink), torch.zeros_like(tot_visits))
+            shrink = torch.where(readout_visits > 0, readout_visits / (readout_visits + c.puct_root_shrink), torch.zeros_like(readout_visits))
             score = p0.clamp_min(1e-6).log() + c.puct_value_scale * adv_01 * shrink
             if c.puct_temp <= 0.0:
                 best = score.masked_fill(~eff_mask, float("-inf")).argmax(-1)
@@ -1928,10 +2262,10 @@ class BatchedExItSearcher:
                 pol = torch.softmax((score / c.puct_temp).masked_fill(~eff_mask, float("-inf")), dim=-1)
         else:
             if c.puct_temp <= 0.0:
-                best = tot_visits.masked_fill(~own_leg, -1.0).argmax(-1)
+                best = readout_visits.masked_fill(~own_leg, -1.0).argmax(-1)
                 pol = F.one_hot(best, 9).float()
             else:
-                log_v = tot_visits.clamp_min(1e-6).log() / c.puct_temp
+                log_v = readout_visits.clamp_min(1e-6).log() / c.puct_temp
                 pol = torch.softmax(log_v.masked_fill(~eff_mask, float("-inf")), dim=-1)
         return pol, q_est, (pol * q_est).sum(-1)
 
@@ -2268,24 +2602,13 @@ class BatchedExItSearcher:
                 slot_to[r_slot], slot_tp[r_slot], crn_g, N * R, bank_base,
             )
             vals_cs = vals.cpu().view(C, S)
-            M_mat = torch.zeros((N, W, 9, 9), dtype=torch.float32)
-            M_mat[ir0, iw0, ia0, ib0] = vals_cs.mean(-1)
-
             if c.ata_eb_shrink > 0.0 and W * S >= 2:
-                # Empirical-Bayes paired-SE shrinkage across R = W * S rollouts per cell
                 M_r = torch.zeros((N, W, S, 9, 9), dtype=torch.float32)
                 M_r[ir0, iw0, :, ia0, ib0] = vals_cs
-                q0n = normalize_masked(q0_c, opp_mask_c, floor=1e-12)
-                p0n = normalize_masked(p0_c, own_mask_c, floor=1e-12)
-                u_r = (M_r @ q0n[:, :, None, :, None]).squeeze(-1).view(N, W * S, 9)  # [N, R, 9]
-                base_r = (u_r * p0n[:, None, :]).sum(dim=-1, keepdim=True)
-                delta_r = u_r - base_r
-                mu_d = delta_r.mean(dim=1)
-                se2_d = delta_r.var(dim=1, unbiased=True) / float(W * S)
-                sh = (mu_d * mu_d) / (mu_d * mu_d + float(c.ata_eb_shrink) * se2_d + 1e-12)  # [N, 9]
-                # Shrink each row's advantage in M_mat toward the prior-weighted baseline per (world, opp)
-                m_base = (M_mat * p0n[:, None, :, None]).sum(dim=2, keepdim=True)
-                M_mat = m_base + (M_mat - m_base) * sh[:, None, :, None]
+                M_mat = apply_eb_shrinkage(M_r, p0_c, q0_c, own_mask_c, opp_mask_c, c.ata_eb_shrink)
+            else:
+                M_mat = torch.zeros((N, W, 9, 9), dtype=torch.float32)
+                M_mat[ir0, iw0, ia0, ib0] = vals_cs.mean(-1)
 
             ts = time.perf_counter()
             x_sol, q_sol, v_sol = solve_ataraxos_matrix(
@@ -2429,28 +2752,61 @@ class ExItEvalPlayer:
     """evaluate.py-compatible player wrapping BatchedExItSearcher (zero-leak, supports Loxias & SelfPlayModel)."""
 
     def __init__(self, runner: ModelRunner, cfg: ExItSearchConfig, seed: int = 0, temperature: float | None = None):
+        if cfg.score_util_w > 0.0 and runner.score_util_w == 0.0:
+            runner.score_util_w = float(cfg.score_util_w)
+            runner.score_util_scale = float(cfg.score_util_scale)
         self.runner = runner
         self.searcher = BatchedExItSearcher(runner, cfg, seed=seed)
         self.d = runner.d
         self.temperature = temperature
         self.env = None
+        self._cand_mask: torch.Tensor | None = None
 
     def attach(self, env, R: int, device) -> None:
         self.env = env
         self.searcher.tree_cap = 0
         self.searcher._tree_env = env
         self.searcher._p_seeds = None
+        self._cand_mask = None
+
+    @torch.no_grad()
+    def pre_step(self, o: dict, valid: torch.Tensor, amp: bool) -> None:
+        if not self.searcher.cfg.particles or self._cand_mask is None:
+            return
+        active = torch.nonzero(self._cand_mask).reshape(-1)
+        if active.numel() > 0:
+            self.searcher.update_particles(self.env, o, active)
 
     @torch.no_grad()
     def __call__(self, o: dict, rows: torch.Tensor, h: torch.Tensor, amp: bool):
+        if self.searcher.cfg.particles and self._cand_mask is None:
+            # Record candidate rows on turn 0 cleanly for persistent particle tracking (evaluate.py layout)
+            R = o["legal"].shape[0]
+            r_cpu = rows.cpu()
+            cand_sides = r_cpu % 2
+            g_ids = r_cpu // 2
+            m = torch.zeros(R, dtype=torch.bool)
+            for g, s in zip(g_ids.tolist(), cand_sides.tolist()):
+                m[2 * g + s] = True
+            # Fill unstarted pairs consistently using (g // 2) % 2 convention
+            for g in range(R // 2):
+                if not m[2 * g] and not m[2 * g + 1]:
+                    m[2 * g + ((g // 2) % 2)] = True
+            self._cand_mask = m.to(o["legal"].device)
+            self.searcher.update_particles(self.env, o, torch.nonzero(self._cand_mask).reshape(-1))
         leg = o["legal"][rows]
-        lg, vv, hn = self.runner.forward(
-            o["ids"][rows], o["floats"][rows], leg,
-            None if self.runner.is_loxias else o["events"][rows],
-            None if self.runner.is_loxias else o["n_events"][rows],
-            None if self.runner.is_loxias else h,
-        )
-        out = self.searcher.search(self.env, o, rows, lg, vv, hn)
+        if self.searcher.cfg.regret_warm_w > 0.0 and self.runner.qadv_head is not None and self.runner.is_loxias:
+            lg, vv, qadv = self.runner.forward_with_qadv(o["ids"][rows], o["floats"][rows], leg)
+            hn = None
+        else:
+            qadv = None
+            lg, vv, hn = self.runner.forward(
+                o["ids"][rows], o["floats"][rows], leg,
+                None if self.runner.is_loxias else o["events"][rows],
+                None if self.runner.is_loxias else o["n_events"][rows],
+                None if self.runner.is_loxias else h,
+            )
+        out = self.searcher.search(self.env, o, rows, lg, vv, hn, q_adv_hint=qadv)
         pol = out["policy"].clamp_min(1e-30)
         sr_logits = pol.log().masked_fill(leg.to(self.runner.device) == 0, float("-inf"))
         h_ret = h if hn is None else hn
