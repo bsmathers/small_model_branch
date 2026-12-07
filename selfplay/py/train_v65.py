@@ -128,14 +128,91 @@ class _StepperV65(threading.Thread):
         return self.result
 
 
+class _LaneWorker:
+    """Persistent daemon thread for one lane's pre-step (1v1 rescore) + env.step(), avoiding per-turn thread spawns."""
+
+    def __init__(self, env):
+        self.env = env
+        self._start_ev = threading.Event()
+        self._done_ev = threading.Event()
+        self._stop = False
+        self._actions = None
+        self._resign = None
+        self._pre = None
+        self._result = None
+        self._error = None
+        self._busy = False
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while True:
+            self._start_ev.wait()
+            self._start_ev.clear()
+            if self._stop:
+                return
+            self._result = None
+            self._error = None
+            try:
+                if self._pre is not None:
+                    self._result = self._pre()
+                self.env.step(self._actions, resign=self._resign)
+            except BaseException as e:  # noqa: BLE001
+                self._error = e
+            self._done_ev.set()
+
+    def submit(self, actions: torch.Tensor, resign: torch.Tensor | None = None, pre=None) -> None:
+        self._actions = actions
+        self._resign = resign
+        self._pre = pre
+        self._busy = True
+        self._done_ev.clear()
+        self._start_ev.set()
+
+    def wait(self):
+        if not self._busy:
+            return None
+        self._done_ev.wait()
+        self._busy = False
+        err = self._error
+        res = self._result
+        self._actions = None
+        self._resign = None
+        self._pre = None
+        if err is not None:
+            raise err
+        return res
+
+    def close(self) -> None:
+        if self._busy:
+            try:
+                self.wait()
+            except Exception:  # noqa: BLE001
+                pass
+        self._stop = True
+        self._start_ev.set()
+        self._thread.join(timeout=2.0)
+
+
 def _act_forward(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor, amp: bool):
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
-        return model(ids, floats, legal)
+        return model(ids, floats.bfloat16() if amp else floats, legal)
+
+
+def _act_policy_only(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor, amp: bool):
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        return model(ids, floats.bfloat16() if amp else floats, legal, policy_only=True)
+
+
+def _ref_logp_forward(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor, amp: bool) -> torch.Tensor:
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        rl, _ = model(ids, floats.bfloat16() if amp else floats.float(), legal, policy_only=True)
+    return torch.log_softmax(rl.float().masked_fill(legal == 0, NEG), -1).clamp_min(NEG)
 
 
 def _act_forward_feat(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor, amp: bool):
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
-        logits, value, x = model(ids, floats, legal, features=True)
+        logits, value, x = model(ids, floats.bfloat16() if amp else floats, legal, features=True)
         return logits, value, x[:, 0]
 
 
@@ -144,7 +221,7 @@ class StatelessCollectorV65:
 
     def __init__(
         self, envs, device: torch.device, turns: int, cfg: LoxiasConfig,
-        act_fn=None, act_feat_fn=None,
+        act_fn=None, act_feat_fn=None, act_pol_fn=None,
         collect_priv: bool = True, use_critic: bool = False,
         double_buffer: bool = False,
         eg_rescore: int = 10000, ovo_per_step: int = 32,
@@ -159,6 +236,8 @@ class StatelessCollectorV65:
         self.n_moves, self.n_species = cfg.n_moves, cfg.n_species
         self.act_fn = act_fn or _act_forward
         self.act_feat_fn = act_feat_fn or _act_forward_feat
+        # Respect custom act_fn stubs (e.g. unit tests) when act_pol_fn is not explicitly provided
+        self.act_pol_fn = act_pol_fn or (act_fn if act_fn is not None else _act_policy_only)
         self.collect_priv = collect_priv or use_critic
         self.use_critic = use_critic
         self.double_buffer = double_buffer
@@ -175,11 +254,16 @@ class StatelessCollectorV65:
         R, G = self.rows[-1][1], self.rows[-1][1] // 2
         self.R, self.G = R, G
         self.obs = [e.reset() for e in self.envs]
+        self._workers = [_LaneWorker(e) for e in self.envs]
+        self._lane_skip = [False] * len(self.envs)
+        self.has_recurrent_pool = False
         self.pool_model = None
         self.pool_player = None
         self.pool_h = None
         self.pool_side = None
         self.pool_side_cpu = None
+        self._pool_idx: list[torch.Tensor] = []
+        self._learner_idx: list[torch.Tensor] = []
         self.pool_game_cpu = torch.zeros(G, dtype=torch.bool)
         self.pool_games = 0
         self.pool_score = 0.0
@@ -242,6 +326,13 @@ class StatelessCollectorV65:
         self.pool_side_cpu = side_cpu
         self.pool_game_cpu = side_cpu[0::2] | side_cpu[1::2]
         self.pool_side = side_cpu.to(self.device)
+        # Static per-lane learner/pool row indices: zero dynamic shapes for torch.compile
+        self._pool_idx = []
+        self._learner_idx = []
+        for r0, r1 in self.rows:
+            fs_l = self.pool_side[r0:r1]
+            self._pool_idx.append(torch.nonzero(fs_l, as_tuple=False).squeeze(1))
+            self._learner_idx.append(torch.nonzero(~fs_l, as_tuple=False).squeeze(1))
 
     def set_pool_player(self, player) -> None:
         switched = player is not self.pool_player
@@ -262,29 +353,43 @@ class StatelessCollectorV65:
         return {k: sum(s[k] for s in ss) for k in keys}
 
     def close(self) -> None:
+        for w in self._workers:
+            w.close()
         for e in self.envs:
             e.close()
 
-    @torch.no_grad()
-    def _forward(self, model: LoxiasModel, raw: dict, amp: bool):
-        def _to(x: torch.Tensor) -> torch.Tensor:
-            return x.clone() if self.device.type == "cpu" else x.to(self.device, non_blocking=True)
-
-        ids = _to(raw["ids"])
-        floats = _to(raw["floats"])
-        legal_u8 = _to(raw["legal"])
-        valid = _to(raw["valid"]).bool()
-        forced = _to(raw["forced"]).bool()
-        first = _to(raw["first"]).bool() & valid
+    def _prepare_obs(self, raw: dict):
+        if self.device.type == "cpu":
+            ids = raw["ids"].clone()
+            floats = raw["floats"].clone()
+            legal_u8 = raw["legal"].clone()
+            valid = raw["valid"].bool().clone()
+            forced = raw["forced"].bool().clone()
+            first = raw["first"].bool().clone() & valid
+        else:
+            ids = raw["ids"].to(self.device, non_blocking=True)
+            floats = raw["floats"].to(self.device, non_blocking=True)
+            legal_u8 = raw["legal"].to(self.device, non_blocking=True)
+            valid = raw["valid"].to(self.device, non_blocking=True).bool()
+            forced = raw["forced"].to(self.device, non_blocking=True).bool()
+            first = raw["first"].to(self.device, non_blocking=True).bool() & valid
         legal = legal_u8.clone()
         legal[~valid, 0] = 1
+        return ids, floats, legal_u8, legal, valid, forced, first
+
+    @torch.no_grad()
+    def _forward_subset(self, model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor, amp: bool):
         if self.use_critic:
             logits, value, feat = self.act_feat_fn(model, ids, floats, legal, amp)
-            feat = feat.float()
-        else:
-            logits, value = self.act_fn(model, ids, floats, legal, amp)
-            feat = None
-        return ids, floats, legal_u8, legal, valid, forced, first, logits.float(), value.float(), feat
+            return logits.float(), value.float(), feat.float()
+        logits, value = self.act_fn(model, ids, floats, legal, amp)
+        return logits.float(), value.float(), None
+
+    @torch.no_grad()
+    def _forward(self, model: LoxiasModel, raw: dict, amp: bool):
+        ids, floats, legal_u8, legal, valid, forced, first = self._prepare_obs(raw)
+        logits, value, feat = self._forward_subset(model, ids, floats, legal, amp)
+        return ids, floats, legal_u8, legal, valid, forced, first, logits, value, feat
 
     def _process_finished(self, t_prev: int, i: int, res, cal_counts: list[int]) -> None:
         (r0, r1), (g0, g1) = self.rows[i], self.gm[i]
@@ -319,7 +424,7 @@ class StatelessCollectorV65:
         self._resigned.zero_()
         self._eg_ok.zero_()
         self._eg_val.zero_()
-        pending = [None] * len(self.envs)
+        pending = [False] * len(self.envs)
         cal_counts = [0, 0]  # [cal_would, cal_fp]
         run_resigned = 0
         thr = self.resign_thresh
@@ -327,80 +432,108 @@ class StatelessCollectorV65:
         for t in range(self.turns):
             for i, env in enumerate(self.envs):
                 (r0, r1), (g0, g1) = self.rows[i], self.gm[i]
-                if pending[i] is not None:
-                    res = pending[i].wait()
-                    pending[i] = None
+                if pending[i]:
+                    res = self._workers[i].wait()
+                    pending[i] = False
                     self._process_finished(t - 1, i, res, cal_counts)
                 raw_i = self.obs[i]
-                ids, floats, legal_u8, legal, valid, forced, first, logits, value, feat = self._forward(model, raw_i, amp)
+                R_lane = r1 - r0
+                ids, floats, legal_u8, legal, valid, forced, first = self._prepare_obs(raw_i)
                 legal_m = legal.bool()
-                bad = torch.isnan(logits).any(-1) | ~torch.isfinite(logits).any(-1) | ~torch.isfinite(value).all(-1)
-                logits = torch.where(bad[:, None], torch.where(legal_m, 0.0, float("-inf")), logits)
-                value = torch.where(bad[:, None], torch.zeros_like(value), value)
-                self.bad_rows = self.bad_rows + (bad & valid).sum()
 
-                if self.pool_player is not None and self.pool_side is not None:
-                    fs_cpu = self.pool_side_cpu[r0:r1]
-                    fs = self.pool_side[r0:r1]
-                    reset_p = fs & first
-                    self.pool_h[r0:r1] = torch.where(reset_p[:, None], torch.zeros_like(self.pool_h[r0:r1]), self.pool_h[r0:r1])
-                    p_rows_cpu = torch.nonzero(fs_cpu & raw_i["valid"].bool()).reshape(-1)
-                    if p_rows_cpu.numel() > 0:
-                        p_rows = p_rows_cpu.to(self.device, non_blocking=True)
-                        if self.device.type == "cpu":
-                            ev_sub = raw_i["events"][p_rows_cpu].clone()
-                            nev_sub = raw_i["n_events"][p_rows_cpu].clone()
-                        else:
-                            ev_sub = raw_i["events"][p_rows_cpu].to(self.device, non_blocking=True)
-                            nev_sub = raw_i["n_events"][p_rows_cpu].to(self.device, non_blocking=True)
-                        ev_sub, nev_sub = trim_events(ev_sub, nev_sub)
-                        o_sub = {
-                            "ids": ids[p_rows], "floats": floats[p_rows], "legal": legal[p_rows],
-                            "events": ev_sub, "n_events": nev_sub,
-                        }
-                        local_idx = torch.arange(p_rows.numel(), device=self.device)
-                        g_rows = p_rows + r0
-                        pl_sub, hn_sub = self.pool_player(o_sub, local_idx, self.pool_h[g_rows], amp)
-                        self.pool_h[g_rows] = hn_sub
-                        pl_sub = pl_sub.float()
-                        temp_p = getattr(self.pool_player, "temperature", None)
-                        if temp_p is not None:
-                            if temp_p <= 0:
-                                am = pl_sub.argmax(-1, keepdim=True)
-                                pl_sub = torch.full_like(pl_sub, float("-inf")).scatter_(-1, am, 0.0)
-                            else:
-                                pl_sub = pl_sub / temp_p
-                        leg_sub = legal_m[p_rows]
-                        bad_p = torch.isnan(pl_sub).any(-1) | ~torch.isfinite(pl_sub).any(-1)
-                        pl_sub = torch.where(bad_p[:, None], torch.where(leg_sub, 0.0, float("-inf")), pl_sub)
-                        logits = logits.clone()
-                        logits[p_rows] = pl_sub
-                elif self.pool_model is not None and self.pool_side is not None:
-                    fs_cpu = self.pool_side_cpu[r0:r1]
-                    if bool((fs_cpu & raw_i["valid"].bool()).any()):
+                # Queue priv_ids/priv_floats H2D copies before GPU->CPU sync so raw_i is safely read before env.step()
+                if self.collect_priv:
+                    pid = raw_i["priv_ids"].clone() if self.device.type == "cpu" else raw_i["priv_ids"].to(self.device, non_blocking=True)
+                    pfl = raw_i["priv_floats"].clone() if self.device.type == "cpu" else raw_i["priv_floats"].to(self.device, non_blocking=True)
+
+                has_pool_lane = (self.pool_side is not None) and (len(self._pool_idx) > i) and (self._pool_idx[i].numel() > 0)
+                if has_pool_lane and (self.pool_player is not None or self.pool_model is not None):
+                    l_idx = self._learner_idx[i]
+                    p_idx = self._pool_idx[i]
+                    logits = torch.where(legal_m, 0.0, float("-inf"))
+                    value = torch.zeros((R_lane, 3), dtype=torch.float32, device=self.device)
+                    feat = torch.zeros((R_lane, self.cfg.d), dtype=torch.float32, device=self.device) if self.use_critic else None
+
+                    if l_idx.numel() > 0:
+                        l_logits, l_value, l_feat = self._forward_subset(model, ids[l_idx], floats[l_idx], legal[l_idx], amp)
+                        l_leg_m = legal_m[l_idx]
+                        l_bad = torch.isnan(l_logits).any(-1) | ~torch.isfinite(l_logits).any(-1) | ~torch.isfinite(l_value).all(-1)
+                        l_logits = torch.where(l_bad[:, None], torch.where(l_leg_m, 0.0, float("-inf")), l_logits)
+                        l_value = torch.where(l_bad[:, None], torch.zeros_like(l_value), l_value)
+                        self.bad_rows = self.bad_rows + (l_bad & valid[l_idx]).sum()
+                        logits.index_copy_(0, l_idx, l_logits)
+                        value.index_copy_(0, l_idx, l_value)
+                        if self.use_critic and l_feat is not None:
+                            feat.index_copy_(0, l_idx, l_feat)
+
+                    if self.pool_player is not None:
+                        fs_cpu = self.pool_side_cpu[r0:r1]
                         fs = self.pool_side[r0:r1]
-                        pl, _ = self.act_fn(self.pool_model, ids, floats, legal, amp)
+                        reset_p = fs & first
+                        self.pool_h[r0:r1] = torch.where(reset_p[:, None], torch.zeros_like(self.pool_h[r0:r1]), self.pool_h[r0:r1])
+                        p_rows_cpu = torch.nonzero(fs_cpu & raw_i["valid"].bool()).reshape(-1)
+                        if p_rows_cpu.numel() > 0:
+                            p_rows = p_rows_cpu.to(self.device, non_blocking=True)
+                            if self.device.type == "cpu":
+                                ev_sub = raw_i["events"][p_rows_cpu].clone()
+                                nev_sub = raw_i["n_events"][p_rows_cpu].clone()
+                            else:
+                                ev_sub = raw_i["events"][p_rows_cpu].to(self.device, non_blocking=True)
+                                nev_sub = raw_i["n_events"][p_rows_cpu].to(self.device, non_blocking=True)
+                            ev_sub, nev_sub = trim_events(ev_sub, nev_sub)
+                            o_sub = {
+                                "ids": ids[p_rows], "floats": floats[p_rows], "legal": legal[p_rows],
+                                "events": ev_sub, "n_events": nev_sub,
+                            }
+                            local_idx = torch.arange(p_rows.numel(), device=self.device)
+                            g_rows = p_rows + r0
+                            pl_sub, hn_sub = self.pool_player(o_sub, local_idx, self.pool_h[g_rows], amp)
+                            self.pool_h[g_rows] = hn_sub
+                            pl_sub = pl_sub.float()
+                            temp_p = getattr(self.pool_player, "temperature", None)
+                            if temp_p is not None:
+                                if temp_p <= 0:
+                                    am = pl_sub.argmax(-1, keepdim=True)
+                                    pl_sub = torch.full_like(pl_sub, float("-inf")).scatter_(-1, am, 0.0)
+                                else:
+                                    pl_sub = pl_sub / temp_p
+                            leg_sub = legal_m[p_rows]
+                            bad_p = torch.isnan(pl_sub).any(-1) | ~torch.isfinite(pl_sub).any(-1)
+                            pl_sub = torch.where(bad_p[:, None], torch.where(leg_sub, 0.0, float("-inf")), pl_sub)
+                            logits[p_rows] = pl_sub
+                    else:
+                        # Stateless LoxiasModel pool opponent: run ONLY on static p_idx with policy_only=True
+                        pl, _ = self.act_pol_fn(self.pool_model, ids[p_idx], floats[p_idx], legal[p_idx], amp)
                         pl = pl.float()
+                        p_leg_m = legal_m[p_idx]
                         bad_p = torch.isnan(pl).any(-1) | ~torch.isfinite(pl).any(-1)
-                        pl = torch.where(bad_p[:, None], torch.where(legal_m, 0.0, float("-inf")), pl)
-                        logits = torch.where(fs[:, None], pl, logits)
+                        pl = torch.where(bad_p[:, None], torch.where(p_leg_m, 0.0, float("-inf")), pl)
+                        logits.index_copy_(0, p_idx, pl)
+                else:
+                    logits, value, feat = self._forward_subset(model, ids, floats, legal, amp)
+                    bad = torch.isnan(logits).any(-1) | ~torch.isfinite(logits).any(-1) | ~torch.isfinite(value).all(-1)
+                    logits = torch.where(bad[:, None], torch.where(legal_m, 0.0, float("-inf")), logits)
+                    value = torch.where(bad[:, None], torch.zeros_like(value), value)
+                    self.bad_rows = self.bad_rows + (bad & valid).sum()
 
                 logp = torch.log_softmax(logits, -1)
                 action = torch.multinomial(logp.exp(), 1, generator=generator).squeeze(-1)
-                act_host = action.to(torch.uint8).cpu()
-                opp_cls = oppact_classes(ids, valid, action, self.n_moves, self.n_species)
                 probs_f = torch.softmax(value, -1)
-                probs = probs_f.half()
-                train_valid = valid if self.pool_side is None else (valid & ~self.pool_side[r0:r1])
 
-                # v6.5 Item 4: Mutual-agreement early resignation (pure self-play games only; 10% calibration held out)
+                # Fuse action + early-resignation agreement into ONE GPU->CPU sync per lane-turn
                 resign_host = None
                 if thr > 0.0:
                     p1_w = probs_f[0::2, 0]
                     p2_w = probs_f[1::2, 0]
                     p1_wins = (p2_w < thr) & (p1_w > 1.0 - thr)
                     p2_wins = (p1_w < thr) & (p2_w > 1.0 - thr)
-                    agree_host = (p1_wins.to(torch.int8) - p2_wins.to(torch.int8)).cpu()
+                    agree_u8 = p1_wins.to(torch.uint8) + (p2_wins.to(torch.uint8) << 1)  # 0=none, 1=+1, 2=-1
+                    host_pack = torch.cat([action.to(torch.uint8), agree_u8]).cpu()
+                    act_host = host_pack[:R_lane]
+                    agree_code = host_pack[R_lane:]
+                    agree_host = torch.where(agree_code == 1, torch.ones_like(agree_code, dtype=torch.int8),
+                                             torch.where(agree_code == 2, -torch.ones_like(agree_code, dtype=torch.int8),
+                                                         torch.zeros_like(agree_code, dtype=torch.int8)))
                     raw_val_b = raw_i["valid"].bool()
                     raw_fst_b = raw_i["first"].bool()
                     both_valid = raw_val_b[0::2] & raw_val_b[1::2]
@@ -431,6 +564,23 @@ class StatelessCollectorV65:
                         run_resigned += n_res
                     else:
                         resign_host = None
+                else:
+                    act_host = action.to(torch.uint8).cpu()
+
+                # Dynamic skip_events: skip protocol serialization/decoding whenever no recurrent opponent will read the next obs
+                want_skip = (self.pool_player is None) and (not self.has_recurrent_pool or t + 1 < self.turns)
+                if want_skip != self._lane_skip[i]:
+                    env.set_skip_events(want_skip)
+                    self._lane_skip[i] = want_skip
+
+                # Launch CPU env.step() immediately while remaining GPU buffer writes run asynchronously
+                pre_fn = (lambda e=env, m=self.ovo_per_lane, nb=self.eg_rescore: e.rescore_1v1(m, nb)) if self.ovo_per_lane > 0 else None
+                self._workers[i].submit(act_host, resign=resign_host, pre=pre_fn)
+                pending[i] = True
+
+                opp_cls = oppact_classes(ids, valid, action, self.n_moves, self.n_species)
+                probs = probs_f.half()
+                train_valid = valid if self.pool_side is None else (valid & ~self.pool_side[r0:r1])
 
                 b["oppact"][t, r0:r1] = opp_cls.to(torch.int16)
                 b["ids"][t, r0:r1] = ids
@@ -443,8 +593,6 @@ class StatelessCollectorV65:
                 b["logp"][t, r0:r1] = logp.clamp_min(NEG).half()
                 b["probs"][t, r0:r1] = probs
                 if self.collect_priv:
-                    pid = raw_i["priv_ids"].clone() if self.device.type == "cpu" else raw_i["priv_ids"].to(self.device, non_blocking=True)
-                    pfl = raw_i["priv_floats"].clone() if self.device.type == "cpu" else raw_i["priv_floats"].to(self.device, non_blocking=True)
                     b["priv_ids"][t, r0:r1] = pid
                     b["priv_floats"][t, r0:r1] = pfl.half()
                 if self.use_critic and critic is not None:
@@ -452,12 +600,11 @@ class StatelessCollectorV65:
                     cl = critic(feat, pid, pfl.float(), opp_cls).float()
                     b["cprobs"][t, r0:r1] = torch.softmax(torch.nan_to_num(cl, nan=0.0), -1).half()
 
-                pre_fn = (lambda e=env, m=self.ovo_per_lane, nb=self.eg_rescore: e.rescore_1v1(m, nb)) if self.ovo_per_lane > 0 else None
-                pending[i] = _StepperV65(env, act_host, resign=resign_host, pre=pre_fn)
-
         for i in range(len(self.envs)):
-            res = pending[i].wait()
-            self._process_finished(self.turns - 1, i, res, cal_counts)
+            if pending[i]:
+                res = self._workers[i].wait()
+                pending[i] = False
+                self._process_finished(self.turns - 1, i, res, cal_counts)
         b["ended"].copy_(self._ended)
         b["outcome"].copy_(self._outcome)
         b["resigned"].copy_(self._resigned)
@@ -564,6 +711,7 @@ def flat_ppo_step_v65(
     policy_weight: torch.Tensor, value_weight: float, value_all: bool,
     oppact_weight: float, katago_weight: float, belief_weight: float,
     ref_kl_weight: torch.Tensor, belief_mix: torch.Tensor,
+    use_bel_mix: bool = True,
 ):
     """Single compiled flat-batch PPO/SPO + public value + oppact + KataGo + belin + Anchor/MMD KL step.
     All dynamic per-iter scalars (magnet, policy_weight, ref_kl_weight, belief_mix) are 0-D tensors so
@@ -574,17 +722,34 @@ def flat_ppo_step_v65(
     use_belin = model.cfg.belief_input
     need_feat = use_opp or use_kt or use_bel
     bel_sp = bel_mv = bel_slot = None
-    if use_bel or use_belin:
+    if use_bel or (use_belin and use_bel_mix):
         bel_sp, bel_mv, bel_slot = belief_targets(ids, priv_ids, priv_floats, model.cfg.n_species, model.cfg.n_moves)
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        fl_in = floats.bfloat16() if amp else floats.float()
         if use_belin:
             out = model(
-                ids, floats.float(), legal_u8,
+                ids, fl_in, legal_u8,
                 features=need_feat, return_belief=True,
-                belief_true=(bel_sp, bel_mv), belief_mix=belief_mix,
+                belief_true=(bel_sp, bel_mv) if use_bel_mix else None,
+                belief_mix=belief_mix,
             )
         else:
-            out = model(ids, floats.float(), legal_u8, features=need_feat)
+            out = model(ids, fl_in, legal_u8, features=need_feat)
+        opp_logits = bel_sp_logits = bel_mv_logits = None
+        kt_out = None
+        if need_feat:
+            x = out[2]
+            if use_opp:
+                opp_logits = model.oppact(x[:, 0])
+            if use_kt:
+                kt_out = katago_step_loss(model, x, {
+                    "kt_own": kt_own, "kt_own_m": kt_own_m,
+                    "kt_opp": kt_opp, "kt_opp_m": kt_opp_m,
+                    "kt_margin": kt_margin, "kt_ok": kt_ok,
+                })
+            if use_bel:
+                bel_sp_logits = model.belief_species(x[:, model.VAL_IDX])
+                bel_mv_logits = model.belief_moves(x[:, model.OPP_SLICE])
     logits, value = out[0].float(), out[1].float()
     legal = legal_u8 > 0
     logp = torch.log_softmax(logits.masked_fill(~legal, NEG), -1)
@@ -619,27 +784,20 @@ def flat_ppo_step_v65(
     kt_val = torch.zeros((), device=ids.device)
     bel_val = torch.zeros((), device=ids.device)
     if need_feat:
-        x = out[2].float()
         mid_belief = out[3] if use_belin else None
         if use_opp:
             none_cls = model.cfg.n_oppact - 1
             lab = oppact.long()
             ok = (lab < none_cls).float()
-            ce = F.cross_entropy(model.oppact(x[:, 0]).float(), lab, reduction="none")
+            ce = F.cross_entropy(opp_logits.float(), lab, reduction="none")
             opp_val = (ce * ok).sum() / ok.sum().clamp_min(1.0)
             loss = loss + oppact_weight * opp_val
         if use_kt:
-            ks, kn = katago_step_loss(model, x, {
-                "kt_own": kt_own, "kt_own_m": kt_own_m,
-                "kt_opp": kt_opp, "kt_opp_m": kt_opp_m,
-                "kt_margin": kt_margin, "kt_ok": kt_ok,
-            })
+            ks, kn = kt_out
             kt_val = ks / kn.clamp_min(1.0)
             loss = loss + katago_weight * kt_val
         if use_bel:
-            ls = model.belief_species(x[:, model.VAL_IDX]).float()
-            lm = model.belief_moves(x[:, model.OPP_SLICE]).float()
-            fin_bel = belief_loss_from_logits(ls, lm, bel_sp, bel_mv, bel_slot)
+            fin_bel = belief_loss_from_logits(bel_sp_logits.float(), bel_mv_logits.float(), bel_sp, bel_mv, bel_slot)
             if mid_belief is not None:
                 mid_bel = belief_loss_from_logits(mid_belief[0], mid_belief[1], bel_sp, bel_mv, bel_slot)
                 bel_val = 0.5 * mid_bel + 0.5 * fin_bel
@@ -659,6 +817,7 @@ def flat_aux_step_v65(
     kt_own, kt_own_m, kt_opp, kt_opp_m, kt_margin, kt_ok,
     amp: bool, value_weight: float, oppact_weight: float, katago_weight: float,
     belief_weight: float, clone_kl_weight: float, belief_mix: torch.Tensor,
+    use_bel_mix: bool = True,
 ):
     """Optional PPG-style auxiliary representation step with belin support."""
     use_opp = oppact_weight > 0 and hasattr(model, "oppact")
@@ -667,17 +826,34 @@ def flat_aux_step_v65(
     use_belin = model.cfg.belief_input
     need_feat = use_opp or use_kt or use_bel
     bel_sp = bel_mv = bel_slot = None
-    if use_bel or use_belin:
+    if use_bel or (use_belin and use_bel_mix):
         bel_sp, bel_mv, bel_slot = belief_targets(ids, priv_ids, priv_floats, model.cfg.n_species, model.cfg.n_moves)
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        fl_in = floats.bfloat16() if amp else floats.float()
         if use_belin:
             out = model(
-                ids, floats.float(), legal_u8,
+                ids, fl_in, legal_u8,
                 features=need_feat, return_belief=True,
-                belief_true=(bel_sp, bel_mv), belief_mix=belief_mix,
+                belief_true=(bel_sp, bel_mv) if use_bel_mix else None,
+                belief_mix=belief_mix,
             )
         else:
-            out = model(ids, floats.float(), legal_u8, features=need_feat)
+            out = model(ids, fl_in, legal_u8, features=need_feat)
+        opp_logits = bel_sp_logits = bel_mv_logits = None
+        kt_out = None
+        if need_feat:
+            x = out[2]
+            if use_opp:
+                opp_logits = model.oppact(x[:, 0])
+            if use_kt:
+                kt_out = katago_step_loss(model, x, {
+                    "kt_own": kt_own, "kt_own_m": kt_own_m,
+                    "kt_opp": kt_opp, "kt_opp_m": kt_opp_m,
+                    "kt_margin": kt_margin, "kt_ok": kt_ok,
+                })
+            if use_bel:
+                bel_sp_logits = model.belief_species(x[:, model.VAL_IDX])
+                bel_mv_logits = model.belief_moves(x[:, model.OPP_SLICE])
     logits, value = out[0].float(), out[1].float()
     legal = legal_u8 > 0
     sel = (~forced).float()
@@ -688,25 +864,18 @@ def flat_aux_step_v65(
     val_loss = -(tgt.float() * torch.log_softmax(value, -1)).sum(-1).mean()
     loss = value_weight * val_loss + clone_kl_weight * clone_term
     if need_feat:
-        x = out[2].float()
         mid_belief = out[3] if use_belin else None
         if use_opp:
             none_cls = model.cfg.n_oppact - 1
             lab = oppact.long()
             ok = (lab < none_cls).float()
-            ce = F.cross_entropy(model.oppact(x[:, 0]).float(), lab, reduction="none")
+            ce = F.cross_entropy(opp_logits.float(), lab, reduction="none")
             loss = loss + oppact_weight * ((ce * ok).sum() / ok.sum().clamp_min(1.0))
         if use_kt:
-            ks, kn = katago_step_loss(model, x, {
-                "kt_own": kt_own, "kt_own_m": kt_own_m,
-                "kt_opp": kt_opp, "kt_opp_m": kt_opp_m,
-                "kt_margin": kt_margin, "kt_ok": kt_ok,
-            })
+            ks, kn = kt_out
             loss = loss + katago_weight * (ks / kn.clamp_min(1.0))
         if use_bel:
-            ls = model.belief_species(x[:, model.VAL_IDX]).float()
-            lm = model.belief_moves(x[:, model.OPP_SLICE]).float()
-            fin_bel = belief_loss_from_logits(ls, lm, bel_sp, bel_mv, bel_slot)
+            fin_bel = belief_loss_from_logits(bel_sp_logits.float(), bel_mv_logits.float(), bel_sp, bel_mv, bel_slot)
             if mid_belief is not None:
                 mid_bel = belief_loss_from_logits(mid_belief[0], mid_belief[1], bel_sp, bel_mv, bel_slot)
                 loss = loss + belief_weight * (0.5 * mid_bel + 0.5 * fin_bel)
@@ -1001,15 +1170,17 @@ def main() -> None:
     step_fn = flat_ppo_step_v65
     aux_fn = flat_aux_step_v65
     act_fn = _act_forward
+    act_pol_fn = _act_policy_only
     act_feat_fn = _act_forward_feat
-    ref_fn = _act_forward
+    ref_logp_fn = _ref_logp_forward
     if use_compile:
         try:
             step_fn = torch.compile(flat_ppo_step_v65, dynamic=False)
             aux_fn = torch.compile(flat_aux_step_v65, dynamic=False)
             act_fn = torch.compile(_act_forward, dynamic=False)
+            act_pol_fn = torch.compile(_act_policy_only, dynamic=False)
             act_feat_fn = torch.compile(_act_forward_feat, dynamic=False)
-            ref_fn = torch.compile(_act_forward, dynamic=False)
+            ref_logp_fn = torch.compile(_ref_logp_forward, dynamic=False)
         except Exception as e:  # noqa: BLE001
             log(out, f"torch.compile unavailable ({type(e).__name__}): eager")
 
@@ -1021,7 +1192,7 @@ def main() -> None:
     pool_sz = envs[0].pool_sizes_multi()
     collector = StatelessCollectorV65(
         envs, device, args.turns, cfg,
-        act_fn=act_fn, act_feat_fn=act_feat_fn,
+        act_fn=act_fn, act_feat_fn=act_feat_fn, act_pol_fn=act_pol_fn,
         collect_priv=(cfg.belief_heads or cfg.belief_input or args.priv_critic),
         use_critic=args.priv_critic,
         double_buffer=args.overlap,
@@ -1034,6 +1205,7 @@ def main() -> None:
     pool, pool_model = None, None
     pool_switch_every = args.pool_switch_every or max(1, round(64 / max(args.turns, 1)))
     pool_entry, pool_iters_left = None, 0
+    has_recurrent_pool = False
     if args.pool_frac > 0:
         pool = V5OpponentPool(out, max_size=args.pool_size, seed=args.seed)
         if ck is not None and "pool" in ck:
@@ -1046,11 +1218,15 @@ def main() -> None:
             name, _, player_spec = spec.partition("=")
             if not player_spec:
                 name, player_spec = os.path.basename(spec.split(":", 1)[-1]), spec
-            pool.add_external(name, player_spec, evalmod.make_player(player_spec, device))
+            pl_ext = evalmod.make_player(player_spec, device)
+            if not isinstance(getattr(pl_ext, "model", None), LoxiasModel):
+                has_recurrent_pool = True
+            pool.add_external(name, player_spec, pl_ext)
         if ck is not None and "pool_ext" in ck:
             pool.load_ext_state_dict(ck["pool_ext"])
         pool_model = LoxiasModel(cfg).to(device).eval().requires_grad_(False)
         collector.set_pool(pool_model, args.pool_frac)
+    collector.has_recurrent_pool = has_recurrent_pool
 
     opponents = []
     chosen = [] if args.eval_opponent == ["none"] else (args.eval_opponent or [f"w10000=pv:{evalmod.REFERENCE}"])
@@ -1213,32 +1389,39 @@ def main() -> None:
             # Exclude resigned games from KataGo end-state ownership/margin targets while resetting backward scan cleanly
             kt = katago_targets(b["ids"], b["floats"], b["valid"], b["first"], b["ended"], b["outcome"], resigned=b["resigned"]) if (args.katago_weight > 0 and cfg.katago_heads) else None
 
-            # Flatten valid decisions once
+            # Flatten valid decisions once in shuffled ep=0 order (single nonzero sync + zero-copy contiguous microbatches)
             v = b["valid"]
-            n_dec = int(v.sum())
+            v_idx = torch.nonzero(v.reshape(-1), as_tuple=False).squeeze(1)
+            n_dec = int(v_idx.numel())
             if n_dec == 0:
                 continue
-            f_ids = b["ids"][v]
-            f_fl = b["floats"][v]
-            f_leg = b["legal"][v]
-            f_frc = b["forced"][v]
-            f_act = b["action"][v]
-            f_lp = b["logp"][v]
-            f_adv = adv[v]
-            f_tgt_v = tgt_v[v]
-            f_tgt_c = tgt_c[v]
-            f_keep = keep[v]
-            f_opp = b["oppact"][v]
+            perm0 = torch.randperm(n_dec, device=device)
+            v_idx = v_idx.index_select(0, perm0)
+
+            def _sel(t: torch.Tensor) -> torch.Tensor:
+                return t.reshape(-1, *t.shape[2:]).index_select(0, v_idx)
+
+            f_ids = _sel(b["ids"])
+            f_fl = _sel(b["floats"])
+            f_leg = _sel(b["legal"])
+            f_frc = _sel(b["forced"])
+            f_act = _sel(b["action"])
+            f_lp = _sel(b["logp"])
+            f_adv = _sel(adv)
+            f_tgt_v = _sel(tgt_v)
+            f_tgt_c = _sel(tgt_c)
+            f_keep = _sel(keep)
+            f_opp = _sel(b["oppact"])
             if collector.collect_priv:
-                f_pid = b["priv_ids"][v]
-                f_pfl = b["priv_floats"][v]
+                f_pid = _sel(b["priv_ids"])
+                f_pfl = _sel(b["priv_floats"])
             else:
                 f_pid = torch.zeros(n_dec, 36, dtype=torch.int16, device=device)
                 f_pfl = torch.zeros(n_dec, 18, dtype=torch.float16, device=device)
             if kt is not None:
-                f_ko, f_kom = kt["kt_own"][v], kt["kt_own_m"][v]
-                f_kp, f_kpm = kt["kt_opp"][v], kt["kt_opp_m"][v]
-                f_km, f_kok = kt["kt_margin"][v], kt["kt_ok"][v]
+                f_ko, f_kom = _sel(kt["kt_own"]), _sel(kt["kt_own_m"])
+                f_kp, f_kpm = _sel(kt["kt_opp"]), _sel(kt["kt_opp_m"])
+                f_km, f_kok = _sel(kt["kt_margin"]), _sel(kt["kt_ok"])
             else:
                 z = torch.zeros(n_dec, device=device)
                 f_ko = f_kom = f_kp = f_kpm = f_km = f_kok = z
@@ -1281,6 +1464,7 @@ def main() -> None:
             lr *= lr_mult_used * args.lr_scale
             set_optimizer_lr(opt, lr)
 
+            use_bel_mix_flag = cfg.belief_input and (args.belief_mix_start > 0.0 or args.belief_mix_end > 0.0)
             if args.belief_mix_iters > 0 and cfg.belief_input and args.belief_mix_start > args.belief_mix_end:
                 bm_prog = min(1.0, max(0.0, (it - 1) / args.belief_mix_iters))
                 bel_mix = args.belief_mix_start + (args.belief_mix_end - args.belief_mix_start) * bm_prog
@@ -1288,16 +1472,14 @@ def main() -> None:
                 bel_mix = args.belief_mix_end if cfg.belief_input else 0.0
 
             t1 = time.time()
-            perm0 = torch.randperm(n_dec, device=device)
             lp_cur_base = None
             if was_overlap and not warm:
                 model.eval()
                 lp_cur_base = f_lp.clone()
                 with torch.no_grad():
                     for m_idx in range(n_micro_used):
-                        ix = perm0[m_idx * bs:(m_idx + 1) * bs]
-                        lg_c, _ = ref_fn(model, f_ids[ix], f_fl[ix].float(), f_leg[ix], amp)
-                        lp_cur_base[ix] = torch.log_softmax(lg_c.float().masked_fill(f_leg[ix] == 0, NEG), -1).clamp_min(NEG).half()
+                        sl = slice(m_idx * bs, (m_idx + 1) * bs)
+                        lp_cur_base[sl] = ref_logp_fn(model, f_ids[sl], f_fl[sl], f_leg[sl], amp).half()
 
             model.train()
             zero = torch.zeros((), device=device)
@@ -1311,7 +1493,7 @@ def main() -> None:
             n_epochs = max(1, int(args.epochs))
 
             for ep in range(n_epochs):
-                perm = perm0 if ep == 0 else torch.randperm(n_dec, device=device)
+                perm = None if ep == 0 else torch.randperm(n_dec, device=device)
                 for s in range(n_steps_ep):
                     ran_steps += 1
                     opt.zero_grad(set_to_none=True)
@@ -1325,22 +1507,25 @@ def main() -> None:
                     for j in range(parts):
                         m_idx = s * args.accum + j
                         sl = slice(m_idx * bs, (m_idx + 1) * bs)
-                        ix = perm[sl]
-                        mb_lp_cur = lp_cur_base[ix] if lp_cur_base is not None else f_lp[ix]
+                        ix = sl if perm is None else perm[sl]
+                        mb_ids = f_ids[ix]
+                        mb_fl = f_fl[ix]
+                        mb_leg = f_leg[ix]
+                        mb_lp = f_lp[ix]
+                        mb_lp_cur = lp_cur_base[ix] if lp_cur_base is not None else mb_lp
                         if ref_net is not None and not warm:
                             with torch.no_grad():
-                                rl, _ = ref_fn(ref_net, f_ids[ix], f_fl[ix].float(), f_leg[ix], amp)
-                                ref_lp = torch.log_softmax(rl.float().masked_fill(f_leg[ix] == 0, NEG), -1).clamp_min(NEG)
+                                ref_lp = ref_logp_fn(ref_net, mb_ids, mb_fl, mb_leg, amp)
                         else:
                             ref_lp = mb_lp_cur.float()
                         loss_p, vce_p, clp_p, kl_p, ent_p, ref_p, opp_p, kt_p, bel_p = step_fn(
-                            model, f_ids[ix], f_fl[ix], f_leg[ix], f_act[ix], f_lp[ix], mb_lp_cur, f_adv[ix], f_tgt_v[ix],
+                            model, mb_ids, mb_fl, mb_leg, f_act[ix], mb_lp, mb_lp_cur, f_adv[ix], f_tgt_v[ix],
                             f_keep[ix], f_opp[ix], f_pid[ix], f_pfl[ix], ref_lp,
                             f_ko[ix], f_kom[ix], f_kp[ix], f_kpm[ix], f_km[ix], f_kok[ix],
                             amp, use_spo, args.clip, args.kl_behavior, t_magnet,
                             t_pol_w, args.value_weight, args.value_all,
                             args.oppact_weight, args.katago_weight, args.belief_weight,
-                            t_ref_kl, t_bel_mix,
+                            t_ref_kl, t_bel_mix, use_bel_mix_flag,
                         )
                         (loss_p / parts).backward()
                         step_loss = step_loss + loss_p.detach() / parts
@@ -1356,13 +1541,23 @@ def main() -> None:
                         for p in m_params:
                             if id(p) not in val_head_ids:
                                 p.grad = None
-                    gn = torch.nn.utils.clip_grad_norm_(m_params, args.grad_clip, foreach=True if fused else None)
+                    gn = torch.nn.utils.clip_grad_norm_(m_params, args.grad_clip, foreach=True if device.type == "cuda" else None)
                     bad = ~torch.isfinite(gn) | ~torch.isfinite(step_loss)
+                    check_es = (not warm) and args.kl_early_stop > 0 and (s + 1 < n_steps_ep or ep + 1 < n_epochs)
                     if fused:
                         found_inf.copy_(bad.float())
                         opt.step()
-                    elif not bool(bad):
-                        opt.step()
+                        st_kl_val = float(st_kl) if check_es else 0.0
+                    else:
+                        # Combine bad + st_kl into ONE GPU->CPU sync per gradient step
+                        if check_es:
+                            bad_f, st_kl_val = torch.stack([bad.float(), st_kl]).tolist()
+                            is_bad = bad_f > 0.5
+                        else:
+                            is_bad = bool(bad)
+                            st_kl_val = 0.0
+                        if not is_bad:
+                            opt.step()
                     with torch.no_grad():
                         torch._foreach_lerp_(e_params, m_params, 1.0 - args.ema)
                         n_e = state["ema_extra_steps"]
@@ -1380,20 +1575,18 @@ def main() -> None:
                     sums["kt"] = sums["kt"] + torch.where(ok, st_kt, zero)
                     sums["bel"] = sums["bel"] + torch.where(ok, st_bel, zero)
                     sums["skipped"] = sums["skipped"] + bad.float()
-                    if not warm and args.kl_early_stop > 0 and (s + 1 < n_steps_ep or ep + 1 < n_epochs):
-                        if float(st_kl) > args.kl_early_stop * args.target_kl:
-                            early_stopped = True
-                            break
+                    if check_es and st_kl_val > args.kl_early_stop * args.target_kl:
+                        early_stopped = True
+                        break
                 if early_stopped:
                     break
 
             # Measure post-policy KL for adaptive lr_mult
             with torch.no_grad():
                 ns = min(bs, used)
-                si = perm0[:ns]
-                lg_a, _ = ref_fn(model, f_ids[si], f_fl[si].float(), f_leg[si], amp)
+                si = slice(0, ns)
+                lp_a = ref_logp_fn(model, f_ids[si], f_fl[si], f_leg[si], amp)
                 leg_s = f_leg[si] > 0
-                lp_a = torch.log_softmax(lg_a.float().masked_fill(~leg_s, NEG), -1)
                 p_a = lp_a.exp().masked_fill(~leg_s, 0.0)
                 ref_s = lp_cur_base[si].float() if lp_cur_base is not None else f_lp[si].float()
                 kl_iter = float(((p_a * (lp_a - ref_s)).masked_fill(~leg_s, 0.0).sum(-1) * (~f_frc[si]).float()).sum()
@@ -1402,7 +1595,7 @@ def main() -> None:
             crit_ce = 0.0
             if priv_critic is not None:
                 crit_ce = train_priv_critic_epochs(
-                    priv_critic, critic_opt, b["feat"][v], f_pid, f_pfl, f_opp, f_tgt_c,
+                    priv_critic, critic_opt, _sel(b["feat"]), f_pid, f_pfl, f_opp, f_tgt_c,
                     cfg.n_oppact, epochs=args.critic_epochs, batch_size=min(4096, n_dec),
                     act_dropout=args.critic_act_dropout, grad_clip=1.0, gen=critic_gen,
                 )
@@ -1415,9 +1608,7 @@ def main() -> None:
                 with torch.no_grad():
                     for m_idx in range(n_micro_used):
                         sl = slice(m_idx * bs, (m_idx + 1) * bs)
-                        ix = perm0[sl]
-                        lg_p, _ = ref_fn(model, f_ids[ix], f_fl[ix].float(), f_leg[ix], amp)
-                        lp_post[sl] = torch.log_softmax(lg_p.float().masked_fill(f_leg[ix] == 0, NEG), -1).clamp_min(NEG).half()
+                        lp_post[sl] = ref_logp_fn(model, f_ids[sl], f_fl[sl], f_leg[sl], amp).half()
                 saved_ts = model.value_trunk_scale
                 try:
                     model.value_trunk_scale = 1.0
@@ -1434,18 +1625,17 @@ def main() -> None:
                         for j in range(parts):
                             m_idx = s * args.accum + j
                             sl = slice(m_idx * bs, (m_idx + 1) * bs)
-                            ix = perm0[sl]
                             al, av, ac = aux_fn(
-                                model, f_ids[ix], f_fl[ix], f_leg[ix], f_frc[ix], lp_post[sl], f_tgt_v[ix], f_opp[ix],
-                                f_pid[ix], f_pfl[ix], f_ko[ix], f_kom[ix], f_kp[ix], f_kpm[ix], f_km[ix], f_kok[ix],
+                                model, f_ids[sl], f_fl[sl], f_leg[sl], f_frc[sl], lp_post[sl], f_tgt_v[sl], f_opp[sl],
+                                f_pid[sl], f_pfl[sl], f_ko[sl], f_kom[sl], f_kp[sl], f_kpm[sl], f_km[sl], f_kok[sl],
                                 amp, args.value_weight, args.oppact_weight, args.katago_weight, args.belief_weight,
-                                args.aux_clone_kl, t_bel_mix,
+                                args.aux_clone_kl, t_bel_mix, use_bel_mix_flag,
                             )
                             (al / parts).backward()
                             sloss = sloss + al.detach() / parts
                             sv = sv + av / parts
                             sc = sc + ac / parts
-                        gn = torch.nn.utils.clip_grad_norm_(m_params, args.grad_clip, foreach=True if fused else None)
+                        gn = torch.nn.utils.clip_grad_norm_(m_params, args.grad_clip, foreach=True if device.type == "cuda" else None)
                         bad = ~torch.isfinite(gn) | ~torch.isfinite(sloss)
                         if fused:
                             found_inf.copy_(bad.float())

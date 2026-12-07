@@ -54,11 +54,18 @@ pub const Tables = struct {
     n_types: usize = 0,
     engine_type: [16]u8 = @splat(0), // engine Type -> type index
     chart: [32][32]f32 = @splat(@splat(1.0)), // [attacker][defender]
+    type_is_physical: [32]bool = @splat(false),
+    type_is_counterable: [32]bool = @splat(false),
     /// Sort keys: metamon's pokemon_name (letters and digits) and move_name (letters only, with its renames).
     species_key: [N_SPECIES_ENUM][16]u8 = undefined,
     species_key_len: [N_SPECIES_ENUM]usize = @splat(0),
+    species_rank: [N_SPECIES_ENUM]u16 = @splat(0),
     move_key: [N_MOVES_ENUM][20]u8 = undefined,
     move_key_len: [N_MOVES_ENUM]usize = @splat(0),
+    move_rank: [N_MOVES_ENUM]u16 = @splat(0),
+    move_hits: [N_MOVES_ENUM]i64 = @splat(1),
+    /// Precomputed max-DV level-100 generic stats per species (matching statsOf).
+    generic_stats: [N_SPECIES_ENUM]Stats = @splat(.{ .hp = 0, .atk = 0, .def = 0, .spe = 0, .spa = 0, .spd = 0 }),
     /// tables.normalize of the engine move's name, for the moves with special damage rules
     move_norm: [N_MOVES_ENUM][20]u8 = undefined,
     move_norm_len: [N_MOVES_ENUM]usize = @splat(0),
@@ -135,6 +142,50 @@ pub const Tables = struct {
             if (std.mem.startsWith(u8, key, "hiddenpower")) key = "hiddenpower" else if (std.mem.eql(u8, key, "vicegrip")) key = "visegrip" else if (std.mem.startsWith(u8, key, "return")) key = "return" else if (std.mem.startsWith(u8, key, "frustration")) key = "frustration";
             @memcpy(t.move_key[f.value][0..key.len], key);
             t.move_key_len[f.value] = key.len;
+            const mv_e: Move = @enumFromInt(f.value);
+            t.move_hits[f.value] = 1;
+            for (TWO_HITS) |x| if (x == mv_e) {
+                t.move_hits[f.value] = 2;
+            };
+            for (MULTI_HITS) |x| if (x == mv_e) {
+                t.move_hits[f.value] = 3;
+            };
+        }
+        // Precompute type physical/counterable flags
+        for (0..t.n_types) |ti| {
+            const tn = t.type_names[ti][0..t.type_lens[ti]];
+            for (PHYSICAL) |p| if (std.mem.eql(u8, tn, p)) {
+                t.type_is_physical[ti] = true;
+                break;
+            };
+            t.type_is_counterable[ti] = std.mem.eql(u8, tn, "normal") or std.mem.eql(u8, tn, "fighting");
+        }
+        // Precompute generic level-100 stats per species
+        for (0..N_SPECIES_ENUM) |si| {
+            if (t.has_base[si]) {
+                const b = t.base[si];
+                const spa = statOf(b[4], false);
+                t.generic_stats[si] = .{ .hp = statOf(b[0], true), .atk = statOf(b[1], false), .def = statOf(b[2], false), .spe = statOf(b[3], false), .spa = spa, .spd = spa };
+            }
+        }
+        // Precompute dense alphabetical ranks preserving exact string order (equal keys share rank)
+        for (0..N_SPECIES_ENUM) |a| {
+            const ka = t.species_key[a][0..t.species_key_len[a]];
+            var rank: u16 = 0;
+            for (0..N_SPECIES_ENUM) |b| {
+                const kb = t.species_key[b][0..t.species_key_len[b]];
+                if (std.mem.lessThan(u8, kb, ka)) rank += 1;
+            }
+            t.species_rank[a] = rank;
+        }
+        for (0..N_MOVES_ENUM) |a| {
+            const ka = t.move_key[a][0..t.move_key_len[a]];
+            var rank: u16 = 0;
+            for (0..N_MOVES_ENUM) |b| {
+                const kb = t.move_key[b][0..t.move_key_len[b]];
+                if (std.mem.lessThan(u8, kb, ka)) rank += 1;
+            }
+            t.move_rank[a] = rank;
         }
         return t;
     }
@@ -318,10 +369,9 @@ pub fn snapInto(out: *Snap, tables: *const Tables, battle: *const Battle, result
     const s = out;
     // legal options from the unswapped battle (snapshot.legalNames / duelName)
     {
-        var b = battle.*;
-        const n = if (side == 0) b.choices(.P1, result.p1, &s.choices) else b.choices(.P2, result.p2, &s.choices);
+        const n = if (side == 0) battle.choices(.P1, result.p1, &s.choices) else battle.choices(.P2, result.p2, &s.choices);
         s.n_legal = @intCast(n);
-        const me = battle.sides[side];
+        const me = &battle.sides[side];
         for (0..n) |i| {
             const c = s.choices[i];
             if (c.type == .Move and c.data > 0) {
@@ -331,22 +381,16 @@ pub fn snapInto(out: *Snap, tables: *const Tables, battle: *const Battle, result
             } else s.legal[i] = .{ .kind = .nomove };
         }
     }
-    var view = battle.*;
-    var kk = k;
-    s.acts = .{ last[0], last[1] };
-    if (side == 1) {
-        std.mem.swap(@TypeOf(view.sides[0]), &view.sides[0], &view.sides[1]);
-        kk = know.Knowledge{ .seen = .{ k.seen[1], k.seen[0] }, .moves = .{ k.moves[1], k.moves[0] }, .used = .{ k.used[1], k.used[0] } };
-        s.acts = .{ last[1], last[0] };
-    }
-    const own = view.sides[0];
-    const foe = view.sides[1];
+    const foe_idx = 1 - side;
+    s.acts = if (side == 0) .{ last[0], last[1] } else .{ last[1], last[0] };
+    const own = &battle.sides[side];
+    const foe = &battle.sides[foe_idx];
     const own_active = own.order[0] - 1;
     const foe_active = foe.order[0] - 1;
-    s.turn = view.turn;
+    s.turn = battle.turn;
     s.force_switch = own.pokemon[own_active].hp == 0;
     s.opp_force_switch = foe.pokemon[foe_active].hp == 0;
-    s.last_damage = view.last_damage;
+    s.last_damage = battle.last_damage;
     var order: [6]usize = undefined;
     order[0] = own_active;
     var n: usize = 1;
@@ -355,7 +399,7 @@ pub fn snapInto(out: *Snap, tables: *const Tables, battle: *const Battle, result
         n += 1;
     };
     for (order) |slot| {
-        const mon = own.pokemon[slot];
+        const mon = &own.pokemon[slot];
         if (mon.species == .None) continue;
         var m = OwnMon{ .species = mon.species, .hp = mon.hp, .maxhp = mon.stats.hp, .status = snapStatus(mon.status, mon.hp), .types = typeSet(tables, mon.types), .stats = .{ mon.stats.atk, mon.stats.def, mon.stats.spe, mon.stats.spc } };
         for (mon.moves) |mv| {
@@ -370,7 +414,7 @@ pub fn snapInto(out: *Snap, tables: *const Tables, battle: *const Battle, result
     s.active_stats = .{ own.active.stats.atk, own.active.stats.def, own.active.stats.spe, own.active.stats.spc };
     s.pv = publicVolatiles(own.active.volatiles);
     s.last_move = lastMove(own.last_used_move);
-    const foe_mon = foe.pokemon[foe_active];
+    const foe_mon = &foe.pokemon[foe_active];
     s.opp_species = foe_mon.species;
     s.opp_hp = publicHpPct(foe_mon.hp, foe_mon.stats.hp);
     s.opp_status = snapStatus(foe_mon.status, foe_mon.hp);
@@ -379,10 +423,10 @@ pub fn snapInto(out: *Snap, tables: *const Tables, battle: *const Battle, result
     for (0..7) |step| {
         // the seen reserves in slot order, then the active (knowledge.observerSnapshot)
         const slot = if (step < 6) step else foe_active;
-        if (step < 6 and (!kk.seen[1][slot] or slot == foe_active)) continue;
-        const mon = foe.pokemon[slot];
+        if (step < 6 and (!k.seen[foe_idx][slot] or slot == foe_active)) continue;
+        const mon = &foe.pokemon[slot];
         var e = OppEntry{ .species = mon.species, .hp_pct = publicHpPct(mon.hp, mon.stats.hp), .status = snapStatus(mon.status, mon.hp) };
-        for (kk.moves[1][slot], kk.used[1][slot]) |m, used| {
+        for (k.moves[foe_idx][slot], k.used[foe_idx][slot]) |m, used| {
             if (m == .None) continue;
             const mx = maxPp(m);
             e.moves[e.nmoves] = .{ .id = m, .pp = @max(0, mx - @as(i64, used)), .max_pp = mx };
@@ -758,10 +802,9 @@ const Stats = struct { hp: f64, atk: f64, def: f64, spe: f64, spa: f64, spd: f64
 
 /// features._own_stats / _opp_stats (no actual stats: the max-DV estimate either way)
 fn statsOf(tables: *const Tables, s: Species) ?Stats {
-    if (!tables.has_base[@intFromEnum(s)]) return null;
-    const b = tables.base[@intFromEnum(s)];
-    const spa = statOf(b[4], false);
-    return .{ .hp = statOf(b[0], true), .atk = statOf(b[1], false), .def = statOf(b[2], false), .spe = statOf(b[3], false), .spa = spa, .spd = spa };
+    const idx = @intFromEnum(s);
+    if (!tables.has_base[idx]) return null;
+    return tables.generic_stats[idx];
 }
 
 fn boosted(stat: f64, boost0: i64) f64 {
@@ -776,9 +819,8 @@ fn boostFeature(v: i64) f32 {
 
 const PHYSICAL = [_][]const u8{ "normal", "fighting", "poison", "ground", "flying", "bug", "rock", "ghost", "steel" };
 
-fn isPhysical(tables: *const Tables, t: u8) bool {
-    for (PHYSICAL) |p| if (std.mem.eql(u8, tables.typeName(t), p)) return true;
-    return false;
+inline fn isPhysical(tables: *const Tables, t: u8) bool {
+    return tables.type_is_physical[t];
 }
 
 /// features._damage_fraction
@@ -843,8 +885,7 @@ fn counterFraction(tables: *const Tables, user: usize, ex: *const Extras, own_hp
     const moved = ex.last_move[target];
     if (moved == .None or !tables.has_move[@intFromEnum(moved)]) return 0.0;
     const power = tables.move_power[@intFromEnum(moved)];
-    const tname = tables.typeName(tables.move_type[@intFromEnum(moved)]);
-    if (power <= 0 or !(std.mem.eql(u8, tname, "normal") or std.mem.eql(u8, tname, "fighting"))) return 0.0;
+    if (power <= 0 or !tables.type_is_counterable[tables.move_type[@intFromEnum(moved)]]) return 0.0;
     if (ex.counter_selected[target] and ex.cant[target] == null) return 0.0;
     const victim_hp = if (tables.has_base[@intFromEnum(d.species)]) statOf(tables.base[@intFromEnum(d.species)][0], true) else (if (d.player) own_hp else opp_hp);
     const target_hp = if (user == 0) opp_hp else own_hp;
@@ -867,8 +908,8 @@ fn moveDamage(tables: *const Tables, user: usize, attacker: *const UMon, defende
     }
 }
 
-fn lessSpecies(tables: *const Tables, a: Species, b: Species) bool {
-    return std.mem.lessThan(u8, tables.speciesKey(a), tables.speciesKey(b));
+inline fn lessSpecies(tables: *const Tables, a: Species, b: Species) bool {
+    return tables.species_rank[@intFromEnum(a)] < tables.species_rank[@intFromEnum(b)];
 }
 
 fn sortMoves(tables: *const Tables, u: *UMon) void {
@@ -876,7 +917,7 @@ fn sortMoves(tables: *const Tables, u: *UMon) void {
     var i: usize = 1;
     while (i < u.nmoves) : (i += 1) {
         var j = i;
-        while (j > 0 and std.mem.lessThan(u8, tables.moveKey(u.moves[j].id), tables.moveKey(u.moves[j - 1].id))) : (j -= 1) {
+        while (j > 0 and tables.move_rank[@intFromEnum(u.moves[j].id)] < tables.move_rank[@intFromEnum(u.moves[j - 1].id)]) : (j -= 1) {
             std.mem.swap(MoveSlot, &u.moves[j], &u.moves[j - 1]);
         }
     }
@@ -918,11 +959,11 @@ fn canonicalOwn(tables: *const Tables, own: *const UMon, party: []const UMon, ou
 }
 
 /// features.encode_observer
-fn encode(tables: *const Tables, snap: *const Snap, own_active_state: *const UMon, opp_active_state: *const UMon, party: []const UMon, revealed_in: []const UMon, last: *const LastTurn, turn: u32, ex: *const Extras, x: *rmodel.Input, ordered: *[6]UMon) !usize {
+fn encode(tables: *const Tables, snap: *const Snap, own_active_state: *const UMon, opp_active_state: *const UMon, party: []const UMon, revealed_in: []const UMon, last: *const LastTurn, turn: u32, ex: *const Extras, x: *rmodel.Input, ordered: *[6]UMon, revealed_sorted: *[6]UMon) !usize {
     const n_own = canonicalOwn(tables, own_active_state, party, ordered);
     var own_active = own_active_state.*;
     sortMoves(tables, &own_active);
-    var revealed: [6]UMon = undefined;
+    const revealed = revealed_sorted;
     @memcpy(revealed[0..revealed_in.len], revealed_in);
     for (revealed[0..revealed_in.len]) |*p| sortMoves(tables, p);
     sortBySpecies(tables, revealed[0..revealed_in.len]);
@@ -1033,13 +1074,13 @@ fn encode(tables: *const Tables, snap: *const Snap, own_active_state: *const UMo
 /// (negative without one). False for a wait state (no decision: the node is complete). Exactly Native.begin.
 pub fn observe(tables: *Tables, parent: ?*const Node, sent: Option, snap: *const Snap, out: *Node, slots: *[pkmn.CHOICES_SIZE]f32, input: *rmodel.Input) !bool {
     const nat = Native{ .model = undefined, .tables = tables };
-    return nat.begin(parent, sent, snap, out, slots, input, null);
+    return nat.begin(parent, sent, snap, out, slots, input, null, false);
 }
 
 /// (repo copy, self-play) observe, and at a decision also the damage matrix (damageMatrix): the same node and input.
 pub fn observeDamage(tables: *Tables, parent: ?*const Node, sent: Option, snap: *const Snap, out: *Node, slots: *[pkmn.CHOICES_SIZE]f32, input: *rmodel.Input, damage: *[DAMAGE_W]f32) !bool {
     const nat = Native{ .model = undefined, .tables = tables };
-    return nat.begin(parent, sent, snap, out, slots, input, damage);
+    return nat.begin(parent, sent, snap, out, slots, input, damage, false);
 }
 
 /// (repo copy, self-play) A Pokemon in a damage estimate: its max HP and its stats in battle.
@@ -1129,14 +1170,7 @@ pub fn gen1Damage(tables: *const Tables, a: Fighter, d: Fighter, m: Move) f64 {
         if (e > 0.0 and e < 1.0) damage = @divFloor(damage * 5, 10);
     }
     if (damage == 0) return 0.0;
-    var hits: i64 = 1;
-    for (TWO_HITS) |x| if (x == m) {
-        hits = 2;
-    };
-    for (MULTI_HITS) |x| if (x == m) {
-        hits = 3;
-    };
-    return @floatFromInt(damage * hits);
+    return @floatFromInt(damage * tables.move_hits[@intFromEnum(m)]);
 }
 
 /// The damage matrix's width: [own Pokemon i][revealed opponent j][8] (model orders: own as the input's own slots, the
@@ -1149,15 +1183,11 @@ pub const DAMAGE_W = 6 * 6 * 8;
 /// battle stats, exactly); opponents: generic stats (DVs 15, maximum stat experience) with the active's boosts, burn and
 /// paralysis. Reflect and Light Screen: the actives' (Gen 1 screens belong to the Pokemon). Counter only between the two
 /// actives (the board's estimate: it depends on the last damage dealt). Public information only.
-fn damageMatrix(tables: *const Tables, snap: *const Snap, ordered: []const UMon, revealed_in: []const UMon, opp_active: Species, ex: *const Extras, out: *[DAMAGE_W]f32) void {
+fn damageMatrix(tables: *const Tables, snap: *const Snap, ordered: []const UMon, revealed_sorted: []UMon, opp_active: Species, ex: *const Extras, out: *[DAMAGE_W]f32) void {
     @memset(out, 0);
-    var revealed: [6]UMon = undefined;
-    @memcpy(revealed[0..revealed_in.len], revealed_in);
-    for (revealed[0..revealed_in.len]) |*p| {
-        sortMoves(tables, p);
+    for (revealed_sorted) |*p| {
         if (p.types.len == 0 and p.species != .None) p.types = typeSet(tables, Species.get(p.species).types);
     }
-    sortBySpecies(tables, revealed[0..revealed_in.len]);
     var own: [6]Fighter = undefined;
     for (ordered, 0..) |*a, i| {
         const ts = a.true_stats orelse blk: {
@@ -1175,7 +1205,7 @@ fn damageMatrix(tables: *const Tables, snap: *const Snap, ordered: []const UMon,
             own[i].lightscreen = ex.effects[0].has(.lightscreen);
         }
     }
-    for (revealed[0..revealed_in.len], 0..) |*d, j| {
+    for (revealed_sorted, 0..) |*d, j| {
         if (!d.alive()) continue;
         const g = statsOf(tables, d.species) orelse continue;
         const is_active = d.species == opp_active;
@@ -1214,7 +1244,7 @@ pub const Native = struct {
     /// (recurrent_search_server.Server.step). `logits[i]` is legal option i's logit (UNMAPPED without a policy slot).
     pub fn step(self: *const Native, parent: ?*const Node, sent: Option, snap: *const Snap, out: *Node, logits: *[pkmn.CHOICES_SIZE]f32, input_out: ?*rmodel.Input) !void {
         var input: rmodel.Input = undefined;
-        if (!try self.begin(parent, sent, snap, out, logits, &input, null)) return;
+        if (!try self.begin(parent, sent, snap, out, logits, &input, null, true)) return;
         if (input_out) |io| io.* = input;
         var h2: [rmodel.D]f32 = undefined;
         var slot_logits: [rmodel.ACTIONS]f32 = undefined;
@@ -1230,7 +1260,7 @@ pub const Native = struct {
         const which = try allocator.alloc(usize, n);
         var m: usize = 0;
         for (0..n) |i| {
-            if (try self.begin(parents[i], sents[i], &outs[i].snap, outs[i], &logits[i], &inputs[m], null)) {
+            if (try self.begin(parents[i], sents[i], &outs[i].snap, outs[i], &logits[i], &inputs[m], null, true)) {
                 which[m] = i;
                 m += 1;
             }
@@ -1248,7 +1278,7 @@ pub const Native = struct {
 
     /// Everything of a step before the model: the child's memory and its model input. False for a wait state (then the node and
     /// its logits are complete).
-    fn begin(self: *const Native, parent: ?*const Node, sent: Option, snap: *const Snap, out: *Node, logits: *[pkmn.CHOICES_SIZE]f32, input: *rmodel.Input, damage: ?*[DAMAGE_W]f32) !bool {
+    fn begin(self: *const Native, parent: ?*const Node, sent: Option, snap: *const Snap, out: *Node, logits: *[pkmn.CHOICES_SIZE]f32, input: *rmodel.Input, damage: ?*[DAMAGE_W]f32, comptime track_stats: bool) !bool {
         // (out.snap is the snapshot: the caller writes it there; everything else of the node starts fresh)
         if (snap != &out.snap) out.snap = snap.*;
         out.game = .{};
@@ -1268,8 +1298,10 @@ pub const Native = struct {
         }
         const decision = try self.prepare(&out.game, snap, input, &out.own, &out.opp, logits, damage);
         out.decision = decision;
-        _ = positions.fetchAdd(1, .monotonic);
-        if (decision) _ = model_steps.fetchAdd(1, .monotonic);
+        if (track_stats) {
+            _ = positions.fetchAdd(1, .monotonic);
+            if (decision) _ = model_steps.fetchAdd(1, .monotonic);
+        }
         if (!decision) {
             out.win = if (parent) |p| p.win else 0.0;
             if (parent) |p| {
@@ -1381,8 +1413,9 @@ pub const Native = struct {
         ex.trapped[1] = trapProbability(g, snap, 0);
         g.decisions += 1;
         var ordered: [6]UMon = undefined;
-        const n_own = try encode(t, snap, &own, &opp, party[0..snap.n_party], revealed[0..snap.n_revealed], &g.last, g.decisions, &ex, x, &ordered);
-        if (damage) |dm| damageMatrix(t, snap, ordered[0..n_own], revealed[0..snap.n_revealed], opp.species, &ex, dm);
+        var revealed_sorted: [6]UMon = undefined;
+        const n_own = try encode(t, snap, &own, &opp, party[0..snap.n_party], revealed[0..snap.n_revealed], &g.last, g.decisions, &ex, x, &ordered, &revealed_sorted);
+        if (damage) |dm| damageMatrix(t, snap, ordered[0..n_own], revealed_sorted[0..snap.n_revealed], opp.species, &ex, dm);
         own_out.* = own;
         opp_out.* = opp;
         // legal_slots: each option's policy slot

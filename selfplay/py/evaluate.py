@@ -86,9 +86,13 @@ class SelfPlayPlayer:
     def __init__(self, model: SelfPlayModel):
         self.model = model
         self.d = model.cfg.d
+        self.stateless = getattr(model.cfg, "arch", None) == "loxias"
 
     def __call__(self, o: dict, rows: torch.Tensor, h: torch.Tensor, amp: bool):
         with torch.autocast(o["floats"].device.type, dtype=torch.bfloat16, enabled=amp):
+            if self.stateless:
+                logits, _ = self.model(o["ids"][rows], o["floats"][rows], o["legal"][rows], policy_only=True)
+                return logits.float(), h
             logits, _, h_new = self.model.step(o["ids"][rows], o["floats"][rows], o["events"][rows], o["n_events"][rows], o["legal"][rows], h)
         return logits.float(), h_new.float()
 
@@ -167,6 +171,10 @@ def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float 
     games = max(4, -(-games // 4) * 4)
     env = Env(games, threads or available_cpus(), seed, tables, teams, share_a=share_a, shares=shares, max_turns=max_turns, lib=lib)
     env.set_paired(True)
+    need_events = not (getattr(candidate, "stateless", False) and getattr(opponent, "stateless", False)
+                       and not hasattr(candidate, "attach") and not hasattr(opponent, "attach"))
+    if not need_events:
+        env.set_skip_events(True)
     t0 = time.time()
     try:
         obs = env.reset()
@@ -184,8 +192,9 @@ def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float 
         for p in (candidate, opponent):
             if hasattr(p, "attach"):
                 p.attach(env, R, device)
+        transfer_keys = tuple(obs.keys()) if need_events else ("valid", "first", "ids", "floats", "legal")
         while not bool(done.all()):
-            o = {k: v.to(device, non_blocking=True) for k, v in obs.items()}
+            o = {k: obs[k].to(device, non_blocking=True) for k in transfer_keys}
             valid = o["valid"].bool() & ~done[game_of]
             first = o["first"].bool()
             for p in (candidate, opponent):

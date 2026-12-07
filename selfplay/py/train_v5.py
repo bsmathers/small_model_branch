@@ -357,7 +357,14 @@ class V5OpponentPool(OpponentPool):
         idx = int(torch.multinomial(weights / weights.sum(), 1, generator=self.gen).item())
         e = all_entries[idx]
         if e.get("external"):
-            collector.set_pool_player(e["player"])
+            pl = e["player"]
+            mdl = getattr(pl, "model", None)
+            if mdl is not None and type(mdl) is type(target_model) and mdl.cfg == target_model.cfg:
+                collector.set_pool_player(None)
+                with torch.no_grad():
+                    torch._foreach_copy_(list(target_model.parameters()), list(mdl.parameters()))
+            else:
+                collector.set_pool_player(pl)
         else:
             collector.set_pool_player(None)
             p = e["path"]

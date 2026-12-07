@@ -61,7 +61,144 @@ pub const DAMAGE_W = rnative.DAMAGE_W;
 pub const EXTRA_W = 6 * 2 + 6 * 6 + 15;
 pub const FLOATS = BOARD_FLOATS + DAMAGE_W + EXTRA_W;
 
-fn extraFeatures(tables: *const rnative.Tables, battle: *const Battle, k: *const know.Knowledge, el: *const Elapsed, p: usize, x: *const rmodel.Input) [EXTRA_W]f32 {
+const N_SPECIES_ENUM = blk: {
+    var top: usize = 0;
+    for (@typeInfo(pkmn.gen1.Species).@"enum".fields) |f| top = @max(top, f.value);
+    break :blk top + 1;
+};
+
+/// Persistent worker pool avoiding per-step pthread_create/join overhead.
+const WorkerPool = struct {
+    const MAX_WORKERS = 63;
+    const WorkFn = *const fn (*anyopaque, usize) void;
+    const WorkerArg = struct { pool: *WorkerPool, id: usize };
+
+    threads: [MAX_WORKERS]?std.Thread = @splat(null),
+    n_workers: usize = 0,
+    work_fn: ?WorkFn = null,
+    ctx: *anyopaque = undefined,
+    active_total: usize = 1,
+
+    gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    remaining: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    sleeping: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    main_sleeping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    mutex: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    cond_work: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+    cond_done: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+    worker_args: [MAX_WORKERS]WorkerArg = undefined,
+
+    fn create(allocator: std.mem.Allocator, total_threads: usize) !*WorkerPool {
+        const pool = try allocator.create(WorkerPool);
+        pool.* = .{};
+        const want = if (total_threads > 1) @min(total_threads - 1, MAX_WORKERS) else 0;
+        var spawned: usize = 0;
+        for (0..want) |_| {
+            pool.worker_args[spawned] = .{ .pool = pool, .id = spawned + 1 };
+            if (std.Thread.spawn(.{}, workerMain, .{&pool.worker_args[spawned]})) |th| {
+                pool.threads[spawned] = th;
+                spawned += 1;
+            } else |_| {
+                break;
+            }
+        }
+        pool.n_workers = spawned;
+        return pool;
+    }
+
+    fn destroy(self: *WorkerPool, allocator: std.mem.Allocator) void {
+        if (self.n_workers > 0) {
+            _ = std.c.pthread_mutex_lock(&self.mutex);
+            self.stop.store(true, .seq_cst);
+            _ = self.gen.fetchAdd(1, .seq_cst);
+            _ = std.c.pthread_cond_broadcast(&self.cond_work);
+            _ = std.c.pthread_mutex_unlock(&self.mutex);
+            for (0..self.n_workers) |i| {
+                if (self.threads[i]) |th| th.join();
+            }
+        }
+        _ = std.c.pthread_cond_destroy(&self.cond_done);
+        _ = std.c.pthread_cond_destroy(&self.cond_work);
+        _ = std.c.pthread_mutex_destroy(&self.mutex);
+        allocator.destroy(self);
+    }
+
+    fn workerMain(arg: *const WorkerArg) void {
+        const self = arg.pool;
+        const id = arg.id;
+        var seen_gen: u32 = 0;
+        while (true) {
+            var g = self.gen.load(.acquire);
+            if (g == seen_gen) {
+                var spins: usize = 0;
+                while (g == seen_gen and spins < 2000) : (spins += 1) {
+                    std.atomic.spinLoopHint();
+                    g = self.gen.load(.acquire);
+                }
+            }
+            if (g == seen_gen) {
+                _ = std.c.pthread_mutex_lock(&self.mutex);
+                _ = self.sleeping.fetchAdd(1, .seq_cst);
+                while (self.gen.load(.seq_cst) == seen_gen and !self.stop.load(.seq_cst)) {
+                    _ = std.c.pthread_cond_wait(&self.cond_work, &self.mutex);
+                }
+                _ = self.sleeping.fetchSub(1, .seq_cst);
+                _ = std.c.pthread_mutex_unlock(&self.mutex);
+                g = self.gen.load(.acquire);
+            }
+            if (self.stop.load(.acquire)) return;
+            seen_gen = g;
+            if (id < self.active_total) {
+                self.work_fn.?(self.ctx, id);
+            }
+            if (self.remaining.fetchSub(1, .seq_cst) == 1) {
+                if (self.main_sleeping.load(.seq_cst)) {
+                    _ = std.c.pthread_mutex_lock(&self.mutex);
+                    _ = std.c.pthread_cond_signal(&self.cond_done);
+                    _ = std.c.pthread_mutex_unlock(&self.mutex);
+                }
+            }
+        }
+    }
+
+    fn dispatch(self: *WorkerPool, total: usize, work_fn: WorkFn, ctx: *anyopaque) void {
+        const used = @min(total, self.n_workers + 1);
+        if (used <= 1) {
+            work_fn(ctx, 0);
+            return;
+        }
+        self.work_fn = work_fn;
+        self.ctx = ctx;
+        self.active_total = used;
+        self.remaining.store(@intCast(self.n_workers), .seq_cst);
+        _ = self.gen.fetchAdd(1, .seq_cst);
+        if (self.sleeping.load(.seq_cst) > 0) {
+            _ = std.c.pthread_mutex_lock(&self.mutex);
+            _ = std.c.pthread_cond_broadcast(&self.cond_work);
+            _ = std.c.pthread_mutex_unlock(&self.mutex);
+        }
+        work_fn(ctx, 0);
+        if (self.remaining.load(.acquire) != 0) {
+            var spins: usize = 0;
+            while (self.remaining.load(.acquire) != 0 and spins < 4000) : (spins += 1) {
+                std.atomic.spinLoopHint();
+            }
+            if (self.remaining.load(.acquire) != 0) {
+                _ = std.c.pthread_mutex_lock(&self.mutex);
+                self.main_sleeping.store(true, .seq_cst);
+                while (self.remaining.load(.seq_cst) != 0) {
+                    _ = std.c.pthread_cond_wait(&self.cond_done, &self.mutex);
+                }
+                self.main_sleeping.store(false, .seq_cst);
+                _ = std.c.pthread_mutex_unlock(&self.mutex);
+            }
+        }
+    }
+};
+
+fn extraFeatures(env: *const Env, tables: *const rnative.Tables, battle: *const Battle, k: *const know.Knowledge, el: *const Elapsed, p: usize, x: *const rmodel.Input) [EXTRA_W]f32 {
     var out: [EXTRA_W]f32 = @splat(0);
     const q = 1 - p;
     const own_side = &battle.sides[p];
@@ -126,8 +263,11 @@ fn extraFeatures(tables: *const rnative.Tables, battle: *const Battle, k: *const
         const opp_act = &opp_side.pokemon[opp_side.order[0] - 1];
         const opp_sp = if (opp_side.active.species != .None) opp_side.active.species else opp_act.species;
         if (opp_sp != .None) {
-            const std_mon = pkmn.gen1.helpers.Pokemon.init(.{ .species = opp_sp, .moves = &.{.Splash}, .level = opp_act.level });
-            var spe = boostedStat(std_mon.stats.spe, opp_side.active.boosts.spe);
+            const base_spe = if (opp_act.level == 100)
+                env.std_spe[@intFromEnum(opp_sp)]
+            else
+                pkmn.gen1.helpers.Pokemon.init(.{ .species = opp_sp, .moves = &.{.Splash}, .level = opp_act.level }).stats.spe;
+            var spe = boostedStat(base_spe, opp_side.active.boosts.spe);
             if (pkmn.gen1.Status.is(opp_act.status, .PAR)) spe = @max(1, spe / 4);
             opp_spe = spe;
             out[55] = @as(f32, @floatFromInt(spe)) / 500.0;
@@ -316,7 +456,7 @@ fn movePriority(m: pkmn.gen1.Move) i8 {
 
 /// Publicly known `last_damage` (Gen 1 Counter memory) from player `p`'s perspective after `(c0, c1)`.
 /// Only inspects the single public bit `after.last_damage == 0` plus public HP/move observations.
-fn publicLastDamageFor(before: *const Battle, after: *const Battle, c0: pkmn.Choice, c1: pkmn.Choice, p: usize, previous: u16) u16 {
+fn publicLastDamageFor(env: *const Env, before: *const Battle, after: *const Battle, c0: pkmn.Choice, c1: pkmn.Choice, p: usize, previous: u16) u16 {
     if (after.last_damage == 0) return 0;
     const q = 1 - p;
     const own_b = before.sides[p];
@@ -348,7 +488,7 @@ fn publicLastDamageFor(before: *const Battle, after: *const Battle, c0: pkmn.Cho
         return 0;
     }
     if (foe_pct > 0 and own_drop == 0) {
-        const top = pkmn.gen1.helpers.Pokemon.init(.{ .species = foe_species, .moves = &.{.Splash} }).stats.hp;
+        const top = env.std_hp[@intFromEnum(foe_species)];
         return @intCast(@max(1, foe_pct * top / 100));
     }
     if (own_drop > 0 and foe_pct > 0) {
@@ -359,13 +499,13 @@ fn publicLastDamageFor(before: *const Battle, after: *const Battle, c0: pkmn.Cho
             own_second = p_own < p_foe;
         } else if (foe_b.order[0] != 0) {
             const fm = foe_b.pokemon[foe_b.order[0] - 1];
-            const std_spe = pkmn.gen1.helpers.Pokemon.init(.{ .species = fm.species, .moves = &.{.Splash} }).stats.spe;
+            const std_spe = env.std_spe[@intFromEnum(fm.species)];
             var foe_spe = boostedStat(std_spe, foe_b.active.boosts.spe);
             if (pkmn.gen1.Status.is(fm.status, .PAR)) foe_spe = @max(1, foe_spe / 4);
             own_second = own_b.active.stats.spe < foe_spe;
         }
         if (atk_foe and (!atk_own or !own_second)) return own_drop;
-        const top = pkmn.gen1.helpers.Pokemon.init(.{ .species = foe_species, .moves = &.{.Splash} }).stats.hp;
+        const top = env.std_hp[@intFromEnum(foe_species)];
         return @intCast(@max(1, foe_pct * top / 100));
     }
     return 0;
@@ -396,6 +536,13 @@ pub const Env = struct {
     snap_shards: []SnapShard = &.{},
     /// v6.5 rotating scan cursor for 1v1 exact rescoring
     rescore_cursor: usize = 0,
+    /// Persistent worker pool for zero-spawn parallel stepping/rescoring/branching/tree calls
+    worker_pool: *WorkerPool = undefined,
+    /// Precomputed standard level-100 max-DV HP and Speed per species
+    std_hp: [N_SPECIES_ENUM]u16 = @splat(0),
+    std_spe: [N_SPECIES_ENUM]u16 = @splat(0),
+    /// Optional stateless fast-path: skip protocol log serialization & event decoding (off by default)
+    skip_events: bool = false,
 };
 
 var last_error: [256:0]u8 = @splat(0);
@@ -481,6 +628,7 @@ fn createMulti(n_games: u32, threads: u32, seed: u64, tables_dir: []const u8, di
         cdf[k] = if (k + 1 == n_loaded) 1.0 else acc;
     }
     const used_threads = @max(1, @min(threads, n_games));
+    const wpool = try WorkerPool.create(allocator, @min(used_threads, 64));
     env.* = .{
         .allocator = allocator,
         .tables = try rnative.Tables.load(allocator, io, tables_dir),
@@ -492,7 +640,16 @@ fn createMulti(n_games: u32, threads: u32, seed: u64, tables_dir: []const u8, di
         .max_turns = max_turns,
         .pair_seed = seed ^ 0x9E3779B97F4A7C15,
         .starts = try allocator.alloc(u32, n_games),
+        .worker_pool = wpool,
     };
+    inline for (@typeInfo(pkmn.gen1.Species).@"enum".fields) |f| {
+        const sp: pkmn.gen1.Species = @enumFromInt(f.value);
+        if (sp != .None) {
+            const pm = pkmn.gen1.helpers.Pokemon.init(.{ .species = sp, .moves = &.{.Splash}, .level = 100 });
+            env.std_hp[f.value] = pm.stats.hp;
+            env.std_spe[f.value] = pm.stats.spe;
+        }
+    }
     @memset(env.starts, 0);
     {
         const n_species = @typeInfo(pkmn.gen1.Species).@"enum".fields.len;
@@ -529,6 +686,11 @@ pub export fn pkrl_set_paired(env: *Env, on: u32) void {
     env.paired = on != 0;
 }
 
+/// Skip battle protocol logging and event decoding (safe for stateless LoxiasModel with no recurrent opponent).
+pub export fn pkrl_set_skip_events(env: *Env, on: u32) void {
+    env.skip_events = on != 0;
+}
+
 /// Enable v6.5 mid/endgame scenario reservoir (0.0 disables). Allocates per-thread ring buffers lazily.
 pub export fn pkrl_set_scenario_frac(env: *Env, frac: f32) i32 {
     env.scenario_frac = std.math.clamp(frac, 0.0, 0.9);
@@ -544,6 +706,11 @@ pub export fn pkrl_set_scenario_frac(env: *Env, frac: f32) i32 {
 }
 
 pub export fn pkrl_destroy(env: *Env) void {
+    env.worker_pool.destroy(env.allocator);
+    if (env.by_species.len > 0) {
+        for (env.by_species) |list| env.allocator.free(list);
+        env.allocator.free(env.by_species);
+    }
     if (env.snap_shards.len > 0) env.allocator.free(env.snap_shards);
     if (env.tree.len > 0) env.allocator.free(env.tree);
     env.allocator.free(env.starts);
@@ -626,17 +793,19 @@ pub export fn pkrl_rescore_1v1(
     };
     const n_thr = @min(@min(env.threads, 8), n_pick);
     var rjobs: [8]RescoreJob = undefined;
-    var spawned: [8]?std.Thread = @splat(null);
     const seed_base = env.pair_seed ^ @as(u64, @intCast(env.stats.decisions));
     for (0..n_thr) |t| {
         const lo = n_pick * t / n_thr;
         const hi = n_pick * (t + 1) / n_thr;
         rjobs[t] = .{ .env = env, .picked = picked[lo..hi], .results = results[lo..hi], .budget = node_budget, .seed_base = seed_base };
     }
-    for (1..n_thr) |t| spawned[t] = std.Thread.spawn(.{}, RescoreJob.runJob, .{&rjobs[t]}) catch null;
-    for (1..n_thr) |t| if (spawned[t] == null) RescoreJob.runJob(&rjobs[t]);
-    RescoreJob.runJob(&rjobs[0]);
-    for (1..n_thr) |t| if (spawned[t]) |th| th.join();
+    const Dispatch = struct {
+        fn call(raw: *anyopaque, k: usize) void {
+            const arr: *[8]RescoreJob = @ptrCast(@alignCast(raw));
+            RescoreJob.runJob(&arr[k]);
+        }
+    };
+    env.worker_pool.dispatch(n_thr, Dispatch.call, @ptrCast(&rjobs));
 
     for (0..n_pick) |k| {
         const gi = picked[k];
@@ -657,13 +826,15 @@ fn run(env: *Env, actions: ?[*]const u8, resign: ?[*]const i8, bufs: *const Buff
     const n = env.games.len;
     const t = env.threads;
     var jobs: [64]Job = undefined;
-    const used = @min(t, jobs.len);
+    const used = @min(@min(t, jobs.len), env.worker_pool.n_workers + 1);
     for (0..used) |k| jobs[k] = .{ .env = env, .actions = actions, .resign = resign, .bufs = bufs, .lo = n * k / used, .hi = n * (k + 1) / used, .tid = k };
-    var spawned: [64]?std.Thread = @splat(null);
-    for (1..used) |k| spawned[k] = std.Thread.spawn(.{}, work, .{&jobs[k]}) catch null;
-    for (1..used) |k| if (spawned[k] == null) work(&jobs[k]); // (no thread: done here)
-    work(&jobs[0]);
-    for (1..used) |k| if (spawned[k]) |th| th.join();
+    const Dispatch = struct {
+        fn call(raw: *anyopaque, k: usize) void {
+            const arr: *[64]Job = @ptrCast(@alignCast(raw));
+            work(&arr[k]);
+        }
+    };
+    env.worker_pool.dispatch(used, Dispatch.call, @ptrCast(&jobs));
     var code: i32 = 0;
     for (jobs[0..used]) |*j| {
         inline for (@typeInfo(Stats).@"struct".fields) |f| @field(env.stats, f.name) += @field(j.stats, f.name);
@@ -733,17 +904,27 @@ fn stepGame(job: *Job, g: usize) !void {
         }
     }
     const before = game.battle;
-    var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
-    var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
-    const result = game.battle.update(c[0], c[1], &options) catch {
-        job.stats.engine_errors += 1;
-        try finish(job, game, g, 0, false);
-        return;
+    const result = if (env.skip_events) blk: {
+        var options = pkmn.battle.options(pkmn.protocol.NULL, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
+        break :blk game.battle.update(c[0], c[1], &options) catch {
+            job.stats.engine_errors += 1;
+            try finish(job, game, g, 0, false);
+            return;
+        };
+    } else blk: {
+        var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
+        var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
+        const r = game.battle.update(c[0], c[1], &options) catch {
+            job.stats.engine_errors += 1;
+            try finish(job, game, g, 0, false);
+            return;
+        };
+        readLog(job, game, writer.buffer[0..writer.pos]);
+        break :blk r;
     };
     game.result = result;
-    for (0..2) |side| game.public_damage[side] = publicLastDamageFor(&before, &game.battle, c[0], c[1], side, game.public_damage[side]);
+    for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
-    readLog(job, game, writer.buffer[0..writer.pos]);
     if (result.type != .None) {
         const outcome: i8 = switch (result.type) {
             .Win => 1,
@@ -836,14 +1017,23 @@ fn startGame(job: *Job, game: *Game, g: usize) !void {
     env.starts[g] +%= 1;
     game.battle = pkmn.gen1.helpers.Battle.init(r.int(u64), a, b);
     game.players = .{ .{}, .{} };
-    var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
-    var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
-    game.result = try game.battle.update(.{}, .{}, &options);
-    game.knowledge = know.initial(&game.battle);
-    game.elapsed = .{};
-    game.public_damage = .{ 0, 0 };
-    game.start_turn = 0;
-    readLog(job, game, writer.buffer[0..writer.pos]);
+    if (env.skip_events) {
+        var options = pkmn.battle.options(pkmn.protocol.NULL, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
+        game.result = try game.battle.update(.{}, .{}, &options);
+        game.knowledge = know.initial(&game.battle);
+        game.elapsed = .{};
+        game.public_damage = .{ 0, 0 };
+        game.start_turn = 0;
+    } else {
+        var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
+        var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
+        game.result = try game.battle.update(.{}, .{}, &options);
+        game.knowledge = know.initial(&game.battle);
+        game.elapsed = .{};
+        game.public_damage = .{ 0, 0 };
+        game.start_turn = 0;
+        readLog(job, game, writer.buffer[0..writer.pos]);
+    }
     try observeBoth(job, game, g, .{ .{}, .{} }, .{ .{}, .{} });
 }
 
@@ -890,9 +1080,8 @@ fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [
     var slot: u8 = 0;
     while (slot == pl.current or slot == pl.anchor) slot += 1;
     const node = &pl.nodes[slot];
-    var pub_battle = game.battle;
-    pub_battle.last_damage = game.public_damage[p];
-    rnative.snapInto(&node.snap, env.tables, &pub_battle, game.result, game.knowledge, p, last);
+    rnative.snapInto(&node.snap, env.tables, &game.battle, game.result, game.knowledge, p, last);
+    node.snap.last_damage = game.public_damage[p];
     const parent: ?*const rnative.Node = if (pl.current == NONE) null else &pl.nodes[pl.current];
     pl.parent = pl.current;
     pl.sent = sent[p];
@@ -927,13 +1116,18 @@ fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [
     bufs.forced[r] = @intFromBool(pl.forced);
     bufs.first[r] = @intFromBool(pl.first);
     pl.first = false;
-    const extra = extraFeatures(env.tables, &game.battle, &game.knowledge, &game.elapsed, p, &input);
+    const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, p, &input);
     flatten(&input, &damage, &extra, bufs.ids[r * IDS ..][0..IDS], bufs.floats[r * FLOATS ..][0..FLOATS]);
-    const ev = bufs.events[r * MAX_EVENTS * events.FIELDS ..][0 .. MAX_EVENTS * events.FIELDS];
-    @memset(ev, 0);
-    for (pl.pending[0..pl.n_pending], 0..) |row, k| @memcpy(ev[k * events.FIELDS ..][0..events.FIELDS], &row);
-    bufs.n_events[r] = @intCast(pl.n_pending);
-    pl.n_pending = 0;
+    if (env.skip_events) {
+        bufs.n_events[r] = 0;
+        pl.n_pending = 0;
+    } else {
+        const ev = bufs.events[r * MAX_EVENTS * events.FIELDS ..][0 .. MAX_EVENTS * events.FIELDS];
+        @memset(ev, 0);
+        for (pl.pending[0..pl.n_pending], 0..) |row, k| @memcpy(ev[k * events.FIELDS ..][0..events.FIELDS], &row);
+        bufs.n_events[r] = @intCast(pl.n_pending);
+        pl.n_pending = 0;
+    }
     writePrivate(env, game, p, bufs.priv_ids[r * PRIV_IDS ..][0..PRIV_IDS], bufs.priv_floats[r * PRIV_FLOATS ..][0..PRIV_FLOATS]);
     job.stats.decisions += 1;
 }
@@ -1342,9 +1536,8 @@ fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool) !bool {
     const pl = &game.players[q];
     if (!pl.row) return false;
     var node: rnative.Node = undefined;
-    var pub_battle = game.battle;
-    pub_battle.last_damage = game.public_damage[q];
-    rnative.snapInto(&node.snap, env.tables, &pub_battle, game.result, game.knowledge, q, pl.last);
+    rnative.snapInto(&node.snap, env.tables, &game.battle, game.result, game.knowledge, q, pl.last);
+    node.snap.last_damage = game.public_damage[q];
     const parent: ?*const rnative.Node = if (pl.parent == NONE) null else &pl.nodes[pl.parent];
     var slots: [pkmn.CHOICES_SIZE]f32 = undefined;
     var input: rmodel.Input = .{};
@@ -1374,7 +1567,7 @@ fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool) !bool {
         bufs.forced[i] = @intFromBool(pl.forced);
         bufs.first[i] = 0;
         bufs.n_events[i] = 0;
-        const extra = extraFeatures(env.tables, &game.battle, &game.knowledge, &game.elapsed, q, &input);
+        const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, q, &input);
         flatten(&input, &damage, &extra, bufs.ids[i * IDS ..][0..IDS], bufs.floats[i * FLOATS ..][0..FLOATS]);
     }
     return true;
@@ -1418,13 +1611,15 @@ pub export fn pkrl_branch_det(env: *Env, n: u32, games: [*]const u32, players: [
 fn branchAll(env: *Env, n: u32, games: [*]const u32, players: [*]const u8, own: [*]const u8, opp: [*]const u8, seeds: [*]const u64, det_seeds: ?[*]const u64, det_for: ?[*]const u8, observe: ?[*]const u8, bufs: *const Buffers) i32 {
     const t = @max(1, @min(env.threads, n));
     var jobs: [64]BranchJob = undefined;
-    const used = @min(t, jobs.len);
+    const used = @min(@min(t, jobs.len), env.worker_pool.n_workers + 1);
     for (0..used) |k| jobs[k] = .{ .job = .{ .env = env, .actions = null, .bufs = bufs, .lo = n * k / used, .hi = n * (k + 1) / used }, .games = games, .players = players, .own = own, .opp = opp, .seeds = seeds, .det_seeds = det_seeds, .det_for = det_for, .observe = observe };
-    var spawned: [64]?std.Thread = @splat(null);
-    for (1..used) |k| spawned[k] = std.Thread.spawn(.{}, branchWork, .{&jobs[k]}) catch null;
-    for (1..used) |k| if (spawned[k] == null) branchWork(&jobs[k]);
-    branchWork(&jobs[0]);
-    for (1..used) |k| if (spawned[k]) |th| th.join();
+    const Dispatch = struct {
+        fn call(raw: *anyopaque, k: usize) void {
+            const arr: *[64]BranchJob = @ptrCast(@alignCast(raw));
+            branchWork(&arr[k]);
+        }
+    };
+    env.worker_pool.dispatch(used, Dispatch.call, @ptrCast(&jobs));
     var code: i32 = 0;
     for (jobs[0..used]) |*j| if (j.job.err) |e| {
         fail("pkrl_branch: {s}", .{@errorName(e)});
@@ -1518,7 +1713,7 @@ fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8
         return;
     };
     game.result = result;
-    for (0..2) |side| game.public_damage[side] = publicLastDamageFor(&before, &game.battle, c[0], c[1], side, game.public_damage[side]);
+    for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
     readLog(job, &game, writer.buffer[0..writer.pos]);
     bufs.turn[i] = @intCast(@min(game.battle.turn, 65535));
@@ -1590,16 +1785,18 @@ pub export fn pkrl_tree_step(env: *Env, n: u32, parents: [*]const u32, children:
 fn treeAll(env: *Env, n: u32, proto: TreeJob, bufs: *const Buffers) i32 {
     const t = @max(1, @min(env.threads, n));
     var jobs: [64]TreeJob = undefined;
-    const used = @min(t, jobs.len);
+    const used = @min(@min(t, jobs.len), env.worker_pool.n_workers + 1);
     for (0..used) |k| {
         jobs[k] = proto;
         jobs[k].job = .{ .env = env, .actions = null, .bufs = bufs, .lo = n * k / used, .hi = n * (k + 1) / used };
     }
-    var spawned: [64]?std.Thread = @splat(null);
-    for (1..used) |k| spawned[k] = std.Thread.spawn(.{}, treeWork, .{&jobs[k]}) catch null;
-    for (1..used) |k| if (spawned[k] == null) treeWork(&jobs[k]);
-    treeWork(&jobs[0]);
-    for (1..used) |k| if (spawned[k]) |th| th.join();
+    const Dispatch = struct {
+        fn call(raw: *anyopaque, k: usize) void {
+            const arr: *[64]TreeJob = @ptrCast(@alignCast(raw));
+            treeWork(&arr[k]);
+        }
+    };
+    env.worker_pool.dispatch(used, Dispatch.call, @ptrCast(&jobs));
     var code: i32 = 0;
     for (jobs[0..used]) |*j| if (j.job.err) |e| {
         fail("pkrl_tree: {s}", .{@errorName(e)});
@@ -1684,7 +1881,7 @@ fn treeStep(tj: *TreeJob, i: usize) !void {
         return;
     };
     game.result = result;
-    for (0..2) |side| game.public_damage[side] = publicLastDamageFor(&before, &game.battle, c[0], c[1], side, game.public_damage[side]);
+    for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
     readLog(&tj.job, game, writer.buffer[0..writer.pos]);
     if (result.type != .None or game.battle.turn > env.max_turns) {
@@ -1831,8 +2028,8 @@ pub fn hiddenInfoCheck(env: *Env, g: usize, p: usize, r: std.Random, control: bo
     if (da != db or a.snap.n_legal != b.snap.n_legal) return false;
     if (!std.mem.eql(u8, std.mem.asBytes(&xa), std.mem.asBytes(&xb))) return false;
     if (!std.mem.eql(u8, std.mem.asBytes(&ma), std.mem.asBytes(&mb))) return false;
-    const ea = extraFeatures(env.tables, &game.battle, &k, &game.elapsed, p, &xa);
-    const eb = extraFeatures(env.tables, &altered, &k, &game.elapsed, p, &xb);
+    const ea = extraFeatures(env, env.tables, &game.battle, &k, &game.elapsed, p, &xa);
+    const eb = extraFeatures(env, env.tables, &altered, &k, &game.elapsed, p, &xb);
     if (!std.mem.eql(u8, std.mem.asBytes(&ea), std.mem.asBytes(&eb))) return false;
     return std.mem.eql(u8, std.mem.sliceAsBytes(sa[0..a.snap.n_legal]), std.mem.sliceAsBytes(sb[0..b.snap.n_legal]));
 }

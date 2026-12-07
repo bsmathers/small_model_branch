@@ -62,6 +62,7 @@ def _load(path: Path) -> ctypes.CDLL:
     lib.pkrl_pool_sizes.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32 * 2)]
     lib.pkrl_pool_sizes_multi.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32 * 4)]
     lib.pkrl_set_paired.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    lib.pkrl_set_skip_events.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     lib.pkrl_set_team_det.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     lib.pkrl_set_scenario_frac.argtypes = [ctypes.c_void_p, ctypes.c_float]
     lib.pkrl_set_scenario_frac.restype = ctypes.c_int32
@@ -146,17 +147,21 @@ class Env:
     def step(self, actions: torch.Tensor, resign: torch.Tensor | None = None) -> dict:
         """actions: [rows] uint8 (a policy slot per valid, unforced row), on any device.
         Optional resign: [n_games] int8 (+1 = P1 wins, -1 = P2 wins, 0 = continue)."""
+        act_ref = None
         if actions.device.type != "cpu" or actions.dtype != torch.uint8:
             self._actions.copy_(actions.to(torch.uint8), non_blocking=False)
             ptr = self._actions.data_ptr()
         else:
-            ptr = actions.contiguous().data_ptr()
+            act_ref = actions.contiguous()
+            ptr = act_ref.data_ptr()
+        res_ref = None
         if resign is not None:
             if resign.device.type != "cpu" or resign.dtype != torch.int8:
                 self._resign.copy_(resign.to(torch.int8), non_blocking=False)
                 rptr = self._resign.data_ptr()
             else:
-                rptr = resign.contiguous().data_ptr()
+                res_ref = resign.contiguous()
+                rptr = res_ref.data_ptr()
             code = self.lib.pkrl_step_resign(self.handle, ctypes.c_void_p(ptr), ctypes.c_void_p(rptr), ctypes.byref(self._bufs))
         else:
             code = self.lib.pkrl_step(self.handle, ctypes.c_void_p(ptr), ctypes.byref(self._bufs))
@@ -272,6 +277,10 @@ class Env:
         if on and self.n_games % 2:
             raise ValueError("paired games need an even number of games")
         self.lib.pkrl_set_paired(self.handle, 1 if on else 0)
+
+    def set_skip_events(self, on: bool = True) -> None:
+        """Skip battle protocol logging and event decoding (for stateless LoxiasModel without recurrent opponents)."""
+        self.lib.pkrl_set_skip_events(self.handle, 1 if on else 0)
 
     def damage(self, specs: torch.Tensor) -> torch.Tensor:
         """The damage formula of the damage matrix (env.zig pkrl_damage, for tests): specs [n, 24] int32 -> HP points [n]."""
