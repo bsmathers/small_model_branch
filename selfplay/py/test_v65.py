@@ -202,12 +202,40 @@ def test_4_early_resignation_and_calibration() -> None:
     assert run_res > 0, "expected non-cal self-play games to resign"
     assert bool((b["outcome"][b["resigned"]] == 1).all()), "resigned outcome mismatch"
     assert bool(b["ended"][b["resigned"]].all()), "resigned game not marked ended"
-    # Verify KataGo excludes resigned endings cleanly
-    ended_kt = b["ended"] & ~b["resigned"]
-    kt = katago_targets(b["ids"], b["floats"], b["valid"], b["first"], ended_kt, b["outcome"])
+    # Verify KataGo excludes resigned endings AND never leaks natural Game 2 targets back across a resigned Game 1
+    kt = katago_targets(b["ids"], b["floats"], b["valid"], b["first"], b["ended"], b["outcome"], resigned=b["resigned"])
     assert not bool((kt["kt_ok"] & b["resigned"].repeat_interleave(2, dim=1)).any())
+    # Explicit synthetic cross-game test: Game 1 resigns at t=2, Game 2 starts at t=3 and ends naturally at t=5
+    ids_syn = torch.zeros((6, 2, 78), dtype=torch.int16)
+    ids_syn[:, :, 0:6] = 1
+    ids_syn[:, :, 36:42] = 2
+    fl_syn = torch.zeros((6, 2, 526), dtype=torch.float16)
+    val_syn = torch.ones((6, 2), dtype=torch.bool)
+    first_syn = torch.zeros((6, 2), dtype=torch.bool)
+    first_syn[0] = True
+    first_syn[3] = True
+    end_syn = torch.zeros((6, 1), dtype=torch.bool)
+    end_syn[2, 0] = True
+    end_syn[5, 0] = True
+    res_syn = torch.zeros((6, 1), dtype=torch.bool)
+    res_syn[2, 0] = True
+    out_syn = torch.tensor([[0], [0], [1], [0], [0], [1]], dtype=torch.int8)
+    kt_syn = katago_targets(ids_syn, fl_syn, val_syn, first_syn, end_syn, out_syn, resigned=res_syn)
+    assert not bool(kt_syn["kt_ok"][:3].any()), "katago_targets leaked Game 2 across early-resigned Game 1!"
+    assert bool(kt_syn["kt_ok"][3:].all()), "katago_targets missed natural Game 2!"
+    # Also verify non-contiguous CPU actions in Env.step do not crash/read garbage
+    nc_act = torch.zeros((envs[0].rows, 2), dtype=torch.uint8)[:, 0]
+    envs[0].step(nc_act)
     col.close()
-    print(f"  OK: resigned={run_res}, sp_ended={sp_end}, pool_resigned=0, cal_resigned=0, kt_excluded=OK", flush=True)
+    # Verify MuonAdamW routes role and log.pos to AdamW (use_muon=False), not Muon
+    from muon import _is_muon_param, split_muon_param_groups
+    from model import Config as SPConfig, SelfPlayModel
+    m_lox = LoxiasModel(cfg)
+    assert not _is_muon_param("role", m_lox.role), "LoxiasModel.role misrouted to Muon!"
+    assert split_muon_param_groups(m_lox, lr=1e-4)[-1]["use_muon"] is False
+    m_sp = SelfPlayModel(SPConfig(d=64, layers=2, ff=128, emb=16))
+    assert not _is_muon_param("role", m_sp.role) and not _is_muon_param("log.pos", m_sp.log.pos)
+    print(f"  OK: resigned={run_res}, sp_ended={sp_end}, pool_resigned=0, cal_resigned=0, kt_excluded=OK (no cross-game bleed, MuonAdamW role=AdamW)", flush=True)
 
 
 def test_5_wsd_and_swa() -> None:
@@ -336,6 +364,64 @@ def test_7_vram_budget() -> None:
           f"(headroom ~{headroom_gib:.2f} GiB on 15.47 GiB GPU)", flush=True)
 
 
+def test_8_perturb_shrink_and_v8_loop() -> None:
+    print("[8/8] Testing perturb_ckpt (v5 -> v6.5 upgrade + Shrink-and-Perturb) + train_v65 exploiter & heat->cool...", flush=True)
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        cfg_v5 = LoxiasConfig(d=64, layers=6, ff=128, emb=16, last_token=False, qk_norm=False, belief_heads=False, belief_input=False, softcap=0.0)
+        m_v5 = LoxiasModel(cfg_v5)
+        with torch.no_grad():
+            for p in m_v5.parameters():
+                p.mul_(2.0)
+        v5_path = tdp / "v5.pt"
+        torch.save({"cfg": asdict(cfg_v5), "model": m_v5.state_dict()}, v5_path)
+
+        pert_path = tdp / "perturbed.pt"
+        r = subprocess.run([
+            sys.executable, str(HERE / "perturb_ckpt.py"), str(v5_path), str(pert_path),
+            "--upgrade-v65", "--trunk-from", "3", "--keep-low", "0.90", "--keep-upper", "0.50",
+            "--keep-value", "0.35", "--keep-policy", "0.70", "--seed", "7",
+        ], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr + "\n" + r.stdout
+        p_ck = torch.load(pert_path, map_location="cpu", weights_only=False)
+        assert p_ck["cfg"]["last_token"] and p_ck["cfg"]["qk_norm"] and p_ck["cfg"]["belief_input"]
+        # Upper block norm should shrink significantly more than lower block norm
+        low_ratio = p_ck["model"]["blocks.0.ff1.weight"].norm() / m_v5.state_dict()["blocks.0.ff1.weight"].norm()
+        up_ratio = p_ck["model"]["blocks.4.ff1.weight"].norm() / m_v5.state_dict()["blocks.4.ff1.weight"].norm()
+        assert low_ratio > up_ratio + 0.2, f"unexpected shrink ratios: low={low_ratio:.3f}, up={up_ratio:.3f}"
+
+        # Exploiter run vs unperturbed v5 (1 iter)
+        exp_out = tdp / "exploiter"
+        r_exp = subprocess.run([
+            sys.executable, str(HERE / "train_v65.py"), str(exp_out), "--init", str(v5_path),
+            "--iterations", "1", "--games", "16", "--turns", "8", "--batch-size", "32", "--accum", "1",
+            "--value-warmup", "0", "--resign-thresh", "0.0", "--exploiter", "--pool-frac", "1.0", "--pool-every", "0",
+            "--pool-anchor", f"v5=sp:{v5_path}", "--eval-opponent", "none", "--eval-every", "0", "--save-every", "1",
+            "--compile", "off", "--device", "cpu", "--threads", "2",
+            "--teams-a", TEAMS_A, "--teams-b", TEAMS_B, "--teams-c", TEAMS_C, "--shares", "1,1,1",
+        ], capture_output=True, text=True)
+        assert r_exp.returncode == 0, r_exp.stdout + "\n" + r_exp.stderr
+        assert (exp_out / "ema_1.pt").exists()
+        ck_e = torch.load(exp_out / "latest.pt", map_location="cpu", weights_only=False)
+        assert len(ck_e["pool"]) == 0, "exploiter should not add self snapshots to pool"
+
+        # Main perturbed v8 run with Heat -> Cool + exploiter in pool
+        rl_out = tdp / "v8_rl"
+        r_rl = subprocess.run([
+            sys.executable, str(HERE / "train_v65.py"), str(rl_out), "--init", str(pert_path),
+            "--iterations", "2", "--games", "16", "--turns", "8", "--batch-size", "32", "--accum", "1",
+            "--value-warmup", "1", "--resign-thresh", "0.0", "--anchor-iters", "0",
+            "--heat-iters", "1", "--heat-mmd-kl", "0.002", "--heat-target-entropy", "0.40",
+            "--pool-frac", "0.4", "--pool-every", "0", "--pool-anchor", f"exp=sp:{exp_out / 'ema_1.pt'}",
+            "--eval-opponent", f"v5=sp:{v5_path}", "--eval-every", "2", "--eval-games", "4", "--save-every", "2",
+            "--compile", "off", "--device", "cpu", "--threads", "2",
+            "--teams-a", TEAMS_A, "--teams-b", TEAMS_B, "--teams-c", TEAMS_C, "--shares", "1,1,1",
+        ], capture_output=True, text=True)
+        assert r_rl.returncode == 0, r_rl.stdout + "\n" + r_rl.stderr
+        assert "heat_mmd(" in (rl_out / "log.txt").read_text() and "mmd(" in (rl_out / "log.txt").read_text()
+    print("  OK: perturb_ckpt + exploiter + heat->cool v8 loop passed!", flush=True)
+
+
 def main() -> None:
     t0 = time.time()
     test_1_three_way_teams()
@@ -345,7 +431,8 @@ def main() -> None:
     test_5_wsd_and_swa()
     test_6_e2e_cli_smoke()
     test_7_vram_budget()
-    print(f"\nALL 7 v6.5 TESTS PASSED in {time.time() - t0:.1f}s!", flush=True)
+    test_8_perturb_shrink_and_v8_loop()
+    print(f"\nALL 8 v6.5 TESTS PASSED in {time.time() - t0:.1f}s!", flush=True)
 
 
 if __name__ == "__main__":

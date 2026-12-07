@@ -81,7 +81,8 @@ def decisions(b: dict, feat: torch.Tensor, event_cap: int, include_hp: bool = Fa
     truncated: at most event_cap events), and at least one re-run did too. Their indices, ctx, x and xbar."""
     valid = b["valid"]
     nxt_ok = torch.zeros_like(valid)
-    nxt_ok[:-1] = valid[1:] & ~b["first"][1:].bool() & (b["n_events"][1:].long() <= event_cap)
+    no_trunc = ~b["ev_trunc"][1:].bool() if "ev_trunc" in b else (b["n_events"][1:].long() <= event_cap)
+    nxt_ok[:-1] = valid[1:] & ~b["first"][1:].bool() & no_trunc
     sel = valid & nxt_ok & (b["luck_nb"] > 0)
     t_i, r_i = torch.nonzero(sel, as_tuple=True)
     o_i = r_i ^ 1

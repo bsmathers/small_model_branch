@@ -192,6 +192,7 @@ class Collector:
             luck_dim = luckmod.N_OUT_HP if v.luck_hp else luckmod.N_OUT
             self.buf["luck_xbar"] = torch.zeros(T, R, luck_dim, dtype=torch.float16, device=dev)
             self.buf["luck_nb"] = torch.zeros(T, R, dtype=torch.uint8, device=dev)
+            self.buf["ev_trunc"] = torch.zeros(T, R, dtype=torch.bool, device=dev)
         if v.ref_kl > 0:  # (v4 R-NaD: frozen moving-reference policy log-probs, rolled forward with its own memory)
             self.buf["ref_logp"] = torch.zeros(T, R, e0.SLOTS, dtype=torch.float16, device=dev)
         self.ref_model = None
@@ -285,7 +286,8 @@ class Collector:
 
     def _forward(self, model, obs: dict, h: torch.Tensor, amp: bool):
         o = {k: (v.to(self.device, non_blocking=True) if self.device.type != "cpu" else v.clone()) for k, v in obs.items()}
-        self.truncated = self.truncated + (o["n_events"] > EVENT_CAP).sum()
+        self._last_ev_trunc = o["n_events"] > EVENT_CAP
+        self.truncated = self.truncated + self._last_ev_trunc.sum()
         o["events"], o["n_events"] = trim_events(o["events"], o["n_events"])
         valid = o["valid"].bool()
         first = o["first"].bool() & valid  # (a row's flags count only on a decision)
@@ -388,6 +390,8 @@ class Collector:
                 b["floats"][t, r0:r1] = o["floats"].half()
                 b["events"][t, r0:r1] = o["events"]
                 b["n_events"][t, r0:r1] = o["n_events"]
+                if "ev_trunc" in b:
+                    b["ev_trunc"][t, r0:r1] = self._last_ev_trunc
                 b["legal"][t, r0:r1] = o["legal"]
                 b["valid"][t, r0:r1] = train_valid
                 b["forced"][t, r0:r1] = o["forced"].bool()
@@ -667,14 +671,11 @@ def targets(b: dict, boot: dict, lam_adv: float, lam_val: float, probs_key: str 
     # non-first decision in the same game: bootstrap r from 1 - P_opp (win/loss swapped) so the KO signal is not dropped.
     has = boot["valid"] & ~boot["first"]
     bp = boot[probs_key].float()
-    if probs_key == "probs":
-        opp = torch.arange(R, device=dev) ^ 1
-        opp_has = boot.get("raw_valid", boot["valid"])[opp] & ~boot["first"][opp]
-        use_opp = ~has & opp_has
-        bp_eff = torch.where(use_opp[:, None], bp[opp][:, [1, 0, 2]], bp)
-        has_eff = has | use_opp
-    else:
-        bp_eff, has_eff = bp, has
+    opp = torch.arange(R, device=dev) ^ 1
+    opp_has = boot.get("raw_valid", boot["valid"])[opp] & ~boot["first"][opp]
+    use_opp = ~has & opp_has
+    bp_eff = torch.where(use_opp[:, None], bp[opp][:, [1, 0, 2]], bp)
+    has_eff = has | use_opp
     next_v = torch.where(has_eff, bp_eff[:, 0] - bp_eff[:, 1], torch.full((R,), float("nan"), device=dev))
     next_p = torch.where(has_eff[:, None], bp_eff, torch.full((R, 3), float("nan"), device=dev))
     next_g = next_p.clone()
@@ -1308,6 +1309,10 @@ def load_optimizer(opt, saved: dict, params: list) -> bool:
         return False
     for g_own, g_saved in zip(own["param_groups"], saved["param_groups"]):
         if bool(g_own.get("use_muon", False)) != bool(g_saved.get("use_muon", False)):
+            return False
+    for j in range(len(own["param_groups"]) - 1):
+        # Adding parameters to an earlier group shifts integer IDs of later groups in the flattened param list
+        if len(own["param_groups"][j]["params"]) != len(saved["param_groups"][j]["params"]):
             return False
     n_saved = sum(len(g["params"]) for g in saved["param_groups"])
     if n_saved > len(params):

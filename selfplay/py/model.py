@@ -402,6 +402,7 @@ def katago_targets(
     first: torch.Tensor,
     ended: torch.Tensor,
     outcome: torch.Tensor,
+    resigned: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Compute KataGo-style end-of-game ownership & margin auxiliary labels for finished decisive games in a rollout.
 
@@ -461,6 +462,10 @@ def katago_targets(
     cur_margin = torch.zeros(R, 2, dtype=torch.float32, device=dev)
 
     for t in range(T - 1, -1, -1):
+        if t + 1 < T:
+            # Never propagate terminal targets backward across a game boundary (e.g. early resignation -> next game)
+            reset_next = first[t + 1] | first[t + 1][opp_idx]
+            has_end = has_end & ~reset_next
         r_ended = ended[t][game]
         if bool(r_ended.any()):
             o = outcome[t][game].long()
@@ -469,6 +474,8 @@ def katago_targets(
             o_sp, o_hp = s_sp[opp_idx], s_hp[opp_idx]
             have_both = (s_sp[:, 0] > 0) & (o_sp[:, 0] > 0)
             good = (mine != 0) & have_both
+            if resigned is not None:
+                good = good & (~resigned[t][game])
             has_end = torch.where(r_ended, good, has_end)
             new_own_hp = torch.where((mine > 0)[:, None], s_hp, torch.zeros_like(s_hp))
             new_opp_hp = torch.where((mine < 0)[:, None], o_hp, torch.zeros_like(o_hp))

@@ -42,8 +42,8 @@ def _is_muon_param(name: str, p: torch.Tensor) -> bool:
     """Selects 2D hidden weight matrices suitable for Muon orthogonalization."""
     if not p.requires_grad or p.ndim != 2:
         return False
-    # Exclude embeddings
-    if any(tok in name for tok in ("species.", "moves.", "status.", "log.tables.", ".act.")):
+    # Exclude embeddings & learned token/position tables
+    if any(tok in name for tok in ("species.", "moves.", "status.", "log.tables.", ".act.")) or name in ("role", "log.pos") or name.endswith((".role", ".pos")):
         return False
     # Exclude final output projections (keep AdamW for calibrated logits / pointer / aux heads)
     if name in ("query.weight", "switch_key.weight", "move_key.2.weight"):
@@ -89,7 +89,7 @@ def split_muon_param_groups(
                 muon_qkv.append(p)
             else:
                 muon_std.append(p)
-        elif p.ndim >= 2 and not any(tok in name for tok in ("species.", "moves.", "status.", "log.tables.", ".act.")):
+        elif p.ndim >= 2 and not (any(tok in name for tok in ("species.", "moves.", "status.", "log.tables.", ".act.")) or name in ("role", "log.pos") or name.endswith((".role", ".pos"))):
             adam_decay.append(p)
         else:
             adam_nodecay.append(p)

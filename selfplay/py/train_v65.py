@@ -853,12 +853,16 @@ def main() -> None:
     ap.add_argument("--mmd-ema", type=float, default=0.9999)
     ap.add_argument("--magnet-scale", type=float, default=0.5)
     ap.add_argument("--target-entropy", type=float, default=0.35)
+    ap.add_argument("--heat-iters", type=int, default=0, help="initial exploration burst iters using heat MMD & entropy")
+    ap.add_argument("--heat-mmd-kl", type=float, default=0.002)
+    ap.add_argument("--heat-target-entropy", type=float, default=0.40)
     # PFSP league
     ap.add_argument("--pool-frac", type=float, default=0.40)
     ap.add_argument("--pool-size", type=int, default=24)
     ap.add_argument("--pool-every", type=int, default=100)
     ap.add_argument("--pool-switch-every", type=int, default=0)
     ap.add_argument("--pool-anchor", action="append", default=[])
+    ap.add_argument("--exploiter", action="store_true", help="only play external pool anchors (do not add self snapshots)")
     # EMA, eval, infra
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--ema-extra", default="0.9995,0.9999")
@@ -928,7 +932,7 @@ def main() -> None:
 
     ema = LoxiasModel(cfg).to(device).eval().requires_grad_(False)
     ema.load_state_dict(model.state_dict())
-    ema_decays = sorted({float(x) for x in args.ema_extra.split(",") if x.strip()} | ({args.mmd_ema} if args.mmd_kl > 0 else set()))
+    ema_decays = sorted({float(x) for x in args.ema_extra.split(",") if x.strip()} | ({args.mmd_ema} if (args.mmd_kl > 0 or (args.heat_iters > 0 and args.heat_mmd_kl > 0)) else set()))
     ema_extra = {}
     for d_ in ema_decays:
         m_ = LoxiasModel(cfg).to(device).eval().requires_grad_(False)
@@ -1034,7 +1038,7 @@ def main() -> None:
         pool = V5OpponentPool(out, max_size=args.pool_size, seed=args.seed)
         if ck is not None and "pool" in ck:
             pool.load_state_dict(ck["pool"])
-        if not pool.entries:
+        if not pool.entries and not args.exploiter:
             pool.add(state["iteration"], ema)
         for spec in args.pool_anchor:
             if not spec or spec == "none":
@@ -1206,9 +1210,8 @@ def main() -> None:
                 adv, eligible, args.adv_cap_quantile, args.filter_quantile, args.filter_min,
                 "rms", adv_norm=args.adv_norm, adv_z_clip=args.adv_z_clip, adv_target_rms=args.adv_target_rms,
             )
-            # Exclude resigned games from KataGo end-state ownership/margin targets so early resignation never biases HP/alive labels
-            ended_kt = b["ended"] & ~b["resigned"]
-            kt = katago_targets(b["ids"], b["floats"], b["valid"], b["first"], ended_kt, b["outcome"]) if (args.katago_weight > 0 and cfg.katago_heads) else None
+            # Exclude resigned games from KataGo end-state ownership/margin targets while resetting backward scan cleanly
+            kt = katago_targets(b["ids"], b["floats"], b["valid"], b["first"], b["ended"], b["outcome"], resigned=b["resigned"]) if (args.katago_weight > 0 and cfg.katago_heads) else None
 
             # Flatten valid decisions once
             v = b["valid"]
@@ -1241,15 +1244,18 @@ def main() -> None:
                 f_ko = f_kom = f_kp = f_kpm = f_km = f_kok = z
 
             # Two-phase anti-cycling anchor selection
+            in_heat = args.heat_iters > 0 and it <= args.heat_iters
+            cur_mmd_kl = args.heat_mmd_kl if in_heat else args.mmd_kl
+            cur_tgt_ent = args.heat_target_entropy if in_heat else args.target_entropy
             if anchor_model is not None and it <= args.anchor_iters:
                 frac_a = (it - 1) / max(args.anchor_iters, 1)
                 ref_kl_w = args.anchor_start + (args.anchor_end - args.anchor_start) * frac_a
                 ref_net = anchor_model
                 ref_tag = "anchor"
-            elif args.mmd_kl > 0 and mmd_model is not None:
-                ref_kl_w = args.mmd_kl
+            elif cur_mmd_kl > 0 and mmd_model is not None:
+                ref_kl_w = cur_mmd_kl
                 ref_net = mmd_model
-                ref_tag = "mmd"
+                ref_tag = "heat_mmd" if in_heat else "mmd"
             else:
                 ref_kl_w = 0.0
                 ref_net = None
@@ -1468,14 +1474,14 @@ def main() -> None:
                 elif (not in_cooldown) and kl_ctrl < 0.5 * args.target_kl:
                     # Freeze upward lr_mult growth during WSD cooldown so adaptive KL never fights LR decay
                     state["lr_mult"] = min(args.lr_mult_max, state["lr_mult"] * 1.5)
-                if args.target_entropy > 0:
+                if cur_tgt_ent > 0:
                     ent_i = sums["ent"] / steps
-                    if ent_i < 0.85 * args.target_entropy:
+                    if ent_i < 0.85 * cur_tgt_ent:
                         state["magnet_mult"] = min(20.0, state["magnet_mult"] * 1.15)
-                    elif ent_i > 1.15 * args.target_entropy:
+                    elif ent_i > 1.15 * cur_tgt_ent:
                         state["magnet_mult"] = max(0.05, state["magnet_mult"] / 1.15)
 
-            if pool is not None and args.pool_every > 0 and it % args.pool_every == 0:
+            if pool is not None and (not args.exploiter) and args.pool_every > 0 and it % args.pool_every == 0:
                 pool.add(it, ema)
 
             state["iteration"] = it

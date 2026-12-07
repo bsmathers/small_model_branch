@@ -1000,8 +1000,7 @@ def main() -> None:
                 adv, eligible, args.adv_cap_quantile, args.filter_quantile, args.filter_min,
                 "rms", adv_norm=args.adv_norm, adv_z_clip=args.adv_z_clip, adv_target_rms=args.adv_target_rms,
             )
-            ended_kt = b["ended"] & ~b["resigned"]
-            kt = katago_targets(b["ids"], b["floats"], b["valid"], b["first"], ended_kt, b["outcome"]) if (args.katago_weight > 0 and cfg.katago_heads) else None
+            kt = katago_targets(b["ids"], b["floats"], b["valid"], b["first"], b["ended"], b["outcome"], resigned=b["resigned"]) if (args.katago_weight > 0 and cfg.katago_heads) else None
 
             v = b["valid"]
             n_dec = int(v.sum())

@@ -67,12 +67,20 @@ pub const Solver = struct {
         const samples: u32 = if (depth == 1) 3 else 2;
         var options = pkmn.battle.options(pkmn.protocol.NULL, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
 
-        for (0..n1) |a| {
+        var aborted = false;
+        outer: for (0..n1) |a| {
             for (0..n2) |b| {
+                if (self.nodes >= self.budget) {
+                    aborted = true;
+                    break :outer;
+                }
                 var sum: f32 = 0;
                 var ran: u32 = 0;
                 for (0..samples) |s| {
-                    if (self.nodes >= self.budget and ran > 0) break;
+                    if (self.nodes >= self.budget) {
+                        aborted = true;
+                        break;
+                    }
                     var next = battle.*;
                     // Common random numbers across (a, b) at same (key, depth, s) lowers matrix variance.
                     const roll_seed = mix64(self.seed ^ key ^ (@as(u64, depth) << 48) ^ (@as(u64, s) << 32) ^ 0x9E3779B97F4A7C15);
@@ -87,11 +95,13 @@ pub const Solver = struct {
                     ran += 1;
                 }
                 mat[a][b] = if (ran > 0) sum / @as(f32, @floatFromInt(ran)) else heuristic(battle);
+                if (aborted) break :outer;
             }
         }
+        if (aborted and depth > 1) return heuristic(battle);
 
         const val = solveMatrix(&mat, n1, n2);
-        if (self.nodes < self.budget) {
+        if (!aborted and self.nodes < self.budget) {
             slot.* = .{ .key = key, .val = val, .depth = depth, .valid = true };
         }
         return val;
@@ -242,31 +252,28 @@ fn mix64(x_in: u64) u64 {
 }
 
 fn stateHash(battle: *const Battle) u64 {
-    var h: u64 = 0x517CC1B727220A95 ^ @as(u64, battle.last_damage);
+    var h: u64 = 0x517CC1B727220A95 ^ @as(u64, battle.last_damage) ^ (@as(u64, battle.turn) << 16);
     inline for (0..2) |s| {
         const side = &battle.sides[s];
+        const lm = battle.last_moves[s];
         const ord = side.order[0];
-        h = mix64(h ^ @as(u64, ord));
+        h = mix64(h ^ @as(u64, ord) ^ (@as(u64, @intFromEnum(side.last_selected_move)) << 8) ^
+            (@as(u64, @intFromEnum(side.last_used_move)) << 24) ^
+            (@as(u64, lm.index) << 40) ^ (@as(u64, lm.counterable) << 48));
         if (ord > 0) {
             const pk = side.pokemon[ord - 1];
             h = mix64(h ^ (@as(u64, pk.hp) << 16) ^ (@as(u64, pk.status) << 8) ^ @intFromEnum(pk.species));
+            h = mix64(h ^ @as(u64, @intFromEnum(side.active.species)) ^
+                (@as(u64, @intFromEnum(side.active.types.type1)) << 16) ^
+                (@as(u64, @intFromEnum(side.active.types.type2)) << 24));
+            h = mix64(h ^ (@as(u64, side.active.stats.atk) << 48) ^ (@as(u64, side.active.stats.def) << 32) ^
+                (@as(u64, side.active.stats.spe) << 16) ^ @as(u64, side.active.stats.spc));
             for (side.active.moves) |mv| {
                 h = mix64(h ^ (@as(u64, @intFromEnum(mv.id)) << 8) ^ mv.pp);
             }
-            const bo = side.active.boosts;
-            const bpack: u64 = (@as(u64, @as(u8, @bitCast(@as(i8, bo.atk)))) << 24) |
-                (@as(u64, @as(u8, @bitCast(@as(i8, bo.def)))) << 16) |
-                (@as(u64, @as(u8, @bitCast(@as(i8, bo.spe)))) << 8) |
-                @as(u64, @as(u8, @bitCast(@as(i8, bo.spc))));
+            const bpack: u64 = @as(u64, @as(u32, @bitCast(side.active.boosts)));
+            const vpack: u64 = @bitCast(side.active.volatiles);
             h = mix64(h ^ bpack);
-            const v = side.active.volatiles;
-            const vpack: u64 = (@as(u64, @intFromBool(v.Substitute)) << 0) |
-                (@as(u64, @intFromBool(v.Reflect)) << 1) |
-                (@as(u64, @intFromBool(v.LightScreen)) << 2) |
-                (@as(u64, @intFromBool(v.Confusion)) << 3) |
-                (@as(u64, @intFromBool(v.Recharging)) << 4) |
-                (@as(u64, @intFromBool(v.Binding)) << 5) |
-                (@as(u64, v.substitute) << 8);
             h = mix64(h ^ vpack);
         }
     }
