@@ -17,19 +17,19 @@
 # Follow: tail -f $LOG (or $OUT/rl/log.txt)
 BASE=${BASE:-selfplay/models/soup_second_half.pt}
 OUT=${OUT:-/root/work/v75}
-if [ -z "${INIT:-}" ] && [ ! -f "$OUT/rl/latest.pt" ]; then
-  LATEST_V7_EMA=$(ls -v /root/work/v7/rl/ema_[0-9]*.pt 2>/dev/null | tail -n 1 || true)
-  if [ -f /root/work/v7/rl/ema_3199.pt ]; then
-    INIT=/root/work/v7/rl/ema_3199.pt; INIT_NAME="v7"
-  elif [ -n "$LATEST_V7_EMA" ] && [ -f "$LATEST_V7_EMA" ]; then
-    INIT="$LATEST_V7_EMA"; INIT_NAME="v7"
-  elif [ -f /root/work/v7/rl/swa.pt ]; then
-    INIT=/root/work/v7/rl/swa.pt; INIT_NAME="v7"
-  elif [ -f /root/work/v7/rl/latest.pt ]; then
-    INIT=/root/work/v7/rl/latest.pt; INIT_NAME="v7"
-  else
-    INIT=""
-  fi
+LATEST_V7_EMA=$(ls -v /root/work/v7/rl/ema_[0-9]*.pt 2>/dev/null | tail -n 1 || true)
+V7_REF=""
+if [ -f /root/work/v7/rl/ema_3199.pt ]; then
+  V7_REF=/root/work/v7/rl/ema_3199.pt
+elif [ -n "$LATEST_V7_EMA" ] && [ -f "$LATEST_V7_EMA" ]; then
+  V7_REF="$LATEST_V7_EMA"
+elif [ -f /root/work/v7/rl/swa.pt ]; then
+  V7_REF=/root/work/v7/rl/swa.pt
+elif [ -f /root/work/v7/rl/latest.pt ]; then
+  V7_REF=/root/work/v7/rl/latest.pt
+fi
+if [ -z "${INIT:-}" ] && [ ! -f "$OUT/rl/latest.pt" ] && [ -n "$V7_REF" ]; then
+  INIT="$V7_REF"; INIT_NAME="v7"
 fi
 INIT=${INIT:-}
 INIT_NAME=${INIT_NAME:-init}
@@ -209,6 +209,8 @@ fi
 RL_EVAL_ARGS=(--eval-opponent "base=sp:$BASE" --eval-opponent "w10000=pv:selfplay/models/weights_10000.pt")
 if [ -n "$INIT" ] && [ -f "$INIT" ] && [ "$INIT" != "$BASE" ]; then
   RL_EVAL_ARGS+=(--eval-opponent "${INIT_NAME}=sp:$INIT")
+elif [ -n "$V7_REF" ] && [ -f "$V7_REF" ] && [ "$V7_REF" != "$BASE" ]; then
+  RL_EVAL_ARGS+=(--eval-opponent "v7=sp:$V7_REF")
 elif [ "$TEACHER" != "$BASE" ] && [ -f "$TEACHER" ]; then
   RL_EVAL_ARGS+=(--eval-opponent "${TEACHER_NAME}=sp:$TEACHER")
 fi
