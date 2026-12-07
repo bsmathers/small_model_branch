@@ -99,7 +99,7 @@ class LoxiasBlock(nn.Module):
         if self.q_norm is not None:
             q = self.q_norm(q)
             k = self.k_norm(k)
-        bias = attn_bias.to(q.dtype) if attn_bias is not None else None
+        bias = attn_bias if (attn_bias is None or attn_bias.dtype == q.dtype) else attn_bias.to(q.dtype)
         a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         x = x + self.proj(a.transpose(1, 2).reshape(b, n, d))
         return x + self.ff2(F.gelu(self.ff1(self.norm2(x))))
@@ -188,6 +188,7 @@ class LoxiasModel(nn.Module):
         return_belief: bool = False,
         belief_true: tuple[torch.Tensor, torch.Tensor] | None = None,
         belief_mix: torch.Tensor | float = 0.0,
+        policy_only: bool = False,
     ):
         """Stateless forward on a flat batch [B, ...] -> (policy logits [B, 9], value logits [B, 3][, tokens [B, 18, d]])."""
         i, f = split_ids(ids), split_floats(floats)
@@ -195,11 +196,13 @@ class LoxiasModel(nn.Module):
         sp, mv, st = self.species, self.moves, self.status
         dm = f["damage"].unflatten(-1, (6, 6, 8)) if self.cfg.damage_matrix else None
 
-        # 4 active move tokens: move emb, PP, present flag, active dmg vs all 6 opps
-        act_mv_ids = i["own_moves"][:, 0]  # [B, 4]
+        # Look up own move embeddings once and reuse slot 0 for the 4 active move tokens
+        own_mv_ids = i["own_moves"]  # [B, 6, 4]
+        own_mv_emb = mv(own_mv_ids)  # [B, 6, 4, emb]
+        act_mv_ids = own_mv_ids[:, 0]  # [B, 4]
         act_mv_pp = f["own"][:, 0, 6:10, None]  # [B, 4, 1]
         act_mv_pres = (act_mv_ids > 0).to(floats.dtype)[..., None]  # [B, 4, 1]
-        move_parts = [mv(act_mv_ids), act_mv_pp, act_mv_pres]
+        move_parts = [own_mv_emb[:, 0], act_mv_pp, act_mv_pres]
         if dm is not None:
             # dm[:, 0, :, :4] is [B, 6 opps, 4 own moves] -> transpose to [B, 4 own moves, 6 opps]
             move_parts.append(dm[:, 0, :, :4].transpose(-2, -1))
@@ -208,7 +211,7 @@ class LoxiasModel(nn.Module):
         # 6 own Pokemon tokens
         own_parts = [
             sp(i["own_species"]), f["own"][..., 0:1], st(i["own_status"]), f["own"][..., 1:2], f["own"][..., 2:6],
-            torch.cat([mv(i["own_moves"]), f["own"][..., 6:10, None]], dim=-1).flatten(-2),
+            torch.cat([own_mv_emb, f["own"][..., 6:10, None]], dim=-1).flatten(-2),
         ]
         if dm is not None:
             own_parts.append(dm.flatten(-2))  # [B, 6, 48]
@@ -236,12 +239,9 @@ class LoxiasModel(nn.Module):
         if self.last_in is not None:
             li = i["last"]
             last_in = torch.cat([
-                mv(li[:, 0].clamp(0, self.cfg.n_moves - 1)),
-                mv(li[:, 1].clamp(0, self.cfg.n_moves - 1)),
-                sp(li[:, 2].clamp(0, self.cfg.n_species - 1)),
-                sp(li[:, 3].clamp(0, self.cfg.n_species - 1)),
-                st(li[:, 4].clamp(0, self.cfg.n_status - 1)),
-                st(li[:, 5].clamp(0, self.cfg.n_status - 1)),
+                mv(li[:, 0:2].clamp(0, self.cfg.n_moves - 1)).flatten(-2),
+                sp(li[:, 2:4].clamp(0, self.cfg.n_species - 1)).flatten(-2),
+                st(li[:, 4:6].clamp(0, self.cfg.n_status - 1)).flatten(-2),
                 f["last"],
             ], dim=-1)
             tokens.append(self.last_in(last_in)[:, None, :])
@@ -265,36 +265,34 @@ class LoxiasModel(nn.Module):
             mid_mv_logits = self.belief_moves(x[:, 12:18])      # [B, 6, n_moves]
             mid_belief = (mid_sp_logits, mid_mv_logits)
 
-            opp_sp = i["opp_species"].long().clamp(0, self.cfg.n_species - 1)  # [B, 6]
-            opp_mv = i["opp_moves"].long().clamp(0, self.cfg.n_moves - 1)      # [B, 6, 4]
-            rev_sp = torch.zeros((b, self.cfg.n_species), dtype=torch.float32, device=ids.device)
-            rev_sp.scatter_(1, opp_sp, (opp_sp > 0).float())
-            rev_sp[:, 0] = 1.0
-            any_unrev = (opp_sp == 0).any(dim=-1, keepdim=True).float()
-            sp_p = torch.sigmoid(mid_sp_logits.float()) * (1.0 - rev_sp) * any_unrev
+            # Compute detached belief probabilities under no_grad so autograd never builds dead graph nodes
+            with torch.no_grad():
+                opp_sp = i["opp_species"].clamp(0, self.cfg.n_species - 1)  # [B, 6]
+                opp_mv = i["opp_moves"].clamp(0, self.cfg.n_moves - 1)      # [B, 6, 4]
+                rev_sp = torch.zeros((b, self.cfg.n_species), dtype=torch.float32, device=ids.device)
+                rev_sp.scatter_(1, opp_sp, (opp_sp > 0).float())
+                rev_sp[:, 0] = 1.0
+                any_unrev = (opp_sp == 0).any(dim=-1, keepdim=True).float()
+                sp_use = torch.sigmoid(mid_sp_logits.detach().float()) * (1.0 - rev_sp) * any_unrev
 
-            rev_mv = torch.zeros((b, 6, self.cfg.n_moves), dtype=torch.float32, device=ids.device)
-            rev_mv.scatter_(2, opp_mv, (opp_mv > 0).float())
-            rev_mv[..., 0] = 0.0
-            rev_slot_f = (opp_sp > 0).float().unsqueeze(-1)
-            mv_p = torch.sigmoid(mid_mv_logits.float())
-            mv_p = torch.where(rev_mv > 0.5, torch.ones_like(mv_p), mv_p)
-            mv_p[..., 0] = 0.0
-            mv_p = mv_p * rev_slot_f
+                rev_mv = torch.zeros((b, 6, self.cfg.n_moves), dtype=torch.float32, device=ids.device)
+                rev_mv.scatter_(2, opp_mv, (opp_mv > 0).float())
+                rev_mv[..., 0] = 0.0
+                rev_slot_f = (opp_sp > 0).float().unsqueeze(-1)
+                mv_p = torch.sigmoid(mid_mv_logits.detach().float())
+                mv_p = torch.where(rev_mv > 0.5, torch.ones_like(mv_p), mv_p)
+                mv_p[..., 0] = 0.0
+                mv_use = mv_p * rev_slot_f
 
-            # Detach predicted probabilities so RL gradients do not distort belief calibration;
-            # optional training-only teacher-forcing blend (anneals to 0.0, never passed at inference)
-            sp_use = sp_p.detach()
-            mv_use = mv_p.detach()
-            if belief_true is not None:
-                true_sp, true_mv = belief_true
-                sp_use = sp_use + belief_mix * (true_sp - sp_use)
-                mv_use = mv_use + belief_mix * (true_mv - mv_use)
+                if belief_true is not None:
+                    true_sp, true_mv = belief_true
+                    sp_use = sp_use + belief_mix * (true_sp - sp_use)
+                    mv_use = mv_use + belief_mix * (true_mv - mv_use)
+                unrev_slot = (opp_sp == 0).to(x.dtype).unsqueeze(-1)
+                rev_slot = (opp_sp > 0).to(x.dtype).unsqueeze(-1)
 
             sp_emb = self.belief_sp_in(sp_use.to(x.dtype))       # [B, d]
             mv_emb = self.belief_mv_in(mv_use.to(x.dtype))       # [B, 6, d]
-            unrev_slot = (opp_sp == 0).to(x.dtype).unsqueeze(-1)
-            rev_slot = (opp_sp > 0).to(x.dtype).unsqueeze(-1)
             g_tok = x[:, 0:1] + sp_emb.unsqueeze(1)
             opp_tok = x[:, 12:18] + unrev_slot * sp_emb.unsqueeze(1) + rev_slot * mv_emb
             if x.shape[1] > 18:
@@ -315,6 +313,8 @@ class LoxiasModel(nn.Module):
         if self.cfg.softcap > 0.0:
             raw_logits = self.cfg.softcap * torch.tanh(raw_logits / self.cfg.softcap)
         logits = raw_logits.masked_fill(legal == 0, float("-inf"))
+        if policy_only and not features and not return_belief:
+            return logits, None
 
         vx = x[:, 0]
         if self.value_trunk_scale != 1.0:
@@ -330,12 +330,12 @@ class LoxiasModel(nn.Module):
         return logits, value
 
     def step(self, ids: torch.Tensor, floats: torch.Tensor, events: torch.Tensor, n_events: torch.Tensor,
-             legal: torch.Tensor, h_prev: torch.Tensor, features: bool = False):
+             legal: torch.Tensor, h_prev: torch.Tensor, features: bool = False, policy_only: bool = False):
         """Compatibility shim matching SelfPlayModel.step for evaluate.py and existing harnesses (ignores events & h_prev)."""
         if features:
             logits, value, x = self.forward(ids, floats, legal, features=True)
             return logits, value, h_prev, x
-        logits, value = self.forward(ids, floats, legal, features=False)
+        logits, value = self.forward(ids, floats, legal, features=False, policy_only=policy_only)
         return logits, value, h_prev
 
 

@@ -38,6 +38,23 @@ def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor
     return X.to(G.dtype)
 
 
+def _zeropower_ns5_batched(U: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """Batched 5-step quintic Newton-Schulz over [K, M, N] matching zeropower_via_newtonschulz5."""
+    a, b, c = (3.4445, -4.7750, 2.0315)
+    X = U.bfloat16() if U.is_cuda else U.float()
+    transposed = X.size(1) > X.size(2)
+    if transposed:
+        X = X.transpose(1, 2)
+    X = X / (X.flatten(1).norm(dim=1)[:, None, None] + 1e-7)
+    for _ in range(steps):
+        A = torch.bmm(X, X.transpose(1, 2))
+        B = b * A + c * torch.bmm(A, A)
+        X = a * X + torch.bmm(B, X)
+    if transposed:
+        X = X.transpose(1, 2)
+    return X.to(U.dtype)
+
+
 def _is_muon_param(name: str, p: torch.Tensor) -> bool:
     """Selects 2D hidden weight matrices suitable for Muon orthogonalization."""
     if not p.requires_grad or p.ndim != 2:
@@ -150,6 +167,7 @@ class MuonAdamW(Optimizer):
                 ns_steps = group["ns_steps"]
                 nesterov = group.get("nesterov", True)
                 split_qkv = group.get("split_qkv", False)
+                ps, grads, bufs = [], [], []
                 for p in group["params"]:
                     g = p.grad
                     if g is None:
@@ -158,24 +176,58 @@ class MuonAdamW(Optimizer):
                     buf = state.get("momentum_buffer")
                     if buf is None:
                         buf = state["momentum_buffer"] = torch.zeros_like(g)
-                    buf.mul_(beta).add_(g)
-                    u = g.add(buf, alpha=beta) if nesterov else buf
-                    if split_qkv and u.ndim == 2 and u.shape[0] % 3 == 0:
-                        chunks = u.chunk(3, dim=0)
-                        orth_chunks = [zeropower_via_newtonschulz5(c, steps=ns_steps) for c in chunks]
-                        orth = torch.cat(orth_chunks, dim=0)
-                        m, n = chunks[0].shape
+                    ps.append(p)
+                    grads.append(g)
+                    bufs.append(buf)
+                if not ps:
+                    continue
+                torch._foreach_mul_(bufs, beta)
+                torch._foreach_add_(bufs, grads)
+                us = torch._foreach_add(grads, bufs, alpha=beta) if nesterov else bufs
+
+                # Extract 2D matrices (splitting QKV) and batch Newton-Schulz by matrix shape
+                items: list[tuple[int, int, torch.Tensor]] = []  # (p_idx, chunk_slot, matrix)
+                qkv_flags = [split_qkv and u.ndim == 2 and u.shape[0] % 3 == 0 for u in us]
+                for p_idx, (u, is_qkv) in enumerate(zip(us, qkv_flags)):
+                    if is_qkv:
+                        for c_idx, ch in enumerate(u.chunk(3, dim=0)):
+                            items.append((p_idx, c_idx, ch))
                     else:
-                        orth = zeropower_via_newtonschulz5(u, steps=ns_steps)
+                        items.append((p_idx, -1, u))
+
+                buckets: dict[tuple[int, int], list[tuple[int, int, torch.Tensor]]] = {}
+                for it in items:
+                    buckets.setdefault(tuple(it[2].shape), []).append(it)
+
+                orth_slots: list[list[torch.Tensor | None]] = [[None, None, None] if f else [None] for f in qkv_flags]
+                for shape, bucket in buckets.items():
+                    if len(bucket) >= 2:
+                        res = _zeropower_ns5_batched(torch.stack([it[2] for it in bucket]), steps=ns_steps).unbind(0)
+                    else:
+                        res = [zeropower_via_newtonschulz5(bucket[0][2], steps=ns_steps)]
+                    for (p_idx, c_idx, _), o_mat in zip(bucket, res):
+                        orth_slots[p_idx][0 if c_idx < 0 else c_idx] = o_mat
+
+                if wd != 0.0:
+                    torch._foreach_mul_(ps, 1.0 - lr * wd)
+                scale_groups: dict[float, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+                for p, u, is_qkv, slots in zip(ps, us, qkv_flags, orth_slots):
+                    if is_qkv:
+                        m, n = slots[0].shape
+                        orth = torch.cat(slots, dim=0)
+                    else:
                         m, n = u.shape
-                    # Moonlight RMS-match scale: matches AdamW's ~0.2 * lr RMS step size
+                        orth = slots[0]
                     scale = 0.2 * math.sqrt(max(m, n))
-                    if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(orth, alpha=-lr * scale)
+                    sg = scale_groups.setdefault(scale, ([], []))
+                    sg[0].append(p)
+                    sg[1].append(orth)
+                for scale, (sps, sorths) in scale_groups.items():
+                    torch._foreach_add_(sps, sorths, alpha=-lr * scale)
             else:
                 beta1, beta2 = group["betas"]
                 eps = group["eps"]
+                ps, grads, avgs, sqs, steps_t = [], [], [], [], []
                 for p in group["params"]:
                     g = p.grad
                     if g is None:
@@ -185,17 +237,33 @@ class MuonAdamW(Optimizer):
                         state["step"] = 0
                         state["exp_avg"] = torch.zeros_like(p)
                         state["exp_avg_sq"] = torch.zeros_like(p)
-                    exp_avg, exp_avg_sq = state["exp_avg"], state["exp_avg_sq"]
                     state["step"] += 1
-                    t = state["step"]
-                    exp_avg.mul_(beta1).add_(g, alpha=1.0 - beta1)
-                    exp_avg_sq.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+                    ps.append(p)
+                    grads.append(g)
+                    avgs.append(state["exp_avg"])
+                    sqs.append(state["exp_avg_sq"])
+                    steps_t.append(state["step"])
+                if not ps:
+                    continue
+                torch._foreach_mul_(avgs, beta1)
+                torch._foreach_add_(avgs, grads, alpha=1.0 - beta1)
+                torch._foreach_mul_(sqs, beta2)
+                torch._foreach_addcmul_(sqs, grads, grads, value=1.0 - beta2)
+                if wd != 0.0:
+                    torch._foreach_mul_(ps, 1.0 - lr * wd)
+                step_buckets: dict[int, tuple[list, list, list]] = {}
+                for p, avg, sq, t in zip(ps, avgs, sqs, steps_t):
+                    sb = step_buckets.setdefault(t, ([], [], []))
+                    sb[0].append(p)
+                    sb[1].append(avg)
+                    sb[2].append(sq)
+                for t, (sps, savgs, ssqs) in step_buckets.items():
                     bc1 = 1.0 - beta1 ** t
                     bc2 = 1.0 - beta2 ** t
-                    denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
-                    if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.addcdiv_(exp_avg, denom, value=-lr / bc1)
+                    denoms = torch._foreach_sqrt(ssqs)
+                    torch._foreach_mul_(denoms, 1.0 / math.sqrt(bc2))
+                    torch._foreach_add_(denoms, eps)
+                    torch._foreach_addcdiv_(sps, savgs, denoms, value=-lr / bc1)
         return loss
 
 

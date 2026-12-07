@@ -86,9 +86,10 @@ class Config:
 
 
 def split_ids(ids: torch.Tensor) -> dict:
+    ids_l = ids.long()
     out, i = {}, 0
     for name, n in ID_SPLITS:
-        out[name] = ids[..., i:i + n].long()
+        out[name] = ids_l[..., i:i + n]
         i += n
     out["own_moves"] = out["own_moves"].unflatten(-1, (6, 4))
     out["opp_moves"] = out["opp_moves"].unflatten(-1, (6, 4))
@@ -424,41 +425,51 @@ def katago_targets(
     """
     T, R = valid.shape
     dev = valid.device
-    own_sp = ids[..., 0:6].long()
-    opp_sp = ids[..., 36:42].long()
+    own_sp = ids[..., 0:6]  # int16
+    opp_sp = ids[..., 36:42]  # int16
     own_hp = floats[..., 0:60].float().unflatten(-1, (6, 10))[..., 0].clamp(0.0, 1.0)
-    game = torch.arange(R, device=dev) // 2
-    player = torch.arange(R, device=dev) % 2
-    opp_idx = torch.arange(R, device=dev) ^ 1
+    rows_ar = torch.arange(R, device=dev)
+    game = rows_ar // 2
+    player_is_p1 = (rows_ar & 1) == 0
+    opp_idx = rows_ar ^ 1
 
-    # Forward pass: latest non-empty own team snapshot per row within the current game
-    snap_sp = torch.zeros(T, R, 6, dtype=torch.long, device=dev)
-    snap_hp = torch.zeros(T, R, 6, dtype=torch.float32, device=dev)
-    last_sp = torch.zeros(R, 6, dtype=torch.long, device=dev)
-    last_hp = torch.zeros(R, 6, dtype=torch.float32, device=dev)
+    # Precompute [T, R] per-row ended / outcome / resigned once outside the loops
+    ended_r = ended[:, game]  # [T, R] bool
+    out_r = outcome[:, game]  # [T, R] int8
+    mine_r = torch.where(player_is_p1[None, :], out_r, -out_r)  # [T, R] int8
+    res_r = resigned[:, game] if resigned is not None else None
+
+    # Forward pass: latest non-empty own team snapshot per row within the current game (zero host syncs)
+    snap_sp = torch.empty(T, R, 6, dtype=own_sp.dtype, device=dev)
+    snap_hp = torch.empty(T, R, 6, dtype=torch.float32, device=dev)
+    zero_sp = torch.zeros(R, 6, dtype=own_sp.dtype, device=dev)
+    zero_hp = torch.zeros(R, 6, dtype=torch.float32, device=dev)
+    last_sp = zero_sp
+    last_hp = zero_hp
+    has_obs_all = own_sp[:, :, 0] > 0
     for t in range(T):
-        reset = first[t] if t == 0 else (first[t] | ended[t - 1][game])
-        last_sp = torch.where(reset[:, None], torch.zeros_like(last_sp), last_sp)
-        last_hp = torch.where(reset[:, None], torch.zeros_like(last_hp), last_hp)
-        has_obs = own_sp[t, :, 0] > 0
+        reset = first[t] if t == 0 else (first[t] | ended_r[t - 1])
+        last_sp = torch.where(reset[:, None], zero_sp, last_sp)
+        last_hp = torch.where(reset[:, None], zero_hp, last_hp)
+        has_obs = has_obs_all[t]
         last_sp = torch.where(has_obs[:, None], own_sp[t], last_sp)
         last_hp = torch.where(has_obs[:, None], own_hp[t], last_hp)
         snap_sp[t] = last_sp
         snap_hp[t] = last_hp
 
-    # Backward pass: propagate each decisively finished game's terminal state to all its decisions in [0..t_end]
-    kt_own = torch.zeros(T, R, 6, 2, dtype=torch.float16, device=dev)
-    kt_own_m = torch.zeros(T, R, 6, dtype=torch.bool, device=dev)
-    kt_opp = torch.zeros(T, R, 6, 2, dtype=torch.float16, device=dev)
-    kt_opp_m = torch.zeros(T, R, 6, dtype=torch.bool, device=dev)
+    # Backward pass: propagate each decisively finished game's terminal state (zero GPU->CPU syncs!)
+    end_own_sp = torch.empty(T, R, 6, dtype=own_sp.dtype, device=dev)
+    end_own_hp = torch.empty(T, R, 6, dtype=torch.float32, device=dev)
+    end_opp_sp = torch.empty(T, R, 6, dtype=own_sp.dtype, device=dev)
+    end_opp_hp = torch.empty(T, R, 6, dtype=torch.float32, device=dev)
     kt_margin = torch.zeros(T, R, 2, dtype=torch.float16, device=dev)
     kt_ok = torch.zeros(T, R, dtype=torch.bool, device=dev)
 
     has_end = torch.zeros(R, dtype=torch.bool, device=dev)
-    cur_own_sp = torch.zeros(R, 6, dtype=torch.long, device=dev)
-    cur_own_hp = torch.zeros(R, 6, dtype=torch.float32, device=dev)
-    cur_opp_sp = torch.zeros(R, 6, dtype=torch.long, device=dev)
-    cur_opp_hp = torch.zeros(R, 6, dtype=torch.float32, device=dev)
+    cur_own_sp = zero_sp
+    cur_own_hp = zero_hp
+    cur_opp_sp = zero_sp
+    cur_opp_hp = zero_hp
     cur_margin = torch.zeros(R, 2, dtype=torch.float32, device=dev)
 
     for t in range(T - 1, -1, -1):
@@ -466,49 +477,60 @@ def katago_targets(
             # Never propagate terminal targets backward across a game boundary (e.g. early resignation -> next game)
             reset_next = first[t + 1] | first[t + 1][opp_idx]
             has_end = has_end & ~reset_next
-        r_ended = ended[t][game]
-        if bool(r_ended.any()):
-            o = outcome[t][game].long()
-            mine = torch.where(player == 0, o, -o)
-            s_sp, s_hp = snap_sp[t], snap_hp[t]
-            o_sp, o_hp = s_sp[opp_idx], s_hp[opp_idx]
-            have_both = (s_sp[:, 0] > 0) & (o_sp[:, 0] > 0)
-            good = (mine != 0) & have_both
-            if resigned is not None:
-                good = good & (~resigned[t][game])
-            has_end = torch.where(r_ended, good, has_end)
-            new_own_hp = torch.where((mine > 0)[:, None], s_hp, torch.zeros_like(s_hp))
-            new_opp_hp = torch.where((mine < 0)[:, None], o_hp, torch.zeros_like(o_hp))
-            cur_own_sp = torch.where(r_ended[:, None], s_sp, cur_own_sp)
-            cur_own_hp = torch.where(r_ended[:, None], new_own_hp, cur_own_hp)
-            cur_opp_sp = torch.where(r_ended[:, None], o_sp, cur_opp_sp)
-            cur_opp_hp = torch.where(r_ended[:, None], new_opp_hp, cur_opp_hp)
-            hp_m = (new_own_hp.sum(-1) - new_opp_hp.sum(-1)) / 6.0
-            al_m = ((new_own_hp > 0).float().sum(-1) - (new_opp_hp > 0).float().sum(-1)) / 6.0
-            cur_margin = torch.where(r_ended[:, None], torch.stack([hp_m, al_m], -1), cur_margin)
+        r_ended = ended_r[t]
+        mine = mine_r[t]
+        s_sp, s_hp = snap_sp[t], snap_hp[t]
+        o_sp, o_hp = s_sp[opp_idx], s_hp[opp_idx]
+        good = (mine != 0) & (s_sp[:, 0] > 0) & (o_sp[:, 0] > 0)
+        if res_r is not None:
+            good = good & (~res_r[t])
+        has_end = torch.where(r_ended, good, has_end)
+        new_own_hp = torch.where((mine > 0)[:, None], s_hp, zero_hp)
+        new_opp_hp = torch.where((mine < 0)[:, None], o_hp, zero_hp)
+        r_end_2d = r_ended[:, None]
+        cur_own_sp = torch.where(r_end_2d, s_sp, cur_own_sp)
+        cur_own_hp = torch.where(r_end_2d, new_own_hp, cur_own_hp)
+        cur_opp_sp = torch.where(r_end_2d, o_sp, cur_opp_sp)
+        cur_opp_hp = torch.where(r_end_2d, new_opp_hp, cur_opp_hp)
+        hp_m = (new_own_hp.sum(-1) - new_opp_hp.sum(-1)) * (1.0 / 6.0)
+        al_m = ((new_own_hp > 0).float().sum(-1) - (new_opp_hp > 0).float().sum(-1)) * (1.0 / 6.0)
+        cur_margin = torch.where(r_end_2d, torch.stack([hp_m, al_m], -1), cur_margin)
 
         ok_t = valid[t] & has_end
-        if bool(ok_t.any()):
-            # Match own slots by species ID (unique per team under RBY Species Clause)
-            sp_t = own_sp[t]
-            m_own = (sp_t[:, :, None] == cur_own_sp[:, None, :]) & (sp_t[:, :, None] > 0)
-            k_own = m_own.float().argmax(-1)
-            hp_o = cur_own_hp.gather(1, k_own)
-            al_o = (hp_o > 0).float()
-            kt_own[t] = torch.stack([al_o, hp_o], -1).half()
-            kt_own_m[t] = m_own.any(-1) & ok_t[:, None]
+        kt_ok[t] = ok_t
+        end_own_sp[t] = cur_own_sp
+        end_own_hp[t] = cur_own_hp
+        end_opp_sp[t] = cur_opp_sp
+        end_opp_hp[t] = cur_opp_hp
+        kt_margin[t] = torch.where(ok_t[:, None], cur_margin.half(), 0.0)
 
-            # Match revealed opponent slots by species ID
-            osp_t = opp_sp[t]
-            m_opp = (osp_t[:, :, None] == cur_opp_sp[:, None, :]) & (osp_t[:, :, None] > 0)
-            k_opp = m_opp.float().argmax(-1)
-            hp_p = cur_opp_hp.gather(1, k_opp)
-            al_p = (hp_p > 0).float()
-            kt_opp[t] = torch.stack([al_p, hp_p], -1).half()
-            kt_opp_m[t] = m_opp.any(-1) & ok_t[:, None]
+    # Single vectorized species-match over ONLY the ok rows (one sync, zero wasted work on unfinished games)
+    kt_own = torch.zeros(T, R, 6, 2, dtype=torch.float16, device=dev)
+    kt_own_m = torch.zeros(T, R, 6, dtype=torch.bool, device=dev)
+    kt_opp = torch.zeros(T, R, 6, 2, dtype=torch.float16, device=dev)
+    kt_opp_m = torch.zeros(T, R, 6, dtype=torch.bool, device=dev)
 
-            kt_margin[t] = cur_margin.half()
-            kt_ok[t] = ok_t
+    ok_idx = torch.nonzero(kt_ok.reshape(-1), as_tuple=False).squeeze(1)
+    if ok_idx.numel() > 0:
+        sp_ok = own_sp.reshape(-1, 6).index_select(0, ok_idx)
+        e_own_sp = end_own_sp.reshape(-1, 6).index_select(0, ok_idx)
+        e_own_hp = end_own_hp.reshape(-1, 6).index_select(0, ok_idx)
+        m_own = (sp_ok[:, :, None] == e_own_sp[:, None, :]) & (sp_ok[:, :, None] > 0)
+        k_own = m_own.to(torch.int8).argmax(-1)
+        hp_o = e_own_hp.gather(1, k_own)
+        al_o = (hp_o > 0).float()
+        kt_own.reshape(-1, 6, 2).index_copy_(0, ok_idx, torch.stack([al_o, hp_o], -1).half())
+        kt_own_m.reshape(-1, 6).index_copy_(0, ok_idx, m_own.any(-1))
+
+        osp_ok = opp_sp.reshape(-1, 6).index_select(0, ok_idx)
+        e_opp_sp = end_opp_sp.reshape(-1, 6).index_select(0, ok_idx)
+        e_opp_hp = end_opp_hp.reshape(-1, 6).index_select(0, ok_idx)
+        m_opp = (osp_ok[:, :, None] == e_opp_sp[:, None, :]) & (osp_ok[:, :, None] > 0)
+        k_opp = m_opp.to(torch.int8).argmax(-1)
+        hp_p = e_opp_hp.gather(1, k_opp)
+        al_p = (hp_p > 0).float()
+        kt_opp.reshape(-1, 6, 2).index_copy_(0, ok_idx, torch.stack([al_p, hp_p], -1).half())
+        kt_opp_m.reshape(-1, 6).index_copy_(0, ok_idx, m_opp.any(-1))
 
     return {
         "kt_own": kt_own, "kt_own_m": kt_own_m,
