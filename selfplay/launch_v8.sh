@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ./selfplay/launch_v8.sh : v8 ~8.7M LoxiasModel via Selective Shrink-and-Perturb + Heat-then-Cool + Exploiter Pool (ExIt Off).
-# Prefers starting from v5 (first LoxiasModel; falls back cleanly to v7/v6 if v5 is absent, or override SRC_CKPT=...).
+# Defaults to /root/work/v7/rl/ema_3199.pt (falls back to latest v7 / v5 / v6, or override SRC_CKPT=...).
 #   -1. bootstrap.sh + fetch_strong_teams2.py (3-way equal teams)
-#    0. perturb_ckpt.py: upgrade v5->v6.5 & shrink-and-perturb upper blocks/value_head -> $OUT/perturbed.pt
+#    0. perturb_ckpt.py: shrink-and-perturb upper blocks/value_head (+ upgrade v5->v6.5 if needed) -> $OUT/perturbed.pt
 #    1. exploiter (EXPLOITER_ITERS=250): fast frozen-target RL exploiter vs SRC_CKPT -> $OUT/exploiter
 #    2. train_v65: 32k dec/step Muon PPO (no ExIt, fixed role/katago) with Heat (250 iters) -> Cool + Exploiter PFSP + WSD -> $OUT/rl
 #
@@ -27,17 +27,19 @@ elif [ -n "$LATEST_V7_EMA" ] && [ -f "$LATEST_V7_EMA" ]; then
   V7_REF="$LATEST_V7_EMA"
 elif [ -f /root/work/v7/rl/swa.pt ]; then
   V7_REF=/root/work/v7/rl/swa.pt
+elif [ -f /Users/macuser/model_weights/ema_3199.pt ]; then
+  V7_REF=/Users/macuser/model_weights/ema_3199.pt
 fi
 
 if [ -z "${SRC_CKPT:-}" ]; then
   if [ -n "${INIT:-}" ]; then
     SRC_CKPT="$INIT"; SRC_NAME="init"
+  elif [ -n "$V7_REF" ] && [ -f "$V7_REF" ]; then
+    SRC_CKPT="$V7_REF"; SRC_NAME="v7"
   elif [ -n "$LATEST_V5_EMA" ] && [ -f "$LATEST_V5_EMA" ]; then
     SRC_CKPT="$LATEST_V5_EMA"; SRC_NAME="v5"
   elif [ -f /root/work/v5/rl/latest.pt ]; then
     SRC_CKPT=/root/work/v5/rl/latest.pt; SRC_NAME="v5"
-  elif [ -n "$V7_REF" ] && [ -f "$V7_REF" ]; then
-    SRC_CKPT="$V7_REF"; SRC_NAME="v7"
   elif [ -f /root/work/v6/rl/ema0.9999_3000.pt ]; then
     SRC_CKPT=/root/work/v6/rl/ema0.9999_3000.pt; SRC_NAME="v6"
   elif [ -n "$LATEST_V6_EMA" ] && [ -f "$LATEST_V6_EMA" ]; then
