@@ -67,6 +67,8 @@ def _is_muon_param(name: str, p: torch.Tensor) -> bool:
         return False
     if name.startswith(("belief_", "oppact.", "katago_", "move_head.", "switch_head.", "pair_bias.")):
         return False
+    if name.startswith(("move_mlp.", "switch_mlp.", "policy_gate.")) and p.shape[0] <= 16:
+        return False
     # Final linear layer of value_head / cumulant / critic
     if name.startswith("value_head.") and name.endswith(".weight"):
         # e.g. value_head.{1,3,5}.weight are hidden, last Linear (3 x width) is final output
@@ -95,21 +97,28 @@ def split_muon_param_groups(
     muon_ns_steps: int = 5,
     betas: tuple[float, float] = (0.9, 0.999),
     eps: float = 1e-8,
+    policy_lr_mult: float = 1.0,
 ) -> list[dict]:
     """Build parameter groups for MuonAdamW from a SelfPlayModel."""
+    pol_pfx = ("move_head.", "switch_head.", "move_mlp.", "switch_mlp.", "policy_gate.")
+    use_pol_mult = abs(policy_lr_mult - 1.0) > 1e-6
     muon_std, muon_qkv, adam_decay, adam_nodecay = [], [], [], []
+    pol_muon, pol_adam_d, pol_adam_nd = [], [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
+        is_pol = use_pol_mult and name.startswith(pol_pfx)
         if _is_muon_param(name, p):
-            if _is_qkv_weight(name, p):
+            if is_pol:
+                pol_muon.append(p)
+            elif _is_qkv_weight(name, p):
                 muon_qkv.append(p)
             else:
                 muon_std.append(p)
         elif p.ndim >= 2 and not (any(tok in name for tok in ("species.", "moves.", "status.", "log.tables.", ".act.")) or name in ("role", "log.pos") or name.endswith((".role", ".pos"))):
-            adam_decay.append(p)
+            (pol_adam_d if is_pol else adam_decay).append(p)
         else:
-            adam_nodecay.append(p)
+            (pol_adam_nd if is_pol else adam_nodecay).append(p)
 
     groups = []
     if muon_std:
@@ -126,6 +135,13 @@ def split_muon_param_groups(
             "momentum": muon_momentum, "ns_steps": muon_ns_steps,
             "weight_decay": weight_decay,
         })
+    if pol_muon:
+        groups.append({
+            "params": pol_muon, "use_muon": True, "split_qkv": False,
+            "lr": lr * muon_lr_ratio * policy_lr_mult, "lr_ratio": muon_lr_ratio * policy_lr_mult,
+            "momentum": muon_momentum, "ns_steps": muon_ns_steps,
+            "weight_decay": weight_decay,
+        })
     if adam_decay:
         groups.append({
             "params": adam_decay, "use_muon": False,
@@ -136,6 +152,18 @@ def split_muon_param_groups(
         groups.append({
             "params": adam_nodecay, "use_muon": False,
             "lr": lr, "lr_ratio": 1.0,
+            "betas": betas, "eps": eps, "weight_decay": 0.0,
+        })
+    if pol_adam_d:
+        groups.append({
+            "params": pol_adam_d, "use_muon": False,
+            "lr": lr * policy_lr_mult, "lr_ratio": policy_lr_mult,
+            "betas": betas, "eps": eps, "weight_decay": weight_decay,
+        })
+    if pol_adam_nd:
+        groups.append({
+            "params": pol_adam_nd, "use_muon": False,
+            "lr": lr * policy_lr_mult, "lr_ratio": policy_lr_mult,
             "betas": betas, "eps": eps, "weight_decay": 0.0,
         })
     return groups

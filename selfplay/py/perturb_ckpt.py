@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from loxias_model import LoxiasConfig, LoxiasModel  # noqa: E402
+from loxias_model import LoxiasConfig, LoxiasModel, upgrade_policy_state_dict_to_mole  # noqa: E402
 from model import count_parameters  # noqa: E402
 
 
@@ -36,7 +36,7 @@ def _tier_lambda(
 ) -> tuple[str, float]:
     if name.startswith("value_head.") or name == "global_token":
         return "value", keep_value
-    if name.startswith(("move_head.", "switch_head.")) or name == "role":
+    if name.startswith(("move_head.", "switch_head.", "move_mlp.", "switch_mlp.", "policy_gate.")) or name == "role":
         return "policy", keep_policy
     if name.startswith(("oppact.", "katago_", "belief_species.", "belief_moves.")):
         return "aux", keep_aux
@@ -66,6 +66,8 @@ def perturb_state_dict(
     keep_value: float = 0.35,
     keep_policy: float = 0.70,
     keep_aux: float = 0.50,
+    policy_experts: int = 0,
+    policy_hidden: int = 0,
     seed: int = 0,
 ) -> tuple[LoxiasConfig, dict[str, torch.Tensor], dict]:
     """Upgrade (if requested) and selectively shrink-and-perturb a LoxiasModel state dict."""
@@ -84,6 +86,11 @@ def perturb_state_dict(
         }
     else:
         cfg_kw = dict(src_cfg)
+    if policy_experts > 1:
+        cfg_kw["policy_experts"] = int(policy_experts)
+        src_sd = upgrade_policy_state_dict_to_mole(src_sd, int(policy_experts), seed=seed)
+    if policy_hidden > 0:
+        cfg_kw["policy_hidden"] = int(policy_hidden)
 
     dst_cfg = LoxiasConfig(**cfg_kw)
     torch.manual_seed(seed)
@@ -145,6 +152,8 @@ def main() -> None:
     ap.add_argument("--keep-value", type=float, default=0.35, help="lambda for value_head and global_token")
     ap.add_argument("--keep-policy", type=float, default=0.70, help="lambda for move_head, switch_head, role")
     ap.add_argument("--keep-aux", type=float, default=0.50, help="lambda for oppact, katago_*, belief_species/moves")
+    ap.add_argument("--policy-experts", type=int, default=0, help="upgrade policy head to K-expert MoLE (>1 enables)")
+    ap.add_argument("--policy-hidden", type=int, default=0, help="hidden width for global-conditioned policy residual MLP")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args()
@@ -170,6 +179,8 @@ def main() -> None:
         keep_value=args.keep_value,
         keep_policy=args.keep_policy,
         keep_aux=args.keep_aux,
+        policy_experts=args.policy_experts,
+        policy_hidden=args.policy_hidden,
         seed=args.seed,
     )
     out_p.parent.mkdir(parents=True, exist_ok=True)

@@ -43,6 +43,8 @@ from loxias_model import (  # noqa: E402
     LoxiasModel,
     belief_loss_from_logits,
     belief_targets,
+    upgrade_policy_state_dict_to_mole,
+    zero_init_policy_mlp_residual,
 )
 from model import PrivCritic, count_parameters, katago_step_loss, katago_targets, trim_events  # noqa: E402
 from muon import MuonAdamW, set_optimizer_lr, split_muon_param_groups  # noqa: E402
@@ -568,7 +570,8 @@ class StatelessCollectorV65:
                     act_host = action.to(torch.uint8).cpu()
 
                 # Dynamic skip_events: skip protocol serialization/decoding whenever no recurrent opponent will read the next obs
-                want_skip = (self.pool_player is None) and (not self.has_recurrent_pool or t + 1 < self.turns)
+                stateless_opp = (self.pool_player is None) or bool(getattr(self.pool_player, "stateless", False))
+                want_skip = stateless_opp and (not self.has_recurrent_pool or t + 1 < self.turns)
                 if want_skip != self._lane_skip[i]:
                     env.set_skip_events(want_skip)
                     self._lane_skip[i] = want_skip
@@ -966,6 +969,9 @@ def main() -> None:
     ap.add_argument("--resign-min-turn", type=int, default=6, help="minimum battle turn before resignation can trigger")
     # Item 5: WSD + Cooldown + Softcap + Muon ratio
     ap.add_argument("--softcap", type=float, default=30.0, help="policy logit softcap c*tanh(x/c) before legal mask (0=off)")
+    ap.add_argument("--policy-experts", type=int, default=0, help="v8.5 MoLE: >1 replaces linear policy head with K logistic experts")
+    ap.add_argument("--policy-hidden", type=int, default=0, help="v8.5: >0 adds global-conditioned 2-layer residual MLP per action + 2-layer gate")
+    ap.add_argument("--policy-lr-mult", type=float, default=1.0, help="v8.5: optional LR multiplier for policy head parameters")
     ap.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
     ap.add_argument("--muon-lr-ratio", type=float, default=0.25)
     ap.add_argument("--muon-momentum", type=float, default=0.95)
@@ -1068,6 +1074,8 @@ def main() -> None:
     elif init_ck is not None:
         want_belin = init_ck["cfg"].get("belief_input", False) or (not args.no_belief_input)
         want_softcap = init_ck["cfg"].get("softcap", 0.0) or args.softcap
+        want_experts = args.policy_experts if args.policy_experts > 1 else int(init_ck["cfg"].get("policy_experts", 0))
+        want_p_hid = args.policy_hidden if args.policy_hidden > 0 else int(init_ck["cfg"].get("policy_hidden", 0))
         cfg = LoxiasConfig(**{
             **init_ck["cfg"],
             "oppact_head": init_ck["cfg"].get("oppact_head", False) or args.oppact_weight > 0,
@@ -1076,6 +1084,8 @@ def main() -> None:
             "belief_input": want_belin,
             "belief_layer": init_ck["cfg"].get("belief_layer", args.belief_layer),
             "softcap": want_softcap,
+            "policy_experts": want_experts,
+            "policy_hidden": want_p_hid,
         })
     else:
         use_belin = not args.no_belief_input
@@ -1090,12 +1100,21 @@ def main() -> None:
             belief_input=use_belin,
             belief_layer=args.belief_layer,
             softcap=args.softcap,
+            policy_experts=args.policy_experts if args.policy_experts > 1 else 0,
+            policy_hidden=args.policy_hidden if args.policy_hidden > 0 else 0,
         )
 
     model = LoxiasModel(cfg).to(device)
     model.value_trunk_scale = args.value_trunk_scale
     if init_ck is not None:
-        missing, unexpected = model.load_state_dict(init_ck.get("ema") or init_ck["model"], strict=False)
+        init_sd = init_ck.get("ema") or init_ck["model"]
+        src_exp = int(init_ck["cfg"].get("policy_experts", 0))
+        src_phid = int(init_ck["cfg"].get("policy_hidden", 0))
+        if cfg.policy_experts > 1 and src_exp <= 1:
+            init_sd = upgrade_policy_state_dict_to_mole(init_sd, cfg.policy_experts, seed=args.seed)
+        missing, unexpected = model.load_state_dict(init_sd, strict=False)
+        if cfg.policy_hidden > 0 and src_phid == 0:
+            zero_init_policy_mlp_residual(model)
         if missing or unexpected:
             log(out, f"loaded --init {args.init} (new keys: {len(missing)}, ignored: {len(unexpected)})")
 
@@ -1123,6 +1142,7 @@ def main() -> None:
         opt = MuonAdamW(split_muon_param_groups(
             model, lr=1e-4, weight_decay=args.weight_decay,
             muon_lr_ratio=args.muon_lr_ratio, muon_momentum=args.muon_momentum,
+            policy_lr_mult=args.policy_lr_mult,
         ))
         opt_params = [p for g in opt.param_groups for p in g["params"]]
     else:
@@ -1297,9 +1317,12 @@ def main() -> None:
     ext_names = [e["name"] for e in pool.externals] if pool is not None else []
     share_fmt = "/".join(f"{100 * s:.1f}%" for s in team_shares)
     cd_str = f"cd={args.cooldown_from}+{args.cooldown_iters}({args.cooldown_shape})" if args.cooldown_from > 0 else "plateau"
+    mole_str = ""
+    if cfg.policy_experts > 1 or cfg.policy_hidden > 0:
+        mole_str = f" mole={cfg.policy_experts}(h={cfg.policy_hidden})"
     log(out, f"train_v65: LoxiasModel {count_parameters(model):,} params (d={cfg.d} L={cfg.layers} ff={cfg.ff} "
              f"last={cfg.last_token} qk_norm={cfg.qk_norm} belin={cfg.belief_input}@{cfg.belief_layer} "
-             f"softcap={cfg.softcap:g} pair_bias={cfg.pair_bias} oppact={cfg.oppact_head} "
+             f"softcap={cfg.softcap:g}{mole_str} pair_bias={cfg.pair_bias} oppact={cfg.oppact_head} "
              f"katago={cfg.katago_heads} belief={cfg.belief_heads}); opt={args.optimizer}(r={args.muon_lr_ratio:g}) "
              f"sched={args.lr_schedule}({cd_str}) pol={args.policy_loss} bs={args.batch_size}x{args.accum}x{args.epochs}ep "
              f"scen={args.scenario_frac:g} eg1v1={args.eg_rescore}@{args.ovo_per_step} "

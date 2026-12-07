@@ -52,6 +52,8 @@ class LoxiasConfig:
     belief_input: bool = False  # (v6.5 belin: closed-info intermediate belief feedback into encoder after belief_layer)
     belief_layer: int = 3       # (v6.5 belin: layer index 1..layers-1 where belief probabilities are injected back into tokens)
     softcap: float = 0.0        # (v6.5: policy logit softcap c * tanh(x / c) before legal masking; 0 = off)
+    policy_experts: int = 0     # (v8.5 MoLE: >1 replaces single linear policy head with K-expert Mixture of Logistic Experts)
+    policy_hidden: int = 0      # (v8.5: >0 adds global-conditioned 2-layer residual MLP per action + 2-layer gate)
 
     @property
     def n_oppact(self) -> int:
@@ -148,9 +150,35 @@ class LoxiasModel(nn.Module):
         self.blocks = nn.ModuleList(LoxiasBlock(d, cfg.heads, cfg.ff, qk_norm=cfg.qk_norm) for _ in range(cfg.layers))
         self.final_norm = nn.LayerNorm(d)
 
-        # Loxias policy heads: one logit per move token (4) + one logit per bench Pokemon token (5)
-        self.move_head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 1))
-        self.switch_head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 1))
+        # Loxias policy heads: linear skip path + optional global-conditioned residual MLP + K-expert MoLE (v8.5)
+        k_exp = int(cfg.policy_experts)
+        k_out = k_exp if k_exp > 1 else 1
+        p_hid = int(cfg.policy_hidden)
+        self.move_head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, k_out))
+        self.switch_head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, k_out))
+        if p_hid > 0:
+            self.move_mlp = nn.Sequential(
+                nn.LayerNorm(2 * d), nn.Linear(2 * d, p_hid), nn.GELU(),
+                nn.Linear(p_hid, p_hid), nn.GELU(), nn.Linear(p_hid, k_out),
+            )
+            self.switch_mlp = nn.Sequential(
+                nn.LayerNorm(2 * d), nn.Linear(2 * d, p_hid), nn.GELU(),
+                nn.Linear(p_hid, p_hid), nn.GELU(), nn.Linear(p_hid, k_out),
+            )
+        else:
+            self.move_mlp = None
+            self.switch_mlp = None
+        if k_exp > 1:
+            if p_hid > 0:
+                self.policy_gate = nn.Sequential(
+                    nn.LayerNorm(d), nn.Linear(d, p_hid), nn.GELU(), nn.Linear(p_hid, k_exp),
+                )
+            else:
+                self.policy_gate = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, k_exp))
+            nn.init.zeros_(self.policy_gate[-1].weight)
+            nn.init.zeros_(self.policy_gate[-1].bias)
+        else:
+            self.policy_gate = None
 
         # Value head from global token (with configurable trunk gradient scaling)
         vlayers, vw = [nn.LayerNorm(d)], d
@@ -178,6 +206,45 @@ class LoxiasModel(nn.Module):
             nn.init.zeros_(self.belief_sp_in.bias)
             nn.init.zeros_(self.belief_mv_in.weight)
             nn.init.zeros_(self.belief_mv_in.bias)
+
+    def policy_logits_from_tokens(
+        self,
+        g_tok: torch.Tensor,
+        move_toks: torch.Tensor,
+        switch_toks: torch.Tensor,
+        legal: torch.Tensor,
+        return_gate: bool = False,
+    ):
+        """Compute policy logits [B, 9] from final trunk tokens (global [B,d], 4 moves [B,4,d], 5 switches [B,5,d])."""
+        move_logits = self.move_head(move_toks)       # [B, 4, K_out]
+        switch_logits = self.switch_head(switch_toks) # [B, 5, K_out]
+        if self.move_mlp is not None:
+            g_mv = g_tok.unsqueeze(1).expand(-1, 4, -1)
+            g_sw = g_tok.unsqueeze(1).expand(-1, 5, -1)
+            move_logits = move_logits + self.move_mlp(torch.cat([move_toks, g_mv], dim=-1))
+            switch_logits = switch_logits + self.switch_mlp(torch.cat([switch_toks, g_sw], dim=-1))
+
+        if self.policy_gate is not None:
+            # Mixture of Logistic Experts: p(a|s) = sum_k pi_k(s) * softmax_a(z_{a,k}(s))
+            exp_logits = torch.cat([move_logits, switch_logits], dim=1).float()  # [B, 9, K]
+            if self.cfg.softcap > 0.0:
+                exp_logits = self.cfg.softcap * torch.tanh(exp_logits / self.cfg.softcap)
+            legal_m = (legal > 0).unsqueeze(-1)           # [B, 9, 1]
+            exp_logp = torch.log_softmax(exp_logits.masked_fill(~legal_m, -1e9), dim=1)  # [B, 9, K]
+            gate_logp = torch.log_softmax(self.policy_gate(g_tok).float(), dim=-1)  # [B, K]
+            logits = torch.logsumexp(exp_logp + gate_logp.unsqueeze(1), dim=-1)  # [B, 9]
+            logits = logits.masked_fill(legal == 0, float("-inf"))
+            if return_gate:
+                return logits, gate_logp
+            return logits
+
+        raw_logits = torch.cat([move_logits.squeeze(-1), switch_logits.squeeze(-1)], dim=-1).float()
+        if self.cfg.softcap > 0.0:
+            raw_logits = self.cfg.softcap * torch.tanh(raw_logits / self.cfg.softcap)
+        logits = raw_logits.masked_fill(legal == 0, float("-inf"))
+        if return_gate:
+            return logits, None
+        return logits
 
     def forward(
         self,
@@ -307,12 +374,7 @@ class LoxiasModel(nn.Module):
                 x = block(x, attn_bias)
         x = self.final_norm(x)
 
-        move_logits = self.move_head(x[:, 2:6]).squeeze(-1)  # [B, 4]
-        switch_logits = self.switch_head(x[:, 7:12]).squeeze(-1)  # [B, 5] (reserves = own slots 1..5)
-        raw_logits = torch.cat([move_logits, switch_logits], dim=-1).float()
-        if self.cfg.softcap > 0.0:
-            raw_logits = self.cfg.softcap * torch.tanh(raw_logits / self.cfg.softcap)
-        logits = raw_logits.masked_fill(legal == 0, float("-inf"))
+        logits = self.policy_logits_from_tokens(x[:, 0], x[:, 2:6], x[:, 7:12], legal)
         if policy_only and not features and not return_belief:
             return logits, None
 
@@ -337,6 +399,58 @@ class LoxiasModel(nn.Module):
             return logits, value, h_prev, x
         logits, value = self.forward(ids, floats, legal, features=False, policy_only=policy_only)
         return logits, value, h_prev
+
+
+def upgrade_policy_state_dict_to_mole(
+    src_sd: dict[str, torch.Tensor],
+    k_experts: int,
+    *,
+    noise_scale: float = 0.05,
+    seed: int = 0,
+) -> dict[str, torch.Tensor]:
+    """Function-preserving warm-start from a single-head LoxiasModel checkpoint to a K-expert MoLE policy head.
+
+    Replicates the trained move_head / switch_head linear weights across all K experts with small zero-mean
+    symmetry-breaking noise so at step 0 the mixture distribution matches the source policy (KL ~ 0) while
+    allowing experts to immediately specialize under gradients. Leaves policy_gate zero-initialized (uniform 1/K).
+    """
+    out = dict(src_sd)
+    if k_experts <= 1:
+        return out
+    gen = torch.Generator().manual_seed(seed + 1337)
+    for prefix in ("move_head", "switch_head"):
+        wk = f"{prefix}.1.weight"
+        bk = f"{prefix}.1.bias"
+        if wk in out and out[wk].ndim == 2 and out[wk].shape[0] == 1:
+            w0 = out[wk].detach().cpu().float()  # [1, d]
+            w_rep = w0.expand(k_experts, -1).clone()
+            if noise_scale > 0.0:
+                std = float(w0.std().clamp_min(1e-3))
+                eps = torch.randn(w_rep.shape, generator=gen) * (noise_scale * std)
+                eps = eps - eps.mean(dim=0, keepdim=True)  # zero-mean across experts
+                w_rep = w_rep + eps
+            out[wk] = w_rep.to(out[wk].dtype)
+        if bk in out and out[bk].ndim == 1 and out[bk].shape[0] == 1:
+            b0 = out[bk].detach().cpu().float()  # [1]
+            b_rep = b0.expand(k_experts).clone()
+            if noise_scale > 0.0:
+                eps_b = torch.randn(b_rep.shape, generator=gen) * (noise_scale * 0.05)
+                eps_b = eps_b - eps_b.mean()
+                b_rep = b_rep + eps_b
+            out[bk] = b_rep.to(out[bk].dtype)
+    return out
+
+
+def zero_init_policy_mlp_residual(model: LoxiasModel) -> None:
+    """Zero-init the final linear layer of move_mlp/switch_mlp for exact KL=0 warm-start when skipping warmup."""
+    for mod in (model.move_mlp, model.switch_mlp):
+        if mod is not None:
+            nn.init.zeros_(mod[-1].weight)
+            nn.init.zeros_(mod[-1].bias)
+
+
+def policy_head_param_names() -> tuple[str, ...]:
+    return ("move_head.", "switch_head.", "move_mlp.", "switch_mlp.", "policy_gate.")
 
 
 def belief_targets(
