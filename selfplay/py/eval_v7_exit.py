@@ -67,7 +67,35 @@ CANDIDATE_PRESETS: dict[str, dict] = {
         ata_eb_shrink=1.0, roll_temp=0.5, roll_temp_hi=1.0, whole_teams=True, particles=True,
         score_util_w=0.10, score_util_scale=0.25, skip_prior=0.98,
     ),
+    "ataraxos_sh": dict(
+        mode="ataraxos", ata_root="halve", worlds=4, dice=2, k_own=5, k_opp=3, mass_own=0.99,
+        ata_halve_m=2, ata_halve_d1=3, ata_halve_s1=2, ata_depth=5, ata_halve_solver="mmd_mix",
+        ata_val_mode="td", ata_td_lambda=0.7, ata_beta=0.04, ata_alpha=0.004, ata_eb_shrink=1.0,
+        belief_world_w=1.0, roll_temp=0.5, roll_temp_hi=1.0, whole_teams=True, particles=True,
+        score_util_w=0.10, score_util_scale=0.25, skip_prior=0.98,
+    ),
+    "ataraxos_iter_bel": dict(
+        mode="ataraxos", ata_root="iter", ata_rounds=2, ata_eta=15.0, worlds=4, dice=3, ata_depth=4,
+        ata_val_mode="td", ata_td_lambda=0.7, ata_beta=0.04, ata_alpha=0.004, ata_eb_shrink=1.0,
+        belief_world_w=1.0, roll_temp=0.5, roll_temp_hi=1.0, whole_teams=True, particles=True,
+        score_util_w=0.10, score_util_scale=0.25, skip_prior=0.98,
+    ),
+    "hybrid_ata_puct": dict(
+        mode="puct", worlds=4, dice=4, puct_sims=48, puct_batch=8, puct_select="mmd",
+        puct_mmd_beta=0.06, puct_mmd_alpha=0.008, puct_forced_k=0.0, puct_prune_target=False,
+        puct_adaptive_prior=0.65, puct_tier1="ataraxos", ata_root="paired", ata_depth=4,
+        ata_val_mode="td", ata_beta=0.04, ata_alpha=0.004, ata_eb_shrink=1.0,
+        roll_temp=0.5, roll_temp_hi=1.0, belief_world_w=1.0, whole_teams=True, particles=True,
+        score_util_w=0.10, score_util_scale=0.25, skip_prior=0.98,
+    ),
+    "gumbel_eq_cal": dict(
+        mode="gumbel_eq", worlds=4, dice=2, gumbel_m=4, gumbel_sims=32, gumbel_cscale=0.5,
+        gumbel_rescale=False, gumbel_opp_mode="nash", cont_steps=1, tau=0.06, eb_shrink=1.0,
+        belief_world_w=1.0, whole_teams=True, particles=True,
+        score_util_w=0.10, score_util_scale=0.25, skip_prior=0.98,
+    ),
 }
+NEW_SUITE_PRESETS = ["puct_mmd_kt", "ataraxos_eb", "ataraxos_sh", "ataraxos_iter_bel", "hybrid_ata_puct", "gumbel_eq_cal"]
 
 
 def parse_args() -> argparse.Namespace:
@@ -78,7 +106,8 @@ def parse_args() -> argparse.Namespace:
                     help="Opponent as name=spec (repeatable); defaults to base (soup_second_half.pt)")
     ap.add_argument("--preset", nargs="+", default=None, choices=sorted(CANDIDATE_PRESETS),
                     help="Named search preset(s) to evaluate sequentially")
-    ap.add_argument("--suite", action="store_true", help="Run all 5 candidate presets sequentially")
+    ap.add_argument("--suite", action="store_true", help="Run all candidate presets sequentially")
+    ap.add_argument("--new-suite", action="store_true", help="Run new methodologies vs puct_mmd_kt & ataraxos_eb controls")
     ap.add_argument("--games", type=int, default=1000)
     ap.add_argument("--cand-temp", type=float, default=0.0, help="Candidate sampling temperature after search (0: argmax)")
     ap.add_argument("--opp-temps", type=float, nargs="+", default=[1.0, 0.0], help="Opponent temperatures to evaluate")
@@ -105,12 +134,21 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--particles", action="store_true")
     ap.add_argument("--beam-cells", type=int, default=6)
     ap.add_argument("--puct-sims", type=int, default=32)
+    ap.add_argument("--puct-batch", type=int, default=4)
     ap.add_argument("--puct-select", choices=["ucb", "mmd"], default="ucb")
     ap.add_argument("--puct-forced-k", type=float, default=0.0)
     ap.add_argument("--puct-prune", action="store_true")
+    ap.add_argument("--puct-adaptive-prior", type=float, default=0.0)
+    ap.add_argument("--puct-tier1", choices=["exp_c1", "fast_puct", "ataraxos", "none"], default="exp_c1")
     ap.add_argument("--gumbel-sims", type=int, default=16)
     ap.add_argument("--gumbel-m", type=int, default=4)
+    ap.add_argument("--gumbel-cscale", type=float, default=0.1)
+    ap.add_argument("--gumbel-rescale", action="store_true")
     ap.add_argument("--gumbel-opp-mode", choices=["nash", "expectimax"], default="nash")
+    ap.add_argument("--ata-root", choices=["paired", "matrix", "iter", "halve"], default="paired")
+    ap.add_argument("--ata-depth", type=int, default=4)
+    ap.add_argument("--ata-val-mode", choices=["leaf", "tail", "all_post1", "td"], default="leaf")
+    ap.add_argument("--belief-world-w", type=float, default=0.0)
     ap.add_argument("--score-util-w", type=float, default=0.0)
     ap.add_argument("--score-util-scale", type=float, default=0.25)
     ap.add_argument("--regret-warm", type=float, default=0.0)
@@ -158,6 +196,8 @@ def main() -> None:
 
     if args.suite:
         runs = [(name, ExItSearchConfig(**CANDIDATE_PRESETS[name])) for name in CANDIDATE_PRESETS]
+    elif args.new_suite:
+        runs = [(name, ExItSearchConfig(**CANDIDATE_PRESETS[name])) for name in NEW_SUITE_PRESETS]
     elif args.preset:
         runs = [(name, ExItSearchConfig(**CANDIDATE_PRESETS[name])) for name in args.preset]
     else:
@@ -171,6 +211,10 @@ def main() -> None:
                 dice_var_thresh=args.dice_var_thresh,
                 eb_shrink=args.eb_shrink,
                 ata_eb_shrink=args.eb_shrink,
+                ata_root=args.ata_root,
+                ata_depth=args.ata_depth,
+                ata_val_mode=args.ata_val_mode,
+                belief_world_w=args.belief_world_w,
                 k_own=args.k_own,
                 k_opp=args.k_opp,
                 mass_own=args.mass_own,
@@ -184,11 +228,16 @@ def main() -> None:
                 cont_blend=args.cont_blend,
                 beam_cells=args.beam_cells,
                 puct_sims=args.puct_sims,
+                puct_batch=args.puct_batch,
                 puct_select=args.puct_select,
                 puct_forced_k=args.puct_forced_k,
                 puct_prune_target=args.puct_prune,
+                puct_adaptive_prior=args.puct_adaptive_prior,
+                puct_tier1=args.puct_tier1,
                 gumbel_sims=args.gumbel_sims,
                 gumbel_m=args.gumbel_m,
+                gumbel_cscale=args.gumbel_cscale,
+                gumbel_rescale=args.gumbel_rescale,
                 gumbel_opp_mode=args.gumbel_opp_mode,
                 score_util_w=args.score_util_w,
                 score_util_scale=args.score_util_scale,

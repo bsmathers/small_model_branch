@@ -96,6 +96,7 @@ def apply_eb_shrinkage(
     own_mask: torch.Tensor,
     opp_mask: torch.Tensor,
     kappa: float,
+    world_w: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Empirical-Bayes paired-SE shrinkage across R = W * S rollouts per cell: adv *= adv^2 / (adv^2 + kappa * SE^2)."""
     M_mat = M_r.mean(dim=2)
@@ -108,8 +109,15 @@ def apply_eb_shrinkage(
     u_r = (M_r @ q0n[:, :, None, :, None]).squeeze(-1).view(N, R, 9)
     base_r = (u_r * p0n[:, None, :]).sum(dim=-1, keepdim=True)
     delta_r = u_r - base_r
-    mu_d = delta_r.mean(dim=1)
-    se2_d = delta_r.var(dim=1, unbiased=True) / float(R)
+    if world_w is not None:
+        w_rs = (world_w.to(M_r.device).unsqueeze(-1) / float(max(1, S))).expand(N, W, S).reshape(N, R)
+        w_rs = w_rs / w_rs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        mu_d = (delta_r * w_rs.unsqueeze(-1)).sum(dim=1)
+        var_w = (w_rs.unsqueeze(-1) * (delta_r - mu_d.unsqueeze(1)).pow(2)).sum(dim=1) * (float(R) / float(max(1, R - 1)))
+        se2_d = var_w * (w_rs.pow(2).sum(dim=1, keepdim=True))
+    else:
+        mu_d = delta_r.mean(dim=1)
+        se2_d = delta_r.var(dim=1, unbiased=True) / float(R)
     sh = (mu_d * mu_d) / (mu_d * mu_d + float(kappa) * se2_d + 1e-12)
     m_base = (M_mat * p0n[:, None, :, None]).sum(dim=2, keepdim=True)
     return m_base + (M_mat - m_base) * sh[:, None, :, None]
@@ -135,6 +143,7 @@ def solve_batched_matrix(
     tau_opp: float | None = None,
     iters: int = 64,
     tol: float = 2e-4,
+    world_w: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Solve batched simultaneous-move root game over W hidden worlds.
     M: [N, W, 9, 9], p0: [N, 9], q0: [N, W, 9], own_mask: [N, 9], opp_mask: [N, W, 9].
@@ -142,10 +151,12 @@ def solve_batched_matrix(
     dev = M.device
     N, W, _, _ = M.shape
     M_f = M.float()
+    ww_t = torch.full((N, W), 1.0 / float(max(1, W)), dtype=torch.float32, device=dev) if world_w is None else world_w.to(dev).float()
     p0n = normalize_masked(p0.float(), own_mask)
     q0n = normalize_masked(q0.float(), opp_mask)
     if mode == "expectimax":
-        ux = (M_f @ q0n.unsqueeze(-1)).squeeze(-1).mean(dim=1)
+        ux_w = (M_f @ q0n.unsqueeze(-1)).squeeze(-1)
+        ux = (ux_w * ww_t.unsqueeze(-1)).sum(dim=1)
         if tau > 0:
             z = (p0n.clamp_min(1e-30).log() + ux / tau).masked_fill(~own_mask, float("-inf"))
             x = torch.softmax(z, dim=-1)
@@ -168,7 +179,7 @@ def solve_batched_matrix(
     ly = lq0.copy()
     tau_f = np.float32(tau)
     tau_y = np.float32(tau if tau_opp is None else tau_opp)
-    inv_w = np.float32(1.0 / W)
+    ww_np = ww_t.cpu().numpy()[:, :, None].astype(np.float32, copy=False)
     eta = np.float32(0.5 / (max(float(np.abs(M_np).max()), 0.1) + max(float(tau_f), float(tau_y)) + 1e-4))
     inv_x = np.float32(1.0 / (1.0 + eta * tau_f))
     inv_y = np.float32(1.0 / (1.0 + eta * tau_y))
@@ -186,11 +197,11 @@ def solve_batched_matrix(
         return p, lp
 
     for it in range(1, iters + 1):
-        ux = (M_np @ y[..., None])[..., 0].sum(axis=1) * inv_w
+        ux = ((M_np @ y[..., None])[..., 0] * ww_np).sum(axis=1)
         uy = -(Mt_np @ x[:, None, :, None])[..., 0]
         xp, _ = _lsm((lx + eta * ux + et_lp0) * inv_x, om_np)
         yp, _ = _lsm((ly + eta * uy + et_lq0) * inv_y, pm_np)
-        vx = (M_np @ yp[..., None])[..., 0].sum(axis=1) * inv_w
+        vx = ((M_np @ yp[..., None])[..., 0] * ww_np).sum(axis=1)
         vy = -(Mt_np @ xp[:, None, :, None])[..., 0]
         x, lx = _lsm((lx + eta * vx + et_lp0) * inv_x, om_np)
         y, ly = _lsm((ly + eta * vy + et_lq0) * inv_y, pm_np)
@@ -198,7 +209,7 @@ def solve_batched_matrix(
             if float(np.abs(x - xp).max()) < tol and float(np.abs(y - yp).max()) < tol:
                 break
 
-    ux = (M_np @ y[..., None])[..., 0].sum(axis=1) * inv_w
+    ux = ((M_np @ y[..., None])[..., 0] * ww_np).sum(axis=1)
     x_t = torch.from_numpy(x).to(dev)
     ux_t = torch.from_numpy(ux).to(dev)
     return x_t, ux_t, (x_t * ux_t).sum(-1)
@@ -252,17 +263,20 @@ def solve_ataraxos_matrix(
     alpha_opp: float | None = None,
     iters: int = 64,
     tol: float = 2e-4,
+    world_w: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Solve simultaneous-move root game with Ataraxos Magnet-KL Magnetic Mirror Descent.
     M: [N, W, 9, 9], p0: [N, 9], q0: [N, W, 9], own_mask: [N, 9], opp_mask: [N, W, 9].
     solver:
       - 'mmd1'   : 1-step Ataraxos MMD against fixed q0 (exact simultaneous analog of Eq. 7-8)
       - 'mmd2'   : 2-sided 1-step Ataraxos MMD (opp takes 1 damped MMD step against p0, then we take 1 MMD step against that)
+      - 'mmd_mix': Diverse-opp mixture: 50% prior q0 + 50% 1-step MMD tactical counter-opponent
       - 'mmd_eq' : Multi-step Magnet-Regularized Simultaneous MMD equilibrium (QRE via log-domain Mirror-Prox)
     Returns (x [N, 9], q [N, 9], value [N])."""
     dev = M.device
     N, W, _, _ = M.shape
     M_f = M.float()
+    ww_t = torch.full((N, W), 1.0 / float(max(1, W)), dtype=torch.float32, device=dev) if world_w is None else world_w.to(dev).float()
     b_o = float(beta)
     a_o = float(alpha)
     b_p = b_o if beta_opp is None else float(beta_opp)
@@ -271,14 +285,16 @@ def solve_ataraxos_matrix(
     q0n = normalize_masked(q0.float(), opp_mask, floor=1e-12)
 
     if solver == "mmd1":
-        ux = (M_f @ q0n.unsqueeze(-1)).squeeze(-1).mean(dim=1)
+        ux_w = (M_f @ q0n.unsqueeze(-1)).squeeze(-1)
+        ux = (ux_w * ww_t.unsqueeze(-1)).sum(dim=1)
         x, _ = ataraxos_mmd_update(ux, p0n, own_mask, b_o, a_o)
         return x, ux, (x * ux).sum(-1)
 
     if solver == "mmd2":
         uy = -(M_f.transpose(-1, -2) @ p0n[:, None, :, None]).squeeze(-1)  # [N, W, 9]
         y1, _ = ataraxos_mmd_update(uy, q0n, opp_mask, b_p, a_p)
-        ux = (M_f @ y1.unsqueeze(-1)).squeeze(-1).mean(dim=1)
+        ux_w = (M_f @ y1.unsqueeze(-1)).squeeze(-1)
+        ux = (ux_w * ww_t.unsqueeze(-1)).sum(dim=1)
         x, _ = ataraxos_mmd_update(ux, p0n, own_mask, b_o, a_o)
         return x, ux, (x * ux).sum(-1)
 
@@ -287,7 +303,8 @@ def solve_ataraxos_matrix(
         uy = -(M_f.transpose(-1, -2) @ p0n[:, None, :, None]).squeeze(-1)
         y1, _ = ataraxos_mmd_update(uy, q0n, opp_mask, b_p, a_p)
         ymix = 0.5 * q0n + 0.5 * y1
-        ux = (M_f @ ymix.unsqueeze(-1)).squeeze(-1).mean(dim=1)
+        ux_w = (M_f @ ymix.unsqueeze(-1)).squeeze(-1)
+        ux = (ux_w * ww_t.unsqueeze(-1)).sum(dim=1)
         x, _ = ataraxos_mmd_update(ux, p0n, own_mask, b_o, a_o)
         return x, ux, (x * ux).sum(-1)
 
@@ -304,7 +321,7 @@ def solve_ataraxos_matrix(
     ly = lq0.copy()
     reg_x = np.float32(b_o + a_o)
     reg_y = np.float32(b_p + a_p)
-    inv_w = np.float32(1.0 / W)
+    ww_np = ww_t.cpu().numpy()[:, :, None].astype(np.float32, copy=False)
     eta = np.float32(0.5 / (max(float(np.abs(M_np).max()), 0.1) + max(float(reg_x), float(reg_y)) + 1e-4))
     inv_x = np.float32(1.0 / (1.0 + eta * reg_x))
     inv_y = np.float32(1.0 / (1.0 + eta * reg_y))
@@ -322,11 +339,11 @@ def solve_ataraxos_matrix(
         return p, lp
 
     for it in range(1, iters + 1):
-        ux = (M_np @ y[..., None])[..., 0].sum(axis=1) * inv_w
+        ux = ((M_np @ y[..., None])[..., 0] * ww_np).sum(axis=1)
         uy = -(Mt_np @ x[:, None, :, None])[..., 0]
         xp, _ = _lsm((lx + eta * ux + eb_lp0) * inv_x, om_np)
         yp, _ = _lsm((ly + eta * uy + eb_lq0) * inv_y, pm_np)
-        vx = (M_np @ yp[..., None])[..., 0].sum(axis=1) * inv_w
+        vx = ((M_np @ yp[..., None])[..., 0] * ww_np).sum(axis=1)
         vy = -(Mt_np @ xp[:, None, :, None])[..., 0]
         x, lx = _lsm((lx + eta * vx + eb_lp0) * inv_x, om_np)
         y, ly = _lsm((ly + eta * vy + eb_lq0) * inv_y, pm_np)
@@ -334,7 +351,7 @@ def solve_ataraxos_matrix(
             if float(np.abs(x - xp).max()) < tol and float(np.abs(y - yp).max()) < tol:
                 break
 
-    ux = (M_np @ y[..., None])[..., 0].sum(axis=1) * inv_w
+    ux = ((M_np @ y[..., None])[..., 0] * ww_np).sum(axis=1)
     x_t = torch.from_numpy(x).to(dev)
     ux_t = torch.from_numpy(ux).to(dev)
     return x_t, ux_t, (x_t * ux_t).sum(-1)
@@ -557,9 +574,15 @@ class ExItSearchConfig:
     roll_noise: float = 0.0         # per-step Gaussian logit noise std during rollout sampling
     ata_root_opp_eps: float = 0.0   # uniform mixing floor for ply-0 opponent sampling in paired / iter
     ata_root_is_weight: bool = False  # importance-weight paired rollouts by q0(b)/q_samp(b)
-    ata_val_mode: str = "leaf"      # leaf (exact Ataraxos V(s_D)) | tail (mean 2nd half) | all_post1 (mean ply 2..D)
+    ata_val_mode: str = "leaf"      # leaf (exact Ataraxos V(s_D)) | tail (mean 2nd half) | all_post1 (mean ply 2..D) | td (TD-lambda return)
+    ata_td_lambda: float = 0.7      # exponential lambda for ata_val_mode='td'
     ata_crn_rollout: bool = True    # share per-ply dice seeds across candidate root actions a
     ata_eb_shrink: float = 0.0      # Empirical-Bayes paired-SE shrinkage kappa: adv *= adv^2 / (adv^2 + kappa * SE^2)
+    ata_halve_m: int = 2            # Stage-2 survivor count in ata_root='halve'
+    ata_halve_d1: int = 3           # Stage-1 screening rollout depth in ata_root='halve'
+    ata_halve_s1: int = 2           # Stage-1 CRN rollout replicates per world in ata_root='halve'
+    ata_halve_solver: str = "mmd_mix"  # Stage-2 equilibrium matrix solver in ata_root='halve'
+    belief_world_w: float = 0.0     # Loxias belief-head log-likelihood temperature for weighting W determinized worlds (0=uniform)
     # Variance-reduction, KataGo, Regret-Transfer, and Simultaneous Gumbel extensions (Sections 3-5)
     eb_shrink: float = 0.0          # Empirical-Bayes paired-SE shrinkage kappa for expectimax / nash / gumbel_eq
     dice_adaptive: int = 0          # if > dice (>=2): add up to dice_adaptive CRN dice rolls on cells w/ std > dice_var_thresh
@@ -587,6 +610,7 @@ class BatchedExItSearcher:
         self._p_q0: torch.Tensor | None = None
         self._p_leg: torch.Tensor | None = None
         self._p_valid: torch.Tensor | None = None
+        self._last_world_w: torch.Tensor | None = None
         self.reset_stats()
 
     @torch.no_grad()
@@ -712,14 +736,20 @@ class BatchedExItSearcher:
             return N * (c.worlds + c1 + c2) + 256
         if c.mode == "puct":
             need_p = N * c.worlds * (c.puct_sims + 2 * c.puct_batch + 4) + 256
-            if c.puct_adaptive_prior > 0.0 and c.puct_tier1 == "exp_c1":
-                cells = c.worlds * c.k_own * c.k_opp * max_s
-                need_e = N * (c.worlds + cells * (1 + max(1, c.cont_steps) + (1 if c.resolve_faint else 0))) + 256
-                return max(need_p, need_e)
+            if c.puct_adaptive_prior > 0.0:
+                if c.puct_tier1 == "exp_c1":
+                    cells = c.worlds * c.k_own * c.k_opp * max_s
+                    need_e = N * (c.worlds + cells * (1 + max(1, c.cont_steps) + (1 if c.resolve_faint else 0))) + 256
+                    return max(need_p, need_e)
+                if c.puct_tier1 == "ataraxos":
+                    m_max = c.worlds * max(c.k_own * c.dice, c.k_own * c.k_opp * c.dice)
+                    return max(need_p, N * (c.worlds + 3 * m_max) + 256)
             return need_p
         if c.mode == "ataraxos":
             if c.ata_root == "matrix":
                 m_max = c.worlds * c.k_own * c.k_opp * c.dice
+            elif c.ata_root == "halve":
+                m_max = c.worlds * max(c.k_own * max(1, c.ata_halve_s1), min(c.ata_halve_m, c.k_own) * c.k_opp * c.dice)
             else:
                 m_max = c.worlds * c.k_own * c.dice
             banks = 3 if c.resolve_faint else 2
@@ -862,6 +892,70 @@ class BatchedExItSearcher:
         val = torch.where(ended_d, val, leaf_v)
         return val, next_free_node
 
+    @torch.no_grad()
+    def _compute_world_weights(self, o: dict, srows_cpu: torch.Tensor, opp_det_ids_cpu: torch.Tensor, W: int) -> torch.Tensor:
+        """Zero-leak tempered importance weights [N, W] over determinized worlds from LoxiasModel public belief heads."""
+        N = int(srows_cpu.numel())
+        unif = torch.full((N, W), 1.0 / float(max(1, W)), dtype=torch.float32)
+        if (
+            self.cfg.belief_world_w <= 0.0
+            or W <= 1
+            or not self.runner.is_loxias
+            or not hasattr(self.runner.model, "belief_species")
+            or not getattr(self.runner.model.cfg, "belief_input", False)
+        ):
+            return unif
+        srows_o = srows_cpu.to(o["ids"].device)
+        ids_root = o["ids"][srows_o]
+        fl_root = o["floats"][srows_o]
+        leg_root = o["legal"][srows_o]
+        t0 = time.perf_counter()
+        _, _, mid_bel = self.runner.model(
+            ids_root.to(self.device),
+            fl_root.to(device=self.device, dtype=self.runner.dtype),
+            leg_root.to(self.device),
+            return_belief=True,
+        )
+        self.stats["gpu_s"] += time.perf_counter() - t0
+        self.stats["evals"] += N
+        if mid_bel is None:
+            return unif
+        sp_logits, mv_logits = mid_bel
+        sp_logp = F.logsigmoid(sp_logits.float()).cpu()      # [N, n_sp]
+        mv_logp = F.logsigmoid(mv_logits.float()).cpu()      # [N, 6, n_mv]
+        n_sp = sp_logp.shape[1]
+        n_mv = mv_logp.shape[2]
+
+        pub_ids = ids_root.long().cpu()
+        pub_opp_sp = pub_ids[:, 36:42]                       # [N, 6]
+        pub_opp_mv = pub_ids[:, 48:72].view(N, 6, 4)         # [N, 6, 4]
+        det_ids = opp_det_ids_cpu.long().cpu().view(N, W, -1)
+        det_sp = det_ids[..., 0:6]                           # [N, W, 6]
+        det_mv = det_ids[..., 12:36].view(N, W, 6, 4)        # [N, W, 6, 4]
+
+        is_rev_sp = (det_sp.unsqueeze(-1) == pub_opp_sp[:, None, None, :]).any(dim=-1)
+        unrev_sp_mask = (det_sp > 0) & (det_sp < n_sp) & (~is_rev_sp)
+        sp_scores = sp_logp.gather(1, det_sp.clamp(0, n_sp - 1).view(N, W * 6)).view(N, W, 6)
+
+        match_slot = (det_sp[:, :, :, None] == pub_opp_sp[:, None, None, :]) & (det_sp[:, :, :, None] > 0)
+        has_slot = match_slot.any(dim=-1)
+        pub_slot = match_slot.float().argmax(dim=-1)         # [N, W, 6]
+        pub_mv_aligned = pub_opp_mv.unsqueeze(1).expand(N, W, 6, 4).gather(2, pub_slot.unsqueeze(-1).expand(N, W, 6, 4))
+        is_rev_mv = (det_mv.unsqueeze(-1) == pub_mv_aligned.unsqueeze(-2)).any(dim=-1)
+        unrev_mv_mask = has_slot.unsqueeze(-1) & (det_mv > 0) & (det_mv < n_mv) & (~is_rev_mv)
+        mv_scores = (
+            mv_logp.unsqueeze(1).expand(N, W, 6, n_mv)
+            .gather(2, pub_slot.unsqueeze(-1).expand(N, W, 6, n_mv))
+            .gather(3, det_mv.clamp(0, n_mv - 1))
+        )
+
+        num = (sp_scores * unrev_sp_mask.float()).sum(dim=-1) + (mv_scores * unrev_mv_mask.float()).sum(dim=(-2, -1))
+        den = (unrev_sp_mask.float().sum(dim=-1) + unrev_mv_mask.float().sum(dim=(-2, -1))).clamp_min(1.0)
+        ll = num / den
+        dl = (ll - ll.mean(dim=-1, keepdim=True)).clamp(-10.0, 10.0)
+        w_raw = torch.softmax(float(self.cfg.belief_world_w) * dl, dim=-1)
+        return 0.15 * unif + 0.85 * w_raw
+
     def _init_worlds(
         self, env, o: dict, srows: torch.Tensor, W: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, int]:
@@ -884,6 +978,9 @@ class BatchedExItSearcher:
         else:
             dets = nonzero_seeds((N, W), self.gen)
         ob = self._tree_root_copy(env, root_ids, games, dets.reshape(-1), me)
+        opp_side = (1 - me).long()
+        opp_r = 2 * torch.arange(N * W) + opp_side
+        self._last_world_w = self._compute_world_weights(o, srows_cpu, ob["ids"][opp_r], W)
 
         if use_particles:
             sd = srows_cpu.to(self.device)
@@ -893,8 +990,6 @@ class BatchedExItSearcher:
             return root_ids.view(N, W), q0, opp_leg_d, h_opp, dets, N * W
 
         # Hypothetical opponent row in each determinized world (strictly from det copy!)
-        opp_side = (1 - me).long()
-        opp_r = 2 * torch.arange(N * W) + opp_side
         ov = ob["valid"][opp_r].bool()
         opp_leg = ob["legal"][opp_r].bool().clone()
         opp_leg[~ov] = False
@@ -1017,6 +1112,8 @@ class BatchedExItSearcher:
                                 ep, eq, ev = self._search_puct(env, o, erows, s_p0_w[ei], s_leg[ei], s_val[ei], eh)
                             finally:
                                 self.cfg.puct_sims = old_sims
+                        elif self.cfg.puct_tier1 == "ataraxos":
+                            ep, eq, ev = self._search_ataraxos(env, o, erows, s_p0_w[ei], s_leg[ei], eh)
                         else:
                             old_cs = self.cfg.cont_steps
                             self.cfg.cont_steps = max(1, old_cs)
@@ -1283,7 +1380,7 @@ class BatchedExItSearcher:
         if c.eb_shrink > 0.0 and W * S >= 2:
             M_r = torch.zeros((N, W, S, 9, 9), dtype=torch.float32)
             M_r[ir_c0, iw_c0, :, ia_c0, ib_c0] = vals_cs
-            M_mat = apply_eb_shrinkage(M_r, p0_c, q0_c, own_mask_c, opp_mask_c, c.eb_shrink)
+            M_mat = apply_eb_shrinkage(M_r, p0_c, q0_c, own_mask_c, opp_mask_c, c.eb_shrink, world_w=self._last_world_w)
             if c.dice_adaptive > S:
                 M_raw = torch.zeros((N, W, 9, 9), dtype=torch.float32)
                 M_raw[ir_c0, iw_c0, ia_c0, ib_c0] = cell_means
@@ -1298,7 +1395,7 @@ class BatchedExItSearcher:
         ts = time.perf_counter()
         x_sol, q_sol, v_sol = solve_batched_matrix(
             M_mat, p0_c, q0_c, own_mask_c, opp_mask_c,
-            mode=mode, tau=c.tau, tau_opp=c.tau_opp,
+            mode=mode, tau=c.tau, tau_opp=c.tau_opp, world_w=self._last_world_w,
         )
         self.stats["solve_s"] += time.perf_counter() - ts
         own_mask_d = own_mask_c.to(dev)
@@ -1446,7 +1543,7 @@ class BatchedExItSearcher:
             if c.eb_shrink > 0.0 and W * S >= 2:
                 M_r = torch.zeros((N, W, S, 9, 9), dtype=torch.float32)
                 M_r[ir_c0, iw_c0, :, ia_c0, ib_c0] = vals_cs
-                M_mat = apply_eb_shrinkage(M_r, p0_c, q0_c, own_mask_c, opp_mask_c, c.eb_shrink)
+                M_mat = apply_eb_shrinkage(M_r, p0_c, q0_c, own_mask_c, opp_mask_c, c.eb_shrink, world_w=self._last_world_w)
             else:
                 M_mat = torch.zeros((N, W, 9, 9), dtype=torch.float32)
                 M_mat[ir_c0, iw_c0, ia_c0, ib_c0] = vals_cs.mean(-1)
@@ -1454,7 +1551,7 @@ class BatchedExItSearcher:
             ts = time.perf_counter()
             _, q_sol_c, _ = solve_batched_matrix(
                 M_mat, p0_c, q0_c, own_mask_c, opp_mask_c,
-                mode=c.gumbel_opp_mode, tau=c.tau, tau_opp=c.tau_opp,
+                mode=c.gumbel_opp_mode, tau=c.tau, tau_opp=c.tau_opp, world_w=self._last_world_w,
             )
             self.stats["solve_s"] += time.perf_counter() - ts
             q_sol = q_sol_c.to(dev)
@@ -2189,6 +2286,7 @@ class BatchedExItSearcher:
         tot_visits = torch.zeros((N, 9), dtype=torch.float32)
         centered_w = torch.zeros((N, 9), dtype=torch.float32)
         mean_v_01 = torch.zeros((N,), dtype=torch.float32)
+        ww_cpu = self._last_world_w if self._last_world_w is not None else torch.full((N, W), 1.0 / float(max(1, W)))
         for r in range(N):
             v_sum = 0.0
             vw_cnt = 0.0
@@ -2197,15 +2295,16 @@ class BatchedExItSearcher:
                 nw = node_totN[wid]
                 if nw <= 0.0:
                     continue
+                ww_rw = float(ww_cpu[r, w]) * float(W)
                 vw = sum(own_W[wid]) / nw
-                v_sum += vw
-                vw_cnt += 1.0
+                v_sum += float(ww_cpu[r, w]) * vw
+                vw_cnt += float(ww_cpu[r, w])
                 on = own_N[wid]
                 ow = own_W[wid]
                 for a in range(9):
                     if on[a] > 0.0:
-                        tot_visits[r, a] += on[a]
-                        centered_w[r, a] += ow[a] - on[a] * vw
+                        tot_visits[r, a] += ww_rw * on[a]
+                        centered_w[r, a] += ww_rw * (ow[a] - on[a] * vw)
             mean_v_01[r] = (v_sum / vw_cnt) if vw_cnt > 0.0 else float(v0_cpu[r])
 
         tot_visits = tot_visits.to(dev)
@@ -2346,6 +2445,7 @@ class BatchedExItSearcher:
         crn_group: torch.Tensor | None,
         n_crn: int,
         bank_base: int,
+        depth_override: int | None = None,
     ) -> torch.Tensor:
         """Zero-copy ping-pong GPU-batched diverse simultaneous rollouts of depth `ata_depth`.
         Uses O(M) tree slots independent of rollout depth D. Returns vals [M] float32 on self.device in [-1, 1]."""
@@ -2355,7 +2455,7 @@ class BatchedExItSearcher:
         if M == 0:
             return torch.zeros((0,), dtype=torch.float32, device=dev)
 
-        D = max(1, int(c.ata_depth))
+        D = max(1, int(c.ata_depth if depth_override is None else depth_override))
         eps_o = float(c.roll_eps)
         eps_p = eps_o if c.roll_opp_eps is None else float(c.roll_opp_eps)
         top_p = float(c.roll_top_p)
@@ -2365,7 +2465,8 @@ class BatchedExItSearcher:
         all_g_p = bool((temps_p <= 0.0).all().item())
         any_g_p = bool((temps_p <= 0.0).any().item())
         val_mode = c.ata_val_mode
-        tail_start = 2 if val_mode == "all_post1" else max(2, (D + 1) // 2)
+        td_lam = float(c.ata_td_lambda)
+        tail_start = 1 if val_mode == "td" else (2 if val_mode == "all_post1" else max(2, (D + 1) // 2))
 
         assert bank_base + (3 if c.resolve_faint else 2) * M <= self.tree_cap, (
             f"tree overflow in ataraxos rollout: {bank_base}+{(3 if c.resolve_faint else 2) * M} > {self.tree_cap}"
@@ -2411,7 +2512,7 @@ class BatchedExItSearcher:
         cur_crn = None if crn_group is None else crn_group[act_map]
         bank_idx = 0
 
-        use_accum = val_mode in ("tail", "all_post1")
+        use_accum = val_mode in ("tail", "all_post1", "td")
         val_sum = torch.zeros(M, dtype=torch.float32, device=dev) if use_accum else None
         val_cnt = torch.zeros(M, dtype=torch.float32, device=dev) if use_accum else None
 
@@ -2473,8 +2574,9 @@ class BatchedExItSearcher:
                     torch.where(vo_d, val_o_s, val_p_s),
                 )
                 am_d = act_map.to(dev)
-                val_sum[am_d] += torch.where(has_any, v_st, torch.zeros_like(v_st))
-                val_cnt[am_d] += has_any.float()
+                w_step = (td_lam ** (D - ply)) if val_mode == "td" else 1.0
+                val_sum[am_d] += w_step * torch.where(has_any, v_st, torch.zeros_like(v_st))
+                val_cnt[am_d] += w_step * has_any.float()
 
             a1_s = torch.where(cur_me == 0, act_o, act_p)
             a2_s = torch.where(cur_me == 1, act_o, act_p)
@@ -2536,6 +2638,32 @@ class BatchedExItSearcher:
             self.stats["depth_cnt"] = self.stats.get("depth_cnt", 0) + n_surv
         return vals
 
+    @staticmethod
+    def _ata_paired_eb(
+        V_r: torch.Tensor,
+        p0_c: torch.Tensor,
+        own_mask_c: torch.Tensor,
+        world_w: torch.Tensor,
+        kappa: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """World-weighted paired Empirical-Bayes James-Stein shrinkage across R = W * K rollouts -> (q_raw, q_shrunk)."""
+        N, W, K, _ = V_r.shape
+        R = W * K
+        w_rs = (world_w.unsqueeze(-1) / float(max(1, K))).expand(N, W, K).reshape(N, R)
+        w_rs = w_rs / w_rs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        q_raw = (V_r.view(N, R, 9) * w_rs.unsqueeze(-1)).sum(dim=1)
+        if kappa <= 0.0 or R < 2:
+            return q_raw, q_raw
+        p0n = normalize_masked(p0_c, own_mask_c, floor=1e-12)
+        base_r = (V_r * p0n[:, None, None, :]).sum(dim=-1, keepdim=True)  # [N, W, K, 1]
+        delta_r = (V_r - base_r).view(N, R, 9)
+        mu_b = (base_r.view(N, R) * w_rs).sum(dim=1, keepdim=True)
+        mu_d = (delta_r * w_rs.unsqueeze(-1)).sum(dim=1)
+        var_w = (w_rs.unsqueeze(-1) * (delta_r - mu_d.unsqueeze(1)).pow(2)).sum(dim=1) * (float(R) / float(max(1, R - 1)))
+        se2_d = var_w * (w_rs.pow(2).sum(dim=1, keepdim=True))
+        shrink = (mu_d * mu_d) / (mu_d * mu_d + float(kappa) * se2_d + 1e-12)
+        return q_raw, mu_b + mu_d * shrink
+
     def _search_ataraxos(
         self,
         env,
@@ -2547,16 +2675,18 @@ class BatchedExItSearcher:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Simultaneous-play Ataraxos search (arXiv:2511.07312 adapted with policy diversity & simultaneous MMD).
 
-        Supports three root architectures via `cfg.ata_root`:
+        Supports four root architectures via `cfg.ata_root`:
           - 'paired' : Stratified simultaneous opponent pairing + deep diverse rollouts + Ataraxos Eq. (8) MMD.
-          - 'matrix' : Full k_own x k_opp root matrix via deep diverse rollouts + mmd1 / mmd2 / mmd_eq solver.
-          - 'iter'   : Multi-round Update-Equivalence Simultaneous MMD with fresh diverse rollouts each round.
+          - 'matrix' : Full k_own x k_opp root matrix via deep diverse rollouts + mmd1 / mmd2 / mmd_mix / mmd_eq solver.
+          - 'iter'   : Multi-round Update-Equivalence Simultaneous MMD with accumulated payoffs & EB shrinkage.
+          - 'halve'  : Two-stage Sequential-Halving Equilibrium (wide fast screen -> deep m x k_opp equilibrium).
         """
         c = self.cfg
         N, W, S = int(srows.numel()), c.worlds, c.dice
         dev = self.device
         root_ids, q0, opp_leg, h_opp, _, next_node = self._init_worlds(env, o, srows, W)
         bank_base = next_node  # N * W
+        world_w = self._last_world_w if self._last_world_w is not None else torch.full((N, W), 1.0 / float(max(1, W)))
 
         p0_c, own_leg_c = p0.cpu(), own_leg.cpu()
         q0_c, opp_leg_c = q0.cpu(), opp_leg.cpu()
@@ -2568,14 +2698,13 @@ class BatchedExItSearcher:
         t_o_base = float(c.roll_temp)
         t_p_base = t_o_base if c.roll_opp_temp is None else float(c.roll_opp_temp)
         t_hi = float(c.roll_temp_hi)
-        if t_hi > t_o_base and R > 1:
-            slot_to = torch.linspace(t_o_base, t_hi, R, dtype=torch.float32, device=dev)
-        else:
-            slot_to = torch.full((R,), t_o_base, dtype=torch.float32, device=dev)
-        if t_hi > t_p_base and R > 1:
-            slot_tp = torch.linspace(t_p_base, t_hi, R, dtype=torch.float32, device=dev)
-        else:
-            slot_tp = torch.full((R,), t_p_base, dtype=torch.float32, device=dev)
+
+        def _make_slot_temps(n_slots: int) -> tuple[torch.Tensor, torch.Tensor]:
+            to = torch.linspace(t_o_base, t_hi, n_slots, dtype=torch.float32, device=dev) if (t_hi > t_o_base and n_slots > 1) else torch.full((n_slots,), t_o_base, dtype=torch.float32, device=dev)
+            tp = torch.linspace(t_p_base, t_hi, n_slots, dtype=torch.float32, device=dev) if (t_hi > t_p_base and n_slots > 1) else torch.full((n_slots,), t_p_base, dtype=torch.float32, device=dev)
+            return to, tp
+
+        slot_to, slot_tp = _make_slot_temps(R)
 
         if c.ata_root == "matrix":
             opp_mask_c = select_support(q0_c, opp_leg_c, c.k_opp, c.mass_opp)  # [N, W, 9] CPU
@@ -2606,7 +2735,7 @@ class BatchedExItSearcher:
             if c.ata_eb_shrink > 0.0 and W * S >= 2:
                 M_r = torch.zeros((N, W, S, 9, 9), dtype=torch.float32)
                 M_r[ir0, iw0, :, ia0, ib0] = vals_cs
-                M_mat = apply_eb_shrinkage(M_r, p0_c, q0_c, own_mask_c, opp_mask_c, c.ata_eb_shrink)
+                M_mat = apply_eb_shrinkage(M_r, p0_c, q0_c, own_mask_c, opp_mask_c, c.ata_eb_shrink, world_w=world_w)
             else:
                 M_mat = torch.zeros((N, W, 9, 9), dtype=torch.float32)
                 M_mat[ir0, iw0, ia0, ib0] = vals_cs.mean(-1)
@@ -2615,12 +2744,105 @@ class BatchedExItSearcher:
             x_sol, q_sol, v_sol = solve_ataraxos_matrix(
                 M_mat, p0_c, q0_c, own_mask_c, opp_mask_c,
                 solver=c.ata_solver, beta=c.ata_beta, alpha=c.ata_alpha,
-                beta_opp=c.ata_beta_opp, alpha_opp=c.ata_alpha_opp,
+                beta_opp=c.ata_beta_opp, alpha_opp=c.ata_alpha_opp, world_w=world_w,
             )
             self.stats["solve_s"] += time.perf_counter() - ts
             own_mask_d = own_mask_c.to(dev)
             pol = self._merge_tail_policy(x_sol.to(dev), p0, own_mask_d)
             return pol, q_sol.to(dev), v_sol.to(dev)
+
+        if c.ata_root == "halve":
+            # Stage 1: Screen k_own actions with fast S1xW rollouts to depth D1 against stratified q0
+            S1 = max(1, int(c.ata_halve_s1))
+            D1 = max(1, int(c.ata_halve_d1))
+            R1 = W * S1
+            to1, tp1 = _make_slot_temps(R1)
+            eps_r = float(c.ata_root_opp_eps)
+            unif_opp = opp_leg_c.float() / opp_leg_c.float().sum(-1, keepdim=True).clamp_min(1.0)
+            q_samp = normalize_masked((1.0 - eps_r) * q0_c + eps_r * unif_opp, opp_leg_c, floor=1e-12)
+            b_r1 = self._stratify_opp_actions(q_samp, opp_leg_c, S1)
+
+            ir_a, ia_a = torch.nonzero(own_mask_c, as_tuple=True)
+            A_tot = int(ir_a.numel())
+            ir_c1 = ir_a.repeat_interleave(R1)
+            ia_c1 = ia_a.repeat_interleave(R1).to(torch.uint8)
+            r_idx1 = torch.arange(R1).repeat(A_tot)
+            iw_c1 = r_idx1 // S1
+            ik_c1 = r_idx1 % S1
+            me_c1 = (srows_c[ir_c1] % 2).long()
+            ib_c1 = b_r1[ir_c1, iw_c1, ik_c1]
+            a1_1 = torch.where(me_c1 == 0, ia_c1, ib_c1)
+            a2_1 = torch.where(me_c1 == 1, ia_c1, ib_c1)
+            d_1 = nonzero_seeds((N, W, S1), self.gen)[ir_c1, iw_c1, ik_c1]
+            ir_d1, iw_d1 = ir_c1.to(dev), iw_c1.to(dev)
+            t_slot1 = (ik_c1 * W + iw_c1).to(dev)
+            crn_g1 = (ir_c1 * R1 + r_idx1) if c.ata_crn_rollout else None
+            vals1 = self._rollout_batch(
+                env, root_ids[ir_c1, iw_c1], a1_1, a2_1, d_1, me_c1,
+                None if h_own is None else h_own[ir_d1],
+                None if h_opp is None else h_opp[ir_d1, iw_d1],
+                to1[t_slot1], tp1[t_slot1], crn_g1, N * R1, bank_base, depth_override=D1,
+            )
+            V_r1 = torch.zeros((N, W, S1, 9), dtype=torch.float32)
+            V_r1[ir_a, :, :, ia_a] = vals1.cpu().view(A_tot, W, S1)
+            q1_raw, q1_sh = self._ata_paired_eb(V_r1, p0_c, own_mask_c, world_w, c.ata_eb_shrink)
+
+            # Rank own actions by Stage-1 Ataraxos MMD score and keep top m survivors
+            m_keep = max(1, min(int(c.ata_halve_m), 9))
+            sc1 = (q1_sh + float(c.ata_beta) * p0_c.clamp_min(1e-12).log()).masked_fill(~own_mask_c, float("-inf"))
+            top_a = torch.argsort(sc1, dim=-1, descending=True)[:, :m_keep]
+            surv_mask_c = torch.zeros_like(own_mask_c)
+            surv_mask_c.scatter_(1, top_a, True)
+            surv_mask_c &= own_mask_c
+
+            # Stage 2: Deep m x k_opp simultaneous equilibrium rollouts on ONLY surviving moves
+            opp_mask_c = select_support(q0_c, opp_leg_c, c.k_opp, c.mass_opp)
+            cells2 = surv_mask_c[:, None, :, None] & opp_mask_c[:, :, None, :]
+            ir0, iw0, ia0, ib0 = torch.nonzero(cells2, as_tuple=True)
+            C2 = int(ir0.numel())
+            ir_c2 = ir0.repeat_interleave(S)
+            iw_c2 = iw0.repeat_interleave(S)
+            ia_c2 = ia0.repeat_interleave(S).to(torch.uint8)
+            ib_c2 = ib0.repeat_interleave(S).to(torch.uint8)
+            ik_c2 = torch.arange(S).repeat(C2)
+            me_c2 = (srows_c[ir_c2] % 2).long()
+            a1_2 = torch.where(me_c2 == 0, ia_c2, ib_c2)
+            a2_2 = torch.where(me_c2 == 1, ia_c2, ib_c2)
+            d_2 = nonzero_seeds((N, W, S), self.gen)[ir_c2, iw_c2, ik_c2]
+            ir_d2, iw_d2 = ir_c2.to(dev), iw_c2.to(dev)
+            r_slot2 = (ik_c2 * W + iw_c2).to(dev)
+            crn_g2 = (ir_c2 * R + iw_c2 * S + ik_c2) if c.ata_crn_rollout else None
+            vals2 = self._rollout_batch(
+                env, root_ids[ir_c2, iw_c2], a1_2, a2_2, d_2, me_c2,
+                None if h_own is None else h_own[ir_d2],
+                None if h_opp is None else h_opp[ir_d2, iw_d2],
+                slot_to[r_slot2], slot_tp[r_slot2], crn_g2, N * R, bank_base,
+            )
+            vals2_cs = vals2.cpu().view(C2, S)
+            if c.ata_eb_shrink > 0.0 and W * S >= 2:
+                M_r2 = torch.zeros((N, W, S, 9, 9), dtype=torch.float32)
+                M_r2[ir0, iw0, :, ia0, ib0] = vals2_cs
+                M_surv = apply_eb_shrinkage(M_r2, p0_c, q0_c, surv_mask_c, opp_mask_c, c.ata_eb_shrink, world_w=world_w)
+            else:
+                M_surv = torch.zeros((N, W, 9, 9), dtype=torch.float32)
+                M_surv[ir0, iw0, ia0, ib0] = vals2_cs.mean(-1)
+
+            ts = time.perf_counter()
+            x_surv, q_surv, _ = solve_ataraxos_matrix(
+                M_surv, p0_c, q0_c, surv_mask_c, opp_mask_c,
+                solver=c.ata_halve_solver, beta=c.ata_beta, alpha=c.ata_alpha,
+                beta_opp=c.ata_beta_opp, alpha_opp=c.ata_alpha_opp, world_w=world_w,
+            )
+            # Align eliminated Stage-1 moves with Stage-2 calibrated value baseline, then finalize full MMD
+            surv_p = normalize_masked(p0_c, surv_mask_c, floor=1e-12)
+            v_shift = (surv_p * (q_surv - q1_sh)).sum(dim=-1, keepdim=True)
+            q_comb = torch.where(surv_mask_c, q_surv, q1_sh + v_shift)
+            x_sol, _ = ataraxos_mmd_update(q_comb, p0_c, own_mask_c, c.ata_beta, c.ata_alpha)
+            self.stats["solve_s"] += time.perf_counter() - ts
+            own_mask_d = own_mask_c.to(dev)
+            pol = self._merge_tail_policy(x_sol.to(dev), p0, own_mask_d)
+            q_d = torch.where(surv_mask_c, q_surv, q1_raw).to(dev)
+            return pol, q_d, (pol * q_d).sum(-1)
 
         # Shared index layout for 'paired' and 'iter': pair EVERY candidate own action a with all (W, S) slots!
         ir_a, ia_a = torch.nonzero(own_mask_c, as_tuple=True)  # [A_tot] CPU
@@ -2655,29 +2877,14 @@ class BatchedExItSearcher:
                 temps_o_j, temps_p_j, crn_g, N * R, bank_base,
             )
             vals_mat = vals.cpu().view(A_tot, W, S)  # [A_tot, W, S]
+            V_r = torch.zeros((N, W, S, 9), dtype=torch.float32)
+            V_r[ir_a, :, :, ia_a] = vals_mat
             if c.ata_root_is_weight and eps_r > 0.0:
                 b_long = b_r.long()
-                w_is = q0_c.gather(-1, b_long) / q_samp.gather(-1, b_long).clamp_min(1e-8)  # [N, W, S]
-                w_is = w_is / w_is.sum(dim=(1, 2), keepdim=True).clamp_min(1e-12)
-                q_a = (vals_mat * w_is[ir_a]).sum(dim=(1, 2))
-            else:
-                q_a = vals_mat.mean(dim=(1, 2))
-
-            q_est = torch.zeros((N, 9), dtype=torch.float32)
-            q_est[ir_a, ia_a] = q_a
-            if c.ata_eb_shrink > 0.0 and R >= 2:
-                # Empirical-Bayes James-Stein paired-SE shrinkage: crush MC noise flips, keep real tactical gains!
-                V_r = torch.zeros((N, W, S, 9), dtype=torch.float32)
-                V_r[ir_a, :, :, ia_a] = vals_mat
-                p0n = normalize_masked(p0_c, own_mask_c, floor=1e-12)
-                base_r = (V_r * p0n[:, None, None, :]).sum(dim=-1, keepdim=True)  # [N, W, S, 1]
-                delta_r = (V_r - base_r).view(N, R, 9)
-                mu_d = delta_r.mean(dim=1)
-                se2_d = delta_r.var(dim=1, unbiased=True) / float(R)
-                shrink = (mu_d * mu_d) / (mu_d * mu_d + float(c.ata_eb_shrink) * se2_d + 1e-12)
-                q_for_mmd = base_r.mean(dim=(1, 2)) + mu_d * shrink
-            else:
-                q_for_mmd = q_est
+                w_is = q0_c.gather(-1, b_long) / q_samp.gather(-1, b_long).clamp_min(1e-8)
+                w_is = w_is / w_is.sum(dim=-1, keepdim=True).clamp_min(1e-12) * float(S)
+                V_r = V_r * w_is.unsqueeze(-1)
+            q_est, q_for_mmd = self._ata_paired_eb(V_r, p0_c, own_mask_c, world_w, c.ata_eb_shrink)
             ts = time.perf_counter()
             x_sol, _ = ataraxos_mmd_update(q_for_mmd, p0_c, own_mask_c, c.ata_beta, c.ata_alpha)
             self.stats["solve_s"] += time.perf_counter() - ts
@@ -2686,7 +2893,7 @@ class BatchedExItSearcher:
             q_d = q_est.to(dev)
             return pol, q_d, (pol * q_d).sum(-1)
 
-        # ata_root == "iter": Multi-round Update-Equivalence Simultaneous MMD with fresh diverse rollouts each round!
+        # ata_root == "iter": Multi-round Simultaneous Equilibrium MMD with cumulative EB payoffs & world weighting
         T = max(1, int(c.ata_rounds))
         b_opp = c.ata_beta if c.ata_beta_opp is None else float(c.ata_beta_opp)
         a_opp = c.ata_alpha if c.ata_alpha_opp is None else float(c.ata_alpha_opp)
@@ -2697,7 +2904,7 @@ class BatchedExItSearcher:
         lx = x.clamp_min(1e-30).log()
         y = normalize_masked(q0_c, opp_leg_c, floor=1e-12)
         ly = y.clamp_min(1e-30).log()
-        q_acc = torch.zeros((N, 9), dtype=torch.float32)
+        V_rounds: list[torch.Tensor] = []
 
         for _rnd in range(T):
             q_samp = normalize_masked((1.0 - eps_r) * y + eps_r * unif_opp, opp_leg_c, floor=1e-12)
@@ -2718,11 +2925,11 @@ class BatchedExItSearcher:
             if c.ata_root_is_weight and eps_r > 0.0:
                 b_long = b_r.long()
                 w_is = y.gather(-1, b_long) / q_samp.gather(-1, b_long).clamp_min(1e-8)
-                w_is = w_is / w_is.sum(dim=(1, 2), keepdim=True).clamp_min(1e-12)
-                q_own_t = (V_r * w_is.unsqueeze(-1)).sum(dim=(1, 2))
-            else:
-                q_own_t = V_r.mean(dim=(1, 2))  # [N, 9]
-            q_acc = q_own_t
+                w_is = w_is / w_is.sum(dim=-1, keepdim=True).clamp_min(1e-12) * float(S)
+                V_r = V_r * w_is.unsqueeze(-1)
+            V_rounds.append(V_r)
+            V_cat = torch.cat(V_rounds, dim=2)
+            q_own_cum, q_own_sh = self._ata_paired_eb(V_cat, p0_c, own_mask_c, world_w, c.ata_eb_shrink)
 
             # Exact Rao-Blackwellized opponent payoff for each sampled (n, w, s) against our current mixed policy x
             u_opp_r = -(V_r * x[:, None, None, :]).sum(dim=-1)  # [N, W, S]
@@ -2739,13 +2946,15 @@ class BatchedExItSearcher:
             )
 
             ts = time.perf_counter()
-            x, lx = ataraxos_mmd_update(q_own_t, p0_c, own_mask_c, c.ata_beta, c.ata_alpha, prev_logp=lx, eta=eta_o)
+            x, lx = ataraxos_mmd_update(q_own_sh, p0_c, own_mask_c, c.ata_beta, c.ata_alpha, prev_logp=lx, eta=eta_o)
             y, ly = ataraxos_mmd_update(adv_opp, q0_c, opp_leg_c, b_opp, a_opp, prev_logp=ly, eta=eta_p)
             self.stats["solve_s"] += time.perf_counter() - ts
 
+        q_final_raw, q_final_sh = self._ata_paired_eb(torch.cat(V_rounds, dim=2), p0_c, own_mask_c, world_w, c.ata_eb_shrink)
+        x_fin, _ = ataraxos_mmd_update(q_final_sh, p0_c, own_mask_c, c.ata_beta, c.ata_alpha)
         own_mask_d = own_mask_c.to(dev)
-        pol = self._merge_tail_policy(x.to(dev), p0, own_mask_d)
-        q_d = q_acc.to(dev)
+        pol = self._merge_tail_policy(x_fin.to(dev), p0, own_mask_d)
+        q_d = q_final_raw.to(dev)
         return pol, q_d, (pol * q_d).sum(-1)
 
 

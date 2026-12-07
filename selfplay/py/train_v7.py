@@ -576,10 +576,12 @@ def main() -> None:
     ap.add_argument("--exit-puct-select", choices=("ucb", "mmd"), default="ucb")
     ap.add_argument("--exit-gumbel-sims", type=int, default=16)
     ap.add_argument("--exit-gumbel-m", type=int, default=4)
-    ap.add_argument("--exit-ata-root", choices=("paired", "matrix", "iter"), default="paired")
+    ap.add_argument("--exit-ata-root", choices=("paired", "matrix", "iter", "halve"), default="paired")
     ap.add_argument("--exit-ata-depth", type=int, default=4)
+    ap.add_argument("--exit-ata-val-mode", choices=("leaf", "tail", "all_post1", "td"), default="leaf")
     ap.add_argument("--exit-ata-beta", type=float, default=0.04)
     ap.add_argument("--exit-ata-alpha", type=float, default=0.004)
+    ap.add_argument("--exit-belief-world-w", type=float, default=0.0)
     ap.add_argument("--exit-roll-temp", type=float, default=1.0)
     ap.add_argument("--exit-roll-temp-hi", type=float, default=0.0)
     ap.add_argument("--exit-score-util-w", type=float, default=0.0)
@@ -811,8 +813,8 @@ def main() -> None:
             gumbel_sims=args.exit_gumbel_sims, gumbel_m=args.exit_gumbel_m,
             dice_adaptive=args.exit_dice_adaptive, dice_var_thresh=args.exit_dice_var_thresh,
             eb_shrink=args.exit_eb_shrink, ata_eb_shrink=args.exit_eb_shrink,
-            ata_root=args.exit_ata_root, ata_depth=args.exit_ata_depth,
-            ata_beta=args.exit_ata_beta, ata_alpha=args.exit_ata_alpha,
+            ata_root=args.exit_ata_root, ata_depth=args.exit_ata_depth, ata_val_mode=args.exit_ata_val_mode,
+            ata_beta=args.exit_ata_beta, ata_alpha=args.exit_ata_alpha, belief_world_w=args.exit_belief_world_w,
             roll_temp=args.exit_roll_temp, roll_temp_hi=args.exit_roll_temp_hi,
             score_util_w=args.exit_score_util_w, score_util_scale=args.exit_score_util_scale,
             regret_warm_w=args.exit_regret_warm,
