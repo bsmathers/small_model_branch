@@ -662,23 +662,16 @@ def targets(b: dict, boot: dict, lam_adv: float, lam_val: float, probs_key: str 
     dev = b["valid"].device
     probs = b[probs_key].float()
     v = probs[..., 0] - probs[..., 1]
-    rows_ar = torch.arange(R, device=dev)
-    player_is_p1 = (rows_ar & 1) == 0
-    game = rows_ar // 2
-    opp = rows_ar ^ 1
+    player = torch.arange(R, device=dev) % 2
+    game = torch.arange(R, device=dev) // 2
     adv = torch.zeros(T, R, device=dev)
     tgt = torch.zeros(T, R, 3, device=dev)
-    # Precompute [T, R] ended/mine/onehot once outside the backward loop
-    ended_all = b["ended"][:, game]
-    o_all = b["outcome"][:, game]
-    mine_all = torch.where(player_is_p1[None, :], o_all, -o_all)
-    mine_f_all = mine_all.float()
-    onehot_all = torch.stack([(mine_all == 1), (mine_all == -1), (mine_all == 0)], -1).float()
     # the successor of each row's latest decision: the bootstrap (a running game), or nothing (own value: no signal).
     # When row r is waiting on an opponent's forced switch after a KO at the iteration boundary, opponent r^1 has a valid
     # non-first decision in the same game: bootstrap r from 1 - P_opp (win/loss swapped) so the KO signal is not dropped.
     has = boot["valid"] & ~boot["first"]
     bp = boot[probs_key].float()
+    opp = torch.arange(R, device=dev) ^ 1
     opp_has = boot.get("raw_valid", boot["valid"])[opp] & ~boot["first"][opp]
     use_opp = ~has & opp_has
     bp_eff = torch.where(use_opp[:, None], bp[opp][:, [1, 0, 2]], bp)
@@ -686,18 +679,17 @@ def targets(b: dict, boot: dict, lam_adv: float, lam_val: float, probs_key: str 
     next_v = torch.where(has_eff, bp_eff[:, 0] - bp_eff[:, 1], torch.full((R,), float("nan"), device=dev))
     next_p = torch.where(has_eff[:, None], bp_eff, torch.full((R, 3), float("nan"), device=dev))
     next_g = next_p.clone()
-    zero_r = torch.zeros(R, device=dev)
-    next_a = zero_r
+    next_a = torch.zeros(R, device=dev)
     for t in range(T - 1, -1, -1):
-        ended = ended_all[t]
-        ended_2d = ended[:, None]
-        onehot = onehot_all[t]
-        next_v = torch.where(ended, mine_f_all[t], next_v)
-        next_p = torch.where(ended_2d, onehot, next_p)
-        next_g = torch.where(ended_2d, onehot, next_g)
-        next_a = torch.where(ended, zero_r, next_a)
+        ended = b["ended"][t][game]
+        o = b["outcome"][t][game].long()  # P1's side: 1, -1, 0
+        mine = torch.where(player == 0, o, -o)
+        onehot = torch.stack([(mine == 1), (mine == -1), (mine == 0)], -1).float()
+        next_v = torch.where(ended, mine.float(), next_v)
+        next_p = torch.where(ended[:, None], onehot, next_p)
+        next_g = torch.where(ended[:, None], onehot, next_g)
+        next_a = torch.where(ended, torch.zeros_like(next_a), next_a)
         valid = b["valid"][t]
-        valid_2d = valid[:, None]
         vt = v[t]
         nv = torch.where(torch.isnan(next_v), vt, next_v)
         if dice:
@@ -705,15 +697,14 @@ def targets(b: dict, boot: dict, lam_adv: float, lam_val: float, probs_key: str 
             use = b["dice_ok"][t] & immediate
             nv = torch.where(use, b["dice_v"][t], nv)
         a_t = (nv - vt - (luck[t] if luck is not None else 0.0)) + lam_adv * next_a
-        pt = probs[t]
-        np_ = torch.where(torch.isnan(next_p), pt, next_p)
-        ng = torch.where(torch.isnan(next_g), pt, next_g)
+        np_ = torch.where(torch.isnan(next_p), probs[t], next_p)
+        ng = torch.where(torch.isnan(next_g), probs[t], next_g)
         g_t = (1 - lam_val) * np_ + lam_val * ng
         adv[t] = torch.where(valid, a_t, 0.0)
-        tgt[t] = torch.where(valid_2d, g_t, 0.0)
+        tgt[t] = torch.where(valid[:, None], g_t, 0.0)
         next_v = torch.where(valid, vt, next_v)
-        next_p = torch.where(valid_2d, pt, next_p)
-        next_g = torch.where(valid_2d, g_t, next_g)
+        next_p = torch.where(valid[:, None], probs[t], next_p)
+        next_g = torch.where(valid[:, None], g_t, next_g)
         next_a = torch.where(valid, a_t, next_a)
     return adv, tgt
 
@@ -780,21 +771,6 @@ def set_cumulant_targets(b: dict, boot: dict, models: tuple) -> dict:
     return {"known": float(ok.sum() / b["valid"].sum().clamp_min(1))}
 
 
-def _fast_quantile(x: torch.Tensor, q: float) -> float:
-    """Exact linear-interpolation quantile via torch.sort (180x faster than torch.quantile on MPS; fast radix sort on CUDA)."""
-    n = x.numel()
-    if n == 1:
-        return float(x[0])
-    s, _ = torch.sort(x)
-    pos = q * (n - 1)
-    lo = int(pos)
-    hi = min(lo + 1, n - 1)
-    if lo == hi:
-        return float(s[lo])
-    vals = s[lo:hi + 1].tolist()
-    return vals[0] + (pos - lo) * (vals[1] - vals[0])
-
-
 def cap_and_filter(adv: torch.Tensor, eligible: torch.Tensor, cap_quantile: float, filter_quantile: float, filter_min: float,
                    rescale: str = "none", adv_norm: bool = False, adv_z_clip: float = 4.0, adv_target_rms: float = 0.10):
     """Winsorizes/standardizes the advantages and selects the decisions to train on.
@@ -804,52 +780,42 @@ def cap_and_filter(adv: torch.Tensor, eligible: torch.Tensor, cap_quantile: floa
       matching raw win-rate advantage scale) so policy-vs-magnet and policy-vs-KL balance stays invariant across both
       iterations and filter_quantile choices.
     Returns (advantages to train on, keep mask, threshold, cap, scale; cap is inf when not capping)."""
-    elig_idx = torch.nonzero(eligible.reshape(-1), as_tuple=False).squeeze(1)
-    n_elig = elig_idx.numel()
-    if n_elig == 0:
+    absadv = adv.abs()[eligible].float()
+    if absadv.numel() == 0:
         return adv, eligible & False, filter_min, float("inf"), 1.0
-    raw_vals = adv.reshape(-1).index_select(0, elig_idx).float()
-    abs_vals = raw_vals.abs()
-    sample = abs_vals if n_elig <= 1_000_000 else abs_vals[torch.randperm(n_elig, device=adv.device)[:1_000_000]]
-    cap = _fast_quantile(sample, cap_quantile) if cap_quantile < 1.0 else float("inf")
+    sample = absadv[torch.randperm(absadv.numel(), device=adv.device)[:1_000_000]]
+    cap = float(torch.quantile(sample, cap_quantile)) if cap_quantile < 1.0 else float("inf")
+    raw = adv
     if cap < float("inf"):
         adv = adv.clamp(-cap, cap)
-        vals = raw_vals.clamp(-cap, cap)
         sample = sample.clamp_max(cap)
-    else:
-        vals = raw_vals
     if adv_norm:
+        vals = adv[eligible].float()
         mu, sd = vals.mean(), vals.std().clamp_min(1e-6)
         adv = (adv - mu) / sd
-        zvals = (vals - mu) / sd
         if adv_z_clip > 0:
             adv = adv.clamp(-adv_z_clip, adv_z_clip)
-            zvals = zvals.clamp(-adv_z_clip, adv_z_clip)
         if filter_quantile > 0.0:
-            zabs = zvals.abs()
-            zsample = zabs if n_elig <= 1_000_000 else zabs[torch.randperm(n_elig, device=adv.device)[:1_000_000]]
-            thr = max(_fast_quantile(zsample, filter_quantile), filter_min)
+            zabs = adv.abs()[eligible].float()
+            zsample = zabs[torch.randperm(zabs.numel(), device=adv.device)[:1_000_000]]
+            thr = max(float(torch.quantile(zsample, filter_quantile)), filter_min)
             keep = eligible & (adv.abs() >= thr)
-            kept_z = zvals[zabs >= thr]
         else:
             thr = 0.0
             keep = eligible.clone()
-            kept_z = zvals
         scale = 1.0
-        if kept_z.numel() > 0 and adv_target_rms > 0:
-            rms_k = float((kept_z ** 2).mean().clamp_min(1e-12).sqrt())
+        if bool(keep.any()) and adv_target_rms > 0:
+            rms_k = float((adv[keep].float() ** 2).mean().clamp_min(1e-12).sqrt())
             scale = adv_target_rms / rms_k
             adv = adv * scale
         return adv, keep, thr, cap, scale
-    thr = max(_fast_quantile(sample, filter_quantile), filter_min)
+    thr = max(float(torch.quantile(sample, filter_quantile)), filter_min)
     keep = eligible & (adv.abs() >= thr)
     scale = 1.0
-    if rescale == "rms" and cap < float("inf"):
-        km = vals.abs() >= thr
-        if bool(km.any()):
-            scale = float(((raw_vals[km] ** 2).mean() / (vals[km] ** 2).mean().clamp_min(1e-30)).sqrt())
-            scale = min(scale, 2.0)  # (a safeguard: a small iteration with a few huge game-end advantages could inflate it)
-            adv = adv * scale
+    if rescale == "rms" and cap < float("inf") and bool(keep.any()):
+        scale = float(((raw[keep].float() ** 2).mean() / (adv[keep].float() ** 2).mean().clamp_min(1e-30)).sqrt())
+        scale = min(scale, 2.0)  # (a safeguard: a small iteration with a few huge game-end advantages could inflate it)
+        adv = adv * scale
     elif rescale not in ("none", "rms"):
         raise ValueError(f"rescale: {rescale}")
     return adv, keep, thr, cap, scale

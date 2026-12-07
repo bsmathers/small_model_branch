@@ -62,7 +62,6 @@ def _load(path: Path) -> ctypes.CDLL:
     lib.pkrl_pool_sizes.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32 * 2)]
     lib.pkrl_pool_sizes_multi.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32 * 4)]
     lib.pkrl_set_paired.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-    lib.pkrl_set_skip_events.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     lib.pkrl_set_team_det.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     lib.pkrl_set_scenario_frac.argtypes = [ctypes.c_void_p, ctypes.c_float]
     lib.pkrl_set_scenario_frac.restype = ctypes.c_int32
@@ -80,9 +79,6 @@ def _load(path: Path) -> ctypes.CDLL:
     lib.pkrl_tree_root.restype = ctypes.c_int32
     lib.pkrl_tree_step.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 5 + [ctypes.POINTER(_Buffers)]
     lib.pkrl_tree_step.restype = ctypes.c_int32
-    lib.pkrl_duel_snapshot.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
-                                      ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
-    lib.pkrl_duel_snapshot.restype = ctypes.c_int32
     return lib
 
 
@@ -150,21 +146,17 @@ class Env:
     def step(self, actions: torch.Tensor, resign: torch.Tensor | None = None) -> dict:
         """actions: [rows] uint8 (a policy slot per valid, unforced row), on any device.
         Optional resign: [n_games] int8 (+1 = P1 wins, -1 = P2 wins, 0 = continue)."""
-        act_ref = None
         if actions.device.type != "cpu" or actions.dtype != torch.uint8:
             self._actions.copy_(actions.to(torch.uint8), non_blocking=False)
             ptr = self._actions.data_ptr()
         else:
-            act_ref = actions.contiguous()
-            ptr = act_ref.data_ptr()
-        res_ref = None
+            ptr = actions.contiguous().data_ptr()
         if resign is not None:
             if resign.device.type != "cpu" or resign.dtype != torch.int8:
                 self._resign.copy_(resign.to(torch.int8), non_blocking=False)
                 rptr = self._resign.data_ptr()
             else:
-                res_ref = resign.contiguous()
-                rptr = res_ref.data_ptr()
+                rptr = resign.contiguous().data_ptr()
             code = self.lib.pkrl_step_resign(self.handle, ctypes.c_void_p(ptr), ctypes.c_void_p(rptr), ctypes.byref(self._bufs))
         else:
             code = self.lib.pkrl_step(self.handle, ctypes.c_void_p(ptr), ctypes.byref(self._bufs))
@@ -281,32 +273,12 @@ class Env:
             raise ValueError("paired games need an even number of games")
         self.lib.pkrl_set_paired(self.handle, 1 if on else 0)
 
-    def set_skip_events(self, on: bool = True) -> None:
-        """Skip battle protocol logging and event decoding (for stateless LoxiasModel without recurrent opponents)."""
-        self.lib.pkrl_set_skip_events(self.handle, 1 if on else 0)
-
     def damage(self, specs: torch.Tensor) -> torch.Tensor:
         """The damage formula of the damage matrix (env.zig pkrl_damage, for tests): specs [n, 24] int32 -> HP points [n]."""
         specs = specs.to(torch.int32).contiguous()
         out = torch.zeros(specs.shape[0], dtype=torch.float64)
         self.lib.pkrl_damage(self.handle, specs.shape[0], specs.data_ptr(), out.data_ptr())
         return out
-
-    def duel_snapshot(self, game: int, player: int) -> tuple[str, list[int]]:
-        """Export redacted duel JSON snapshot and legal choice->policy slot map for active `(game, player)`."""
-        buf = getattr(self, "_snap_buf", None)
-        if buf is None:
-            buf = self._snap_buf = ctypes.create_string_buffer(32768)
-            self._snap_slots = (ctypes.c_uint8 * 16)()
-            self._snap_n_legal = ctypes.c_uint32(0)
-        n = self.lib.pkrl_duel_snapshot(
-            self.handle, int(game), int(player), buf, len(buf), self._snap_slots, ctypes.byref(self._snap_n_legal),
-        )
-        if n < 0:
-            raise RuntimeError(self.lib.pkrl_error().decode())
-        if n == 0:
-            return "", []
-        return buf.raw[:n].decode("utf-8"), [int(self._snap_slots[i]) for i in range(self._snap_n_legal.value)]
 
     def pool_sizes(self) -> tuple[int, int]:
         out = (ctypes.c_uint32 * 2)()
