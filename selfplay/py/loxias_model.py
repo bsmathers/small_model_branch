@@ -102,7 +102,13 @@ class LoxiasBlock(nn.Module):
             q = self.q_norm(q)
             k = self.k_norm(k)
         bias = attn_bias if (attn_bias is None or attn_bias.dtype == q.dtype) else attn_bias.to(q.dtype)
-        a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
+        if q.device.type == "mps":
+            att = torch.matmul(q, k.transpose(-2, -1)) * ((d // self.heads) ** -0.5)
+            if bias is not None:
+                att = att + bias
+            a = torch.matmul(torch.softmax(att, dim=-1), v)
+        else:
+            a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         x = x + self.proj(a.transpose(1, 2).reshape(b, n, d))
         return x + self.ff2(F.gelu(self.ff1(self.norm2(x))))
 

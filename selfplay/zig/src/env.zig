@@ -818,6 +818,124 @@ pub export fn pkrl_rescore_1v1(
     return @intCast(2 * n_pick);
 }
 
+/// Zero-leak exact 1v1 solver on determinized tree nodes `env.tree[node_ids[i]]`.
+/// Only reads determinized tree copies (never `env.games`). For each node `i` whose battle is 1v1
+/// and non-terminal with an unforced decision for `sides[i]`, solves with `eg1v1.Solver.solveRoot`
+/// and writes `out_solved[i]=1`, `out_vals[i]` in [0,1], `out_pol[9i..9i+9]`, and `out_q[9i..9i+9]`.
+pub export fn pkrl_solve_1v1_nodes(
+    env: *Env,
+    n_u32: u32,
+    node_ids: [*]const i32,
+    sides: [*]const u8,
+    seeds: [*]const u64,
+    node_budget: u32,
+    out_solved: [*]u8,
+    out_vals: [*]f32,
+    out_pol: [*]f32,
+    out_q: [*]f32,
+) u32 {
+    const n: usize = @intCast(n_u32);
+    if (n == 0 or env.tree.len == 0) return 0;
+    var active_idx: [512]usize = undefined;
+    var n_act: usize = 0;
+    for (0..n) |i| {
+        out_solved[i] = 0;
+        out_vals[i] = 0.5;
+        for (0..SLOTS) |s| {
+            out_pol[i * SLOTS + s] = 0.0;
+            out_q[i * SLOTS + s] = 0.5;
+        }
+        const nid = node_ids[i];
+        if (nid < 0 or @as(usize, @intCast(nid)) >= env.tree.len) continue;
+        const g = &env.tree[@intCast(nid)];
+        const side: usize = @min(@as(usize, sides[i]), 1);
+        if (g.result.type == .None and g.players[side].row and !g.players[side].forced and eg1v1.is1v1(&g.battle)) {
+            if (n_act < active_idx.len) {
+                active_idx[n_act] = i;
+                n_act += 1;
+            }
+        }
+    }
+    if (n_act == 0) return 0;
+
+    const SolveJob = struct {
+        env: *Env,
+        idxs: []const usize,
+        node_ids: [*]const i32,
+        sides: [*]const u8,
+        seeds: [*]const u64,
+        budget: u32,
+        out_solved: [*]u8,
+        out_vals: [*]f32,
+        out_pol: [*]f32,
+        out_q: [*]f32,
+        fn runJob(j: *@This()) void {
+            var solver = eg1v1.Solver{};
+            for (j.idxs) |i| {
+                const g = &j.env.tree[@intCast(j.node_ids[i])];
+                const side: usize = @min(@as(usize, j.sides[i]), 1);
+                const pl = &g.players[side];
+                const sol = solver.solveRoot(&g.battle, g.result, j.budget, j.seeds[i]);
+                const n_c = if (side == 0) sol.n1 else sol.n2;
+                if (n_c == 0) continue;
+                const p_arr = if (side == 0) &sol.p1 else &sol.p2;
+                const q_arr = if (side == 0) &sol.q1 else &sol.q2;
+                const c_arr = if (side == 0) &sol.c1 else &sol.c2;
+                var p_sum: f32 = 0.0;
+                for (0..SLOTS) |s| {
+                    const ci = pl.slot_choice[s];
+                    if (ci == NONE) continue;
+                    const want = pl.choices[ci];
+                    for (0..n_c) |k| {
+                        if (c_arr[k].type == want.type and c_arr[k].data == want.data) {
+                            j.out_pol[i * SLOTS + s] = p_arr[k];
+                            j.out_q[i * SLOTS + s] = q_arr[k];
+                            p_sum += p_arr[k];
+                            break;
+                        }
+                    }
+                }
+                if (p_sum > 1e-6) {
+                    for (0..SLOTS) |s| j.out_pol[i * SLOTS + s] /= p_sum;
+                    j.out_vals[i] = if (side == 0) sol.val else (1.0 - sol.val);
+                    j.out_solved[i] = 1;
+                }
+            }
+        }
+    };
+
+    const n_thr = @min(@min(env.threads, 8), n_act);
+    var sjobs: [8]SolveJob = undefined;
+    for (0..n_thr) |t| {
+        const lo = n_act * t / n_thr;
+        const hi = n_act * (t + 1) / n_thr;
+        sjobs[t] = .{
+            .env = env,
+            .idxs = active_idx[lo..hi],
+            .node_ids = node_ids,
+            .sides = sides,
+            .seeds = seeds,
+            .budget = node_budget,
+            .out_solved = out_solved,
+            .out_vals = out_vals,
+            .out_pol = out_pol,
+            .out_q = out_q,
+        };
+    }
+    const Dispatch = struct {
+        fn call(raw: *anyopaque, k: usize) void {
+            const arr: *[8]SolveJob = @ptrCast(@alignCast(raw));
+            SolveJob.runJob(&arr[k]);
+        }
+    };
+    if (n_thr <= 1) {
+        SolveJob.runJob(&sjobs[0]);
+    } else {
+        env.worker_pool.dispatch(n_thr, Dispatch.call, @ptrCast(&sjobs));
+    }
+    return @intCast(n_act);
+}
+
 // ---------------------------------------------------------------- parallel stepping
 
 const Job = struct { env: *Env, actions: ?[*]const u8, resign: ?[*]const i8 = null, bufs: *const Buffers, lo: usize, hi: usize, tid: usize = 0, stats: Stats = .{}, err: ?anyerror = null };
@@ -1873,17 +1991,27 @@ fn treeStep(tj: *TreeJob, i: usize) !void {
     }
     if (tj.seeds[i] != 0) game.battle.rng = @TypeOf(game.battle.rng).init(tj.seeds[i]);
     const before = game.battle;
-    var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
-    var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
-    const result = game.battle.update(c[0], c[1], &options) catch {
-        bufs.ended[i] = 1;
-        bufs.outcome[i] = 2;
-        return;
+    const result = if (env.skip_events) blk: {
+        var options = pkmn.battle.options(pkmn.protocol.NULL, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
+        break :blk game.battle.update(c[0], c[1], &options) catch {
+            bufs.ended[i] = 1;
+            bufs.outcome[i] = 2;
+            return;
+        };
+    } else blk: {
+        var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
+        var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
+        const r = game.battle.update(c[0], c[1], &options) catch {
+            bufs.ended[i] = 1;
+            bufs.outcome[i] = 2;
+            return;
+        };
+        readLog(&tj.job, game, writer.buffer[0..writer.pos]);
+        break :blk r;
     };
     game.result = result;
     for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
-    readLog(&tj.job, game, writer.buffer[0..writer.pos]);
     if (result.type != .None or game.battle.turn > env.max_turns) {
         bufs.ended[i] = 1;
         bufs.outcome[i] = switch (result.type) {

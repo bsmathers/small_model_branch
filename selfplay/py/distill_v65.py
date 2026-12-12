@@ -57,6 +57,42 @@ def parse_team_mix(teams_a: str, teams_b: str, teams_c: str, shares_str: str) ->
     return dirs, tuple(raw_w)
 
 
+class _PVTeacherAdapter(torch.nn.Module):
+    """Wraps a PolicyValueModel (`pv:weights_10000.pt`) to match SelfPlayModel's `.step(...)` distillation API."""
+
+    def __init__(self, pv_player: evalmod.PolicyValuePlayer):
+        super().__init__()
+        self.pv_player = pv_player
+        self.model = pv_player.model
+        self.cfg = pv_player.model.cfg
+
+    def step(self, ids, floats, ev, nev, legal, h_prev):
+        ids_d = {k: v.long() for k, v in evalmod._split(ids, evalmod._ID_LAYOUT).items()}
+        fl_d = evalmod._split(floats[:, :175].float(), evalmod._FLOAT_LAYOUT)
+        tokens = self.model.observation_tokens(ids_d, fl_d)
+        logits, val, h_new = self.model.step(tokens[:, 0], h_prev)
+        logits = logits.float().masked_fill(legal == 0, float("-inf"))
+        p_win = (0.5 * (val.float().clamp(-1.0, 1.0) + 1.0)).clamp(1e-5, 1.0 - 1e-5)
+        tv = torch.stack([p_win.log(), (1.0 - p_win).log(), torch.full_like(p_win, -30.0)], dim=-1)
+        return logits, tv, h_new
+
+
+def _load_distill_teacher(spec: str, device: torch.device):
+    """Load `sp:PATH`, `pv:PATH`, or bare checkpoint path (auto-detecting PolicyValueModel vs SelfPlay/Loxias)."""
+    if spec.startswith("pv:"):
+        pv_pl = evalmod.PolicyValuePlayer(spec[3:], device)
+        t_mod = _PVTeacherAdapter(pv_pl).to(device).eval().requires_grad_(False)
+        return t_mod, pv_pl
+    path = spec[3:] if spec.startswith("sp:") else spec
+    try:
+        t_mod = evalmod.load_selfplay(path, device).eval().requires_grad_(False)
+        return t_mod, evalmod.SelfPlayPlayer(t_mod)
+    except ValueError:
+        pv_pl = evalmod.PolicyValuePlayer(path, device)
+        t_mod = _PVTeacherAdapter(pv_pl).to(device).eval().requires_grad_(False)
+        return t_mod, pv_pl
+
+
 class StatelessDistillCollectorV65:
     """Overlapped libpkrl game collector for v6.5 distillation (teacher targets + priv_ids/priv_floats for belin)."""
 
@@ -319,8 +355,7 @@ def main() -> None:
 
     team_dirs, team_shares = parse_team_mix(args.teams_a, args.teams_b, args.teams_c, args.shares)
 
-    teacher = evalmod.load_selfplay(args.teacher, device)
-    teacher.eval().requires_grad_(False)
+    teacher, t_player = _load_distill_teacher(args.teacher, device)
 
     latest = out / "latest.pt"
     ck = torch.load(latest, map_location=device, weights_only=False) if latest.exists() else None
@@ -416,7 +451,6 @@ def main() -> None:
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, _stop)
-    t_player = evalmod.SelfPlayPlayer(teacher)
     try:
         while state["iteration"] < args.iterations:
             it = state["iteration"] + 1

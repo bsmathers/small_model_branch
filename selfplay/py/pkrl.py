@@ -68,6 +68,11 @@ def _load(path: Path) -> ctypes.CDLL:
     lib.pkrl_set_scenario_frac.restype = ctypes.c_int32
     lib.pkrl_rescore_1v1.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
     lib.pkrl_rescore_1v1.restype = ctypes.c_uint32
+    lib.pkrl_solve_1v1_nodes.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.pkrl_solve_1v1_nodes.restype = ctypes.c_uint32
     lib.pkrl_branch.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 5 + [ctypes.POINTER(_Buffers)]
     lib.pkrl_branch.restype = ctypes.c_int32
     lib.pkrl_branch_det.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 8 + [ctypes.POINTER(_Buffers)]
@@ -267,6 +272,32 @@ class Env:
         if code != 0:
             raise RuntimeError(self.lib.pkrl_error().decode())
         return {k: (v[: 2 * n] if v.shape[0] == 2 * tb["n"] else v[:n]) for k, v in tb["obs"].items()}
+
+    def solve_1v1_nodes(
+        self, node_ids: torch.Tensor, sides: torch.Tensor, seeds: torch.Tensor, node_budget: int = 4000
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Zero-leak exact 1v1 Nash solver on determinized tree nodes.
+        Returns (solved [N] bool, vals [N] f32 in [0,1], pol [N, 9] f32, q [N, 9] f32 in [0,1])."""
+        n = int(node_ids.numel())
+        if n == 0:
+            return (
+                torch.zeros(0, dtype=torch.bool),
+                torch.zeros(0, dtype=torch.float32),
+                torch.zeros((0, 9), dtype=torch.float32),
+                torch.zeros((0, 9), dtype=torch.float32),
+            )
+        nids = self._arr(node_ids, torch.int32)
+        sd = self._arr(sides, torch.uint8)
+        se = self._arr(seeds, torch.int64)
+        out_solved = torch.zeros(n, dtype=torch.uint8)
+        out_vals = torch.full((n,), 0.5, dtype=torch.float32)
+        out_pol = torch.zeros((n, 9), dtype=torch.float32)
+        out_q = torch.full((n, 9), 0.5, dtype=torch.float32)
+        self.lib.pkrl_solve_1v1_nodes(
+            self.handle, n, nids.data_ptr(), sd.data_ptr(), se.data_ptr(), int(node_budget),
+            out_solved.data_ptr(), out_vals.data_ptr(), out_pol.data_ptr(), out_q.data_ptr(),
+        )
+        return out_solved.bool(), out_vals, out_pol, out_q
 
     def set_team_det(self, on: bool = True) -> None:
         """Determinization (pkrl_branch_det) samples whole pool teams first (off: Pokemon by Pokemon only)."""

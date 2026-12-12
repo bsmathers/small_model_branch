@@ -17,6 +17,18 @@ const TTEntry = struct {
     valid: bool = false,
 };
 
+pub const RootSolution = struct {
+    val: f32 = 0.5,
+    n1: usize = 0,
+    n2: usize = 0,
+    p1: [MAXA]f32 = @splat(0),
+    p2: [MAXA]f32 = @splat(0),
+    q1: [MAXA]f32 = @splat(0.5),
+    q2: [MAXA]f32 = @splat(0.5),
+    c1: [MAXA]pkmn.Choice = @splat(.{}),
+    c2: [MAXA]pkmn.Choice = @splat(.{}),
+};
+
 pub const Solver = struct {
     tt: [TT_SIZE]TTEntry = @splat(.{}),
     nodes: u32 = 0,
@@ -43,6 +55,81 @@ pub const Solver = struct {
             if (v <= 0.001 or v >= 0.999) break;
         }
         return std.math.clamp(best_val, 0.0, 1.0);
+    }
+
+    /// Iterative-deepening 1v1 root solver returning Nash mixed strategies and per-choice Q values in [0, 1].
+    pub fn solveRoot(self: *Solver, battle: *const Battle, result: pkmn.Result, budget: u32, seed: u64) RootSolution {
+        var sol = RootSolution{};
+        if (result.type != .None) {
+            sol.val = terminalValue(result);
+            return sol;
+        }
+        var c1_raw: [pkmn.CHOICES_SIZE]pkmn.Choice = undefined;
+        var c2_raw: [pkmn.CHOICES_SIZE]pkmn.Choice = undefined;
+        const n1_raw = battle.choices(.P1, result.p1, &c1_raw);
+        const n2_raw = battle.choices(.P2, result.p2, &c2_raw);
+        if (n1_raw == 0 or n2_raw == 0) return sol;
+        const n1 = @min(n1_raw, MAXA);
+        const n2 = @min(n2_raw, MAXA);
+        sol.n1 = n1;
+        sol.n2 = n2;
+        for (0..n1) |a| sol.c1[a] = c1_raw[a];
+        for (0..n2) |b| sol.c2[b] = c2_raw[b];
+        for (0..n1) |a| sol.p1[a] = 1.0 / @as(f32, @floatFromInt(n1));
+        for (0..n2) |b| sol.p2[b] = 1.0 / @as(f32, @floatFromInt(n2));
+
+        self.tt = @splat(.{});
+        self.nodes = 0;
+        self.budget = @max(128, budget);
+        self.seed = seed;
+        const key = stateHash(battle);
+        var options = pkmn.battle.options(pkmn.protocol.NULL, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
+
+        var depth: u8 = 1;
+        while (depth <= 8) : (depth += 1) {
+            if (self.nodes >= self.budget) break;
+            var mat: [MAXA][MAXA]f32 = @splat(@splat(0.5));
+            const samples: u32 = if (depth == 1) 4 else 2;
+            var aborted = false;
+            outer: for (0..n1) |a| {
+                for (0..n2) |b| {
+                    if (self.nodes >= self.budget) {
+                        aborted = true;
+                        break :outer;
+                    }
+                    var sum: f32 = 0;
+                    var ran: u32 = 0;
+                    for (0..samples) |s| {
+                        if (self.nodes >= self.budget) {
+                            aborted = true;
+                            break;
+                        }
+                        var next = battle.*;
+                        const roll_seed = mix64(self.seed ^ key ^ (@as(u64, depth) << 48) ^ (@as(u64, s) << 32) ^ 0x9E3779B97F4A7C15);
+                        next.rng = pkmn.gen1.PRNG.init(roll_seed);
+                        self.nodes += 1;
+                        const r = next.update(sol.c1[a], sol.c2[b], &options) catch {
+                            sum += 0.5;
+                            ran += 1;
+                            continue;
+                        };
+                        sum += self.search(&next, r, depth - 1);
+                        ran += 1;
+                    }
+                    mat[a][b] = if (ran > 0) sum / @as(f32, @floatFromInt(ran)) else heuristic(battle);
+                    if (aborted) break :outer;
+                }
+            }
+            if (aborted and depth > 1) break;
+            const ms = solveMatrixFull(&mat, n1, n2);
+            sol.val = ms.val;
+            sol.p1 = ms.p1;
+            sol.p2 = ms.p2;
+            sol.q1 = ms.q1;
+            sol.q2 = ms.q2;
+            if (sol.val <= 0.001 or sol.val >= 0.999) break;
+        }
+        return sol;
     }
 
     fn search(self: *Solver, battle: *const Battle, result: pkmn.Result, depth: u8) f32 {
@@ -155,6 +242,145 @@ fn heuristic(battle: *const Battle) f32 {
     const diff = sideScore(&battle.sides[0]) - sideScore(&battle.sides[1]);
     const p = 1.0 / (1.0 + @exp(-3.5 * diff));
     return std.math.clamp(p, 0.02, 0.98);
+}
+
+const MatrixSol = struct {
+    val: f32 = 0.5,
+    p1: [MAXA]f32 = @splat(0),
+    p2: [MAXA]f32 = @splat(0),
+    q1: [MAXA]f32 = @splat(0.5),
+    q2: [MAXA]f32 = @splat(0.5),
+};
+
+/// Exact value + Nash strategies + Q-values of an n1 x n2 zero-sum matrix game (values in [0, 1]).
+fn solveMatrixFull(mat: *const [MAXA][MAXA]f32, n1: usize, n2: usize) MatrixSol {
+    var out = MatrixSol{};
+    if (n1 == 1) {
+        out.p1[0] = 1.0;
+        var lo: f32 = 2.0;
+        var best_b: usize = 0;
+        for (0..n2) |b| {
+            out.q2[b] = 1.0 - mat[0][b];
+            if (mat[0][b] < lo) {
+                lo = mat[0][b];
+                best_b = b;
+            }
+        }
+        out.p2[best_b] = 1.0;
+        out.q1[0] = lo;
+        out.val = std.math.clamp(lo, 0.0, 1.0);
+        return out;
+    }
+    if (n2 == 1) {
+        out.p2[0] = 1.0;
+        var hi: f32 = -1.0;
+        var best_a: usize = 0;
+        for (0..n1) |a| {
+            out.q1[a] = mat[a][0];
+            if (mat[a][0] > hi) {
+                hi = mat[a][0];
+                best_a = a;
+            }
+        }
+        out.p1[best_a] = 1.0;
+        out.q2[0] = 1.0 - hi;
+        out.val = std.math.clamp(hi, 0.0, 1.0);
+        return out;
+    }
+    // Check pure saddle point first.
+    var maximin: f32 = -1.0;
+    var best_a: usize = 0;
+    for (0..n1) |a| {
+        var row_min: f32 = 2.0;
+        for (0..n2) |b| row_min = @min(row_min, mat[a][b]);
+        if (row_min > maximin) {
+            maximin = row_min;
+            best_a = a;
+        }
+    }
+    var minimax: f32 = 2.0;
+    var best_b: usize = 0;
+    for (0..n2) |b| {
+        var col_max: f32 = -1.0;
+        for (0..n1) |a| col_max = @max(col_max, mat[a][b]);
+        if (col_max < minimax) {
+            minimax = col_max;
+            best_b = b;
+        }
+    }
+    if (minimax - maximin < 1e-4) {
+        out.p1[best_a] = 1.0;
+        out.p2[best_b] = 1.0;
+        for (0..n1) |a| out.q1[a] = mat[a][best_b];
+        for (0..n2) |b| out.q2[b] = 1.0 - mat[best_a][b];
+        out.val = std.math.clamp(0.5 * (maximin + minimax), 0.0, 1.0);
+        return out;
+    }
+
+    var r1: [MAXA]f32 = @splat(0);
+    var r2: [MAXA]f32 = @splat(0);
+    var p1: [MAXA]f32 = @splat(0);
+    var p2: [MAXA]f32 = @splat(0);
+    var avg1: [MAXA]f32 = @splat(0);
+    var avg2: [MAXA]f32 = @splat(0);
+    const inv1: f32 = 1.0 / @as(f32, @floatFromInt(n1));
+    const inv2: f32 = 1.0 / @as(f32, @floatFromInt(n2));
+    for (0..n1) |a| p1[a] = inv1;
+    for (0..n2) |b| p2[b] = inv2;
+
+    const iters: usize = 64;
+    for (0..iters) |t| {
+        const w: f32 = @floatFromInt(t + 1);
+        var v_cur: f32 = 0;
+        var row_u: [MAXA]f32 = @splat(0);
+        var col_u: [MAXA]f32 = @splat(0);
+        for (0..n1) |a| {
+            var u: f32 = 0;
+            for (0..n2) |b| u += mat[a][b] * p2[b];
+            row_u[a] = u;
+            v_cur += p1[a] * u;
+        }
+        for (0..n2) |b| {
+            var u: f32 = 0;
+            for (0..n1) |a| u += mat[a][b] * p1[a];
+            col_u[b] = u;
+        }
+        var s1: f32 = 0;
+        for (0..n1) |a| {
+            r1[a] = @max(0.0, r1[a] + (row_u[a] - v_cur));
+            s1 += r1[a];
+            avg1[a] += w * p1[a];
+        }
+        var s2: f32 = 0;
+        for (0..n2) |b| {
+            r2[b] = @max(0.0, r2[b] + (v_cur - col_u[b]));
+            s2 += r2[b];
+            avg2[b] += w * p2[b];
+        }
+        for (0..n1) |a| p1[a] = if (s1 > 0) r1[a] / s1 else inv1;
+        for (0..n2) |b| p2[b] = if (s2 > 0) r2[b] / s2 else inv2;
+    }
+
+    var n_a1: f32 = 0;
+    var n_a2: f32 = 0;
+    for (0..n1) |a| n_a1 += avg1[a];
+    for (0..n2) |b| n_a2 += avg2[b];
+    for (0..n1) |a| out.p1[a] = avg1[a] / n_a1;
+    for (0..n2) |b| out.p2[b] = avg2[b] / n_a2;
+    var val: f32 = 0;
+    for (0..n1) |a| {
+        var qa: f32 = 0;
+        for (0..n2) |b| qa += out.p2[b] * mat[a][b];
+        out.q1[a] = std.math.clamp(qa, 0.0, 1.0);
+        val += out.p1[a] * qa;
+    }
+    for (0..n2) |b| {
+        var qb: f32 = 0;
+        for (0..n1) |a| qb += out.p1[a] * (1.0 - mat[a][b]);
+        out.q2[b] = std.math.clamp(qb, 0.0, 1.0);
+    }
+    out.val = std.math.clamp(val, 0.0, 1.0);
+    return out;
 }
 
 /// Exact value of an n1 x n2 zero-sum matrix game (values in [0, 1]) via fast regret matching.
