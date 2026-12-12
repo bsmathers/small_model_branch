@@ -941,8 +941,9 @@ def flat_pure_exit_step(
     nf_f = non_forced.float()
     nf_cnt = nf_f.sum()
     ent_mean = torch.where(nf_cnt > 0.0, (ent_vec * nf_f).sum() / nf_cnt.clamp_min(1.0), ent_vec.mean())
+    # Batch-mean entropy lower bound: prevents PPO-style global collapse while keeping obvious tactical KOs sharp!
     if entropy_floor > 0.0 and entropy_floor_w > 0.0:
-        ent_pen = (F.relu(entropy_floor - ent_vec) ** 2 * nf_f).sum() / nf_cnt.clamp_min(1.0)
+        ent_pen = F.relu(entropy_floor - ent_mean) ** 2
     else:
         ent_pen = torch.zeros((), device=p_ids.device)
 

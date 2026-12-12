@@ -108,6 +108,8 @@ DISTILL_BS=${DISTILL_BS:-4096}
 DISTILL_OPT=${DISTILL_OPT:-muon}
 DISTILL_MUON_RATIO=${DISTILL_MUON_RATIO:-1.5}
 DISTILL_TEACHER_TEMP=${DISTILL_TEACHER_TEMP:-1.0}
+DISTILL_TARGET_TEMP=${DISTILL_TARGET_TEMP:-1.0}
+DISTILL_EVAL_TEMP=${DISTILL_EVAL_TEMP:-1.0}
 DISTILL_SCEN_FRAC=${DISTILL_SCEN_FRAC:-0.10}
 DISTILL_BEL_MIX=${DISTILL_BEL_MIX:-0.30}
 DISTILL_BEL_MIX_ITERS=${DISTILL_BEL_MIX_ITERS:-80}
@@ -234,8 +236,9 @@ case "$CMD" in
     fi
     EVAL_OPPS=()
     [ -f "$TEACHER" ] && EVAL_OPPS+=(--opponent "${TEACHER_NAME}=sp:$TEACHER")
+    [ "$TEACHER" != "selfplay/models/v1_ema_5500.pt" ] && [ -f "selfplay/models/v1_ema_5500.pt" ] && EVAL_OPPS+=(--opponent "v1=sp:selfplay/models/v1_ema_5500.pt")
     [ -f "$W10000" ] && EVAL_OPPS+=(--opponent "w10000=pv:$W10000")
-    [ -f "$BASE" ] && EVAL_OPPS+=(--opponent "base=sp:$BASE")
+    [ "$TEACHER" != "$BASE" ] && [ -f "$BASE" ] && EVAL_OPPS+=(--opponent "base=sp:$BASE")
     EC="$TEAMS_C"
     ES="$SHARES"
     if [ "$EC" = "none" ] || [ ! -d "$EC" ]; then
@@ -351,9 +354,10 @@ PY
     [ "$TEACHER" != "$BASE" ] && [ -f "$BASE" ] && DISTILL_EXTRA_EVAL+=(--eval-opponent "base=sp:$BASE")
     [ -f "$W10000" ] && DISTILL_EXTRA_EVAL+=(--eval-opponent "w10000=pv:$W10000")
 
-    say "Stage 0: distilling $TEACHER -> $DISTILL_DIR (d=$WIDTH L=$LAYERS ff=$FF, max $DISTILL_ITERS iters, stop@$GATE)"
+    say "Stage 0: distilling $TEACHER -> $DISTILL_DIR (d=$WIDTH L=$LAYERS ff=$FF, target_T=$DISTILL_TARGET_TEMP, act_T=$DISTILL_TEACHER_TEMP, eval_T=$DISTILL_EVAL_TEMP, max $DISTILL_ITERS iters, stop@$GATE)"
     "$PYTHON" selfplay/py/distill_v65.py "$DISTILL_DIR" \
       --teacher "$TEACHER" --teacher-temp "$DISTILL_TEACHER_TEMP" \
+      --target-temp "$DISTILL_TARGET_TEMP" --eval-temp "$DISTILL_EVAL_TEMP" \
       --width "$WIDTH" --layers "$LAYERS" --ff "$FF" --emb "$EMB" \
       --belief-layer "$BELIEF_LAYER" --softcap "$SOFTCAP" \
       --belief-mix-start "$DISTILL_BEL_MIX" --belief-mix-end 0.0 --belief-mix-iters "$DISTILL_BEL_MIX_ITERS" \
@@ -377,14 +381,17 @@ PY
   fi
 
   # Stage 1: Pure ExIt Training (Zero PPO policy loss)
+  V1_CKPT=${V1_CKPT:-selfplay/models/v1_ema_5500.pt}
   POOL_ANCHOR_ARGS=()
   [ -f "$TEACHER" ] && POOL_ANCHOR_ARGS+=(--pool-anchor "${TEACHER_NAME}=sp:$TEACHER")
+  [ "$TEACHER" != "$V1_CKPT" ] && [ -f "$V1_CKPT" ] && POOL_ANCHOR_ARGS+=(--pool-anchor "v1=sp:$V1_CKPT")
   [ -f "$W10000" ] && POOL_ANCHOR_ARGS+=(--pool-anchor "w10000=pv:$W10000")
 
   EVAL_OPP_ARGS=()
   [ -f "$TEACHER" ] && EVAL_OPP_ARGS+=(--eval-opponent "${TEACHER_NAME}=sp:$TEACHER")
+  [ "$TEACHER" != "$V1_CKPT" ] && [ -f "$V1_CKPT" ] && EVAL_OPP_ARGS+=(--eval-opponent "v1=sp:$V1_CKPT")
   [ -f "$W10000" ] && EVAL_OPP_ARGS+=(--eval-opponent "w10000=pv:$W10000")
-  [ -f "$BASE" ] && EVAL_OPP_ARGS+=(--eval-opponent "base=sp:$BASE")
+  [ "$TEACHER" != "$BASE" ] && [ -f "$BASE" ] && EVAL_OPP_ARGS+=(--eval-opponent "base=sp:$BASE")
 
   INIT_ARGS=()
   if [ ! -f "$EXIT_DIR/latest.pt" ]; then

@@ -136,7 +136,7 @@ class StatelessDistillCollectorV65:
 
     @torch.no_grad()
     def run(self, teacher, student: LoxiasModel, amp: bool, gen: torch.Generator,
-            dagger_prob: float = 0.0, temperature: float = 1.0) -> dict:
+            dagger_prob: float = 0.0, temperature: float = 1.0, target_temp: float = 1.0) -> dict:
         teacher.eval()
         student.eval()
         b = self.buf
@@ -181,13 +181,13 @@ class StatelessDistillCollectorV65:
                 bad_t = torch.isnan(tl).any(-1) | ~torch.isfinite(tl).any(-1) | ~torch.isfinite(tv).all(-1)
                 tl = torch.where(bad_t[:, None], torch.where(legal_m, 0.0, float("-inf")), tl)
                 tv = torch.where(bad_t[:, None], torch.zeros_like(tv), tv)
-                t_logp = torch.log_softmax(tl, -1)
+                t_lg_tgt = (tl / target_temp) if (target_temp != 1.0 and target_temp > 0.0) else tl
+                t_logp = torch.log_softmax(t_lg_tgt, -1)
                 t_probs = torch.softmax(tv, -1)
-                act_logits = torch.where(stu_row[r0:r1, None], sl, tl) if stu_row is not None else tl
+                tl_act = (tl / temperature) if (temperature != 1.0 and temperature > 0.0) else tl
+                act_logits = torch.where(stu_row[r0:r1, None], sl, tl_act) if stu_row is not None else tl_act
                 bad_a = torch.isnan(act_logits).any(-1) | ~torch.isfinite(act_logits).any(-1)
                 act_logits = torch.where(bad_a[:, None], torch.where(legal_m, 0.0, float("-inf")), act_logits)
-                if temperature != 1.0 and temperature > 0:
-                    act_logits = act_logits / temperature
                 action = torch.multinomial(torch.softmax(act_logits, -1), 1, generator=gen).squeeze(-1)
                 act_host = action.to(torch.uint8).cpu()
                 b["oppact"][t, r0:r1] = oppact_classes(ids, valid, action, self.n_moves, self.n_species).to(torch.int16)
@@ -329,6 +329,10 @@ def main() -> None:
     ap.add_argument("--dagger-prob", type=float, default=0.5)
     ap.add_argument("--dagger-start", type=int, default=15)
     ap.add_argument("--teacher-temp", type=float, default=1.0)
+    ap.add_argument("--target-temp", type=float, default=1.0,
+                    help="soften teacher policy target logits by 1/target_temp (e.g. 2.25 lifts soup_second_half H from 0.25 to ~0.46)")
+    ap.add_argument("--eval-temp", type=float, default=1.0,
+                    help="evaluation temperature vs teacher/opponents (use 0.0 when --target-temp > 1.0)")
     ap.add_argument("--ema", type=float, default=0.995)
     ap.add_argument("--compile", choices=("auto", "on", "off"), default="auto")
     ap.add_argument("--eval-opponent", action="append", default=[],
@@ -456,7 +460,7 @@ def main() -> None:
             it = state["iteration"] + 1
             t0 = time.time()
             dag = args.dagger_prob if it >= args.dagger_start else 0.0
-            b = col.run(teacher, student, amp, gen, dagger_prob=dag, temperature=args.teacher_temp)
+            b = col.run(teacher, student, amp, gen, dagger_prob=dag, temperature=args.teacher_temp, target_temp=args.target_temp)
             t_act = time.time() - t0
 
             kt = katago_targets(b["ids"], b["floats"], b["valid"], b["first"], b["ended"], b["outcome"]) if (args.katago_weight > 0 and cfg.katago_heads) else None
@@ -533,9 +537,11 @@ def main() -> None:
             state["seen"] += n_dec
             games_it = int(b["ended"].sum())
             dps = n_dec / max(t_act + t_tr, 1e-6)
+            nf_m = (~f_frc) & (f_leg.sum(-1) > 1)
+            t_ent = float((-(f_tlp.exp() * f_tlp).masked_fill(f_leg == 0, 0.0).sum(-1))[nf_m].mean().item()) if bool(nf_m.any()) else 0.0
             log(out, f"iter {it}/{args.iterations} seen {state['seen']:,} games {games_it:,} | "
                      f"pol_kl {kl_sum / max(n_steps, 1):.4f} val_ce {vce_sum / max(n_steps, 1):.4f} "
-                     f"opp {opp_sum / max(n_steps, 1):.4f} kt {kt_sum / max(n_steps, 1):.4f} bel {bel_sum / max(n_steps, 1):.4f} | "
+                     f"opp {opp_sum / max(n_steps, 1):.4f} kt {kt_sum / max(n_steps, 1):.4f} bel {bel_sum / max(n_steps, 1):.4f} tH {t_ent:.2f} | "
                      f"lr {lr:.2e} bmix {bel_mix:.2f} dagger {dag:.2f} steps {n_steps} | act {t_act:.1f}s train {t_tr:.1f}s ({dps:,.0f} dec/s)")
             if it % 10 == 0 or it == args.iterations:
                 save_latest()
@@ -544,19 +550,19 @@ def main() -> None:
                 cand = evalmod.SelfPlayPlayer(ema)
                 r = evalmod.play(cand, t_player, games=args.eval_games, tables=args.tables,
                                  teams=team_dirs, shares=team_shares, threads=threads,
-                                 seed=args.eval_seed, temperature=1.0, device=device, max_turns=args.max_turns)
-                log(out, f"eval iter {it} vs teacher: {100 * r['score']:.1f}% ± {100 * r['se']:.1f} "
+                                 seed=args.eval_seed, temperature=args.eval_temp, device=device, max_turns=args.max_turns)
+                log(out, f"eval iter {it} T={args.eval_temp:g} vs teacher: {100 * r['score']:.1f}% ± {100 * r['se']:.1f} "
                          f"({r['wins']}-{r['losses']}-{r['ties']} of {r['games']}, {r['seconds']} s)")
                 with open(out / "eval.jsonl", "a") as f:
-                    f.write(json.dumps({"iteration": it, "seen": state["seen"], "opponent": "teacher", **r}) + "\n")
+                    f.write(json.dumps({"iteration": it, "seen": state["seen"], "opponent": "teacher", "temp": args.eval_temp, **r}) + "\n")
                 for oname, oplayer in extra_opps:
                     re = evalmod.play(cand, oplayer, games=args.eval_games, tables=args.tables,
                                       teams=team_dirs, shares=team_shares, threads=threads,
-                                      seed=args.eval_seed, temperature=1.0, device=device, max_turns=args.max_turns)
-                    log(out, f"eval iter {it} vs {oname}: {100 * re['score']:.1f}% ± {100 * re['se']:.1f} "
+                                      seed=args.eval_seed, temperature=args.eval_temp, device=device, max_turns=args.max_turns)
+                    log(out, f"eval iter {it} T={args.eval_temp:g} vs {oname}: {100 * re['score']:.1f}% ± {100 * re['se']:.1f} "
                              f"({re['wins']}-{re['losses']}-{re['ties']} of {re['games']}, {re['seconds']} s)")
                     with open(out / "eval.jsonl", "a") as f:
-                        f.write(json.dumps({"iteration": it, "seen": state["seen"], "opponent": oname, **re}) + "\n")
+                        f.write(json.dumps({"iteration": it, "seen": state["seen"], "opponent": oname, "temp": args.eval_temp, **re}) + "\n")
                 if r["score"] >= state["best_score"]:
                     state["best_score"] = r["score"]
                     save_best()
