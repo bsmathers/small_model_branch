@@ -1412,7 +1412,7 @@ def main() -> None:
         if hasattr(model, nm):
             val_head_ids |= {id(p) for p in getattr(model, nm).parameters()}
 
-    gpu_mon = GpuMonitor() if device.type == "cuda" else None
+    gpu_mon = GpuMonitor(device) if device.type == "cuda" else None
     share_fmt = "/".join(f"{100 * s:.1f}%" for s in team_shares)
     log(out, f"train_exit (PURE ExIt, 0 PPO): LoxiasModel {count_parameters(model):,} params "
              f"(d={cfg.d} L={cfg.layers} ff={cfg.ff} belin={cfg.belief_input}@{cfg.belief_layer}) | "
@@ -1607,7 +1607,7 @@ def main() -> None:
             flips = s_stats.get("argmax_flips", 0)
             sr_ent = s_stats.get("ent_sr_sum", 0.0) / max(1, s_stats.get("searched_decisions", 1))
             div = max(1, ran_steps)
-            gpu_s = f" gpu={gpu_mon.util()}%" if gpu_mon is not None else ""
+            gpu_s = gpu_mon.report([(t0, t0 + t_col, "col"), (t1, t1 + t_tr, "tr")]) if gpu_mon is not None else ""
             log(out, f"iter {it} games={state['games']:,} (+{games_it}, {gps:.1f} g/s, {dps:,.0f} dec/s) "
                      f"sr={n_sr:,} (ev/sr={ev_per_sr:.1f} flips={flips} H_sr={sr_ent:.2f}) | "
                      f"pol_kl={sums['pol_kl']/div:.4f} val_ce={sums['val_ce']/div:.4f} H={sums['ent']/div:.3f} "
