@@ -112,7 +112,7 @@ def build_search_cfg(args: argparse.Namespace) -> es.ExItSearchConfig:
 
 
 def build_robust_sweep(args: argparse.Namespace) -> list[tuple[str, es.ExItSearchConfig]]:
-    """6 non-self-exploiting equilibrium / risk-averse search setups sharing the same (depth, worlds) budget."""
+    """12 non-self-exploiting equilibrium / risk-averse / variance-shrunk search setups."""
     base = dict(
         mode="pdeep",
         worlds=args.worlds,
@@ -142,7 +142,10 @@ def build_robust_sweep(args: argparse.Namespace) -> list[tuple[str, es.ExItSearc
         pdeep_lam=0.75,
         solve_1v1_budget=args.solve_1v1_budget,
     )
+    two_sided_base = dict(base)
+    two_sided_base["two_sided"] = True
     return [
+        # 1-6: Core non-exploiting pdeep equilibrium / CVaR / belief / minimax variants
         (
             "qre_nash_clean",
             es.ExItSearchConfig(
@@ -184,6 +187,64 @@ def build_robust_sweep(args: argparse.Namespace) -> list[tuple[str, es.ExItSearc
             es.ExItSearchConfig(
                 **base, pdeep_root_solver="minimax_blend", pdeep_inner_solver="minimax_blend",
                 pdeep_minimax_alpha=0.60, tau=0.04, pdeep_tau_inner=0.08, pdeep_world_cvar=0.25,
+            ),
+        ),
+        # 7-12: Orthogonal anti-exploitation families (two-sided critic, prior-free QRE, log-odds belief, MMDS-PUCT, EB-Gumbel, Ataraxos-Halve)
+        (
+            "two_sided_nash",
+            es.ExItSearchConfig(
+                **two_sided_base, pdeep_root_solver="qre_blend", pdeep_inner_solver="qre_blend",
+                pdeep_minimax_alpha=1.0, puct_value_scale=40.0,
+            ),
+        ),
+        (
+            "pure_logit_qre",
+            es.ExItSearchConfig(
+                **base, pdeep_root_solver="logit_qre", pdeep_inner_solver="logit_qre",
+                tau=0.05, tau_opp=0.02, pdeep_tau_inner=0.08,
+            ),
+        ),
+        (
+            "bel_logodds_mmd",
+            es.ExItSearchConfig(
+                **base, pdeep_root_solver="mmd_eq", pdeep_inner_solver="mmd_eq",
+                tau=0.04, tau_opp=0.01, pdeep_tau_inner=0.06,
+                belief_world_w=2.0, belief_oversample=3, belief_logodds=True, belief_final_layer=True,
+            ),
+        ),
+        (
+            "puct_kl_nash",
+            es.ExItSearchConfig(
+                mode="puct", worlds=args.worlds, k_own=args.k_own, k_opp=args.k_opp,
+                whole_teams=True, skip_prior=args.skip_prior, opp_temp=0.5,
+                puct_sims=48, puct_batch=8, puct_select="mmd",
+                puct_mmd_beta=0.04, puct_mmd_alpha=0.002,
+                puct_root_rule="kl_nash", puct_kl_tau=0.03, puct_kl_tau_opp=0.01,
+                puct_root_equal_worlds=True, puct_root_crn=True,
+                solve_1v1_budget=args.solve_1v1_budget,
+            ),
+        ),
+        (
+            "gumbel_nash_eb",
+            es.ExItSearchConfig(
+                mode="gumbel_eq", worlds=args.worlds, dice=1, k_own=args.k_own, k_opp=args.k_opp,
+                whole_teams=True, skip_prior=args.skip_prior, opp_temp=0.5,
+                gumbel_sims=16, gumbel_m=args.k_own, gumbel_opp_mode="nash",
+                cont_steps=1, cont_blend=0.65, tau=0.03, tau_opp=0.01, eb_shrink=1.5,
+                solve_1v1_budget=args.solve_1v1_budget,
+            ),
+        ),
+        (
+            "ata_mmd_div",
+            es.ExItSearchConfig(
+                mode="ataraxos", worlds=args.worlds, dice=1, k_own=args.k_own, k_opp=args.k_opp,
+                whole_teams=True, skip_prior=args.skip_prior, opp_temp=0.5,
+                ata_root="halve", ata_halve_m=2, ata_halve_d1=3, ata_halve_s1=2,
+                ata_halve_solver="mmd_eq", ata_beta=0.035, ata_alpha=0.0,
+                ata_beta_opp=0.01, ata_alpha_opp=0.0,
+                roll_temp=0.5, roll_temp_hi=0.9, roll_top_p=0.90,
+                ata_val_mode="td", ata_eb_shrink=1.0,
+                solve_1v1_budget=args.solve_1v1_budget,
             ),
         ),
     ]
@@ -327,7 +388,9 @@ def main() -> None:
     ap.add_argument("--games", type=int, default=200)
     ap.add_argument("--preset", choices=("pdeep_qre", "pdeep_eq", "pdeep_nash", "pdeep_minimax", "pdeep_logit_qre"), default="pdeep_qre")
     ap.add_argument("--sweep-robust", action="store_true",
-                    help="Run plain + 6 anti-self-exploitation search setups back-to-back (reusing compiled model)")
+                    help="Run plain + 12 non-self-exploiting search setups back-to-back (reusing compiled model)")
+    ap.add_argument("--only", default="",
+                    help="Optional comma-separated subset of --sweep-robust config names to run")
     ap.add_argument("--depth", type=int, default=3)
     ap.add_argument("--worlds", type=int, default=4)
     ap.add_argument("--k-own", type=int, default=4)
@@ -390,6 +453,11 @@ def main() -> None:
         opps.append((name, evalmod.make_player(spec, device)))
 
     configs = build_robust_sweep(args) if args.sweep_robust else [(args.preset, build_search_cfg(args))]
+    if args.only:
+        want = {x.strip() for x in args.only.split(",") if x.strip()}
+        configs = [(n, c) for n, c in configs if n in want]
+        if not configs:
+            raise SystemExit(f"--only={args.only!r} matched no configs")
 
     print(
         f"eval_exit_search: ckpt={args.ckpt} | mode={'sweep-robust' if args.sweep_robust else args.preset}"
