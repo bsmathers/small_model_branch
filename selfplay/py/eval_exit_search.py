@@ -30,74 +30,163 @@ from distill_v65 import parse_team_mix  # noqa: E402
 
 
 def build_search_cfg(args: argparse.Namespace) -> es.ExItSearchConfig:
+    common = dict(
+        mode="pdeep",
+        worlds=args.worlds,
+        k_own=args.k_own,
+        k_opp=args.k_opp,
+        mass_own=0.98,
+        mass_opp=0.98,
+        two_sided=False,
+        whole_teams=True,
+        skip_prior=args.skip_prior,
+        opp_temp=args.search_opp_temp,
+        pdeep_depth=args.depth,
+        pdeep_s1=1,
+        pdeep_s2=1,
+        pdeep_lazy_s_fine=3,
+        pdeep_lazy_delta=0.12,
+        pdeep_exp_slot=args.exp_slot,
+        pdeep_keep_own=2,
+        pdeep_keep_opp=3,
+        pdeep_margin1=0.14,
+        pdeep_margin2=0.06,
+        pdeep_k2_own=2,
+        pdeep_k2_opp=2,
+        pdeep_k3_own=2,
+        pdeep_k3_opp=2,
+        pdeep_pv3_cells=2,
+        pdeep_lam=0.75,
+        pdeep_world_cvar=args.world_cvar,
+        belief_world_w=args.belief_world_w,
+        belief_oversample=args.belief_oversample,
+        belief_final_layer=args.belief_final_layer,
+        solve_1v1_budget=args.solve_1v1_budget,
+    )
+    tau_opp = args.tau if args.tau_opp is None else args.tau_opp
     if args.preset == "pdeep_qre":
         return es.ExItSearchConfig(
-            mode="pdeep",
-            worlds=args.worlds,
-            k_own=args.k_own,
-            k_opp=args.k_opp,
-            mass_own=0.98,
-            mass_opp=0.98,
-            two_sided=False,
-            whole_teams=True,
-            skip_prior=args.skip_prior,
-            pdeep_depth=args.depth,
-            pdeep_s1=1,
-            pdeep_s2=1,
-            pdeep_lazy_s_fine=3,
-            pdeep_lazy_delta=0.12,
-            pdeep_exp_slot=args.exp_slot,
-            pdeep_keep_own=2,
-            pdeep_keep_opp=3,
-            pdeep_margin1=0.14,
-            pdeep_margin2=0.06,
-            pdeep_k2_own=2,
-            pdeep_k2_opp=2,
-            pdeep_k3_own=2,
-            pdeep_k3_opp=2,
-            pdeep_pv3_cells=2,
-            pdeep_lam=0.75,
+            **common,
             pdeep_root_solver="qre_blend",
             pdeep_inner_solver="qre_blend",
             pdeep_minimax_alpha=args.qre_alpha,
             puct_value_scale=args.value_scale,
-            solve_1v1_budget=args.solve_1v1_budget,
         )
     if args.preset == "pdeep_eq":
         return es.ExItSearchConfig(
-            mode="pdeep",
-            worlds=args.worlds,
-            k_own=args.k_own,
-            k_opp=args.k_opp,
-            mass_own=0.98,
-            mass_opp=0.98,
-            two_sided=False,
-            whole_teams=True,
-            skip_prior=args.skip_prior,
-            pdeep_depth=args.depth,
-            pdeep_s1=1,
-            pdeep_s2=1,
-            pdeep_lazy_s_fine=3,
-            pdeep_lazy_delta=0.12,
-            pdeep_exp_slot=args.exp_slot,
-            pdeep_keep_own=2,
-            pdeep_keep_opp=3,
-            pdeep_margin1=0.14,
-            pdeep_margin2=0.06,
-            pdeep_k2_own=2,
-            pdeep_k2_opp=2,
-            pdeep_k3_own=2,
-            pdeep_k3_opp=2,
-            pdeep_pv3_cells=2,
-            pdeep_lam=0.75,
+            **common,
             pdeep_root_solver="mmd_eq",
             pdeep_inner_solver="mmd_eq",
             tau=args.tau,
-            tau_opp=args.tau,
+            tau_opp=tau_opp,
             pdeep_tau_inner=max(args.tau, 0.08),
-            solve_1v1_budget=args.solve_1v1_budget,
+        )
+    if args.preset == "pdeep_nash":
+        return es.ExItSearchConfig(
+            **common,
+            pdeep_root_solver="nash",
+            pdeep_inner_solver="nash",
+            tau=args.tau,
+            tau_opp=tau_opp,
+            pdeep_tau_inner=max(args.tau, 0.08),
+        )
+    if args.preset == "pdeep_minimax":
+        return es.ExItSearchConfig(
+            **common,
+            pdeep_root_solver="minimax_blend",
+            pdeep_inner_solver="minimax_blend",
+            pdeep_minimax_alpha=args.qre_alpha,
+            tau=args.tau,
+            pdeep_tau_inner=max(args.tau, 0.08),
+        )
+    if args.preset == "pdeep_logit_qre":
+        return es.ExItSearchConfig(
+            **common,
+            pdeep_root_solver="logit_qre",
+            pdeep_inner_solver="logit_qre",
+            tau=args.tau,
+            tau_opp=tau_opp,
+            pdeep_tau_inner=max(args.tau, 0.08),
         )
     raise ValueError(f"Unknown --preset: {args.preset!r}")
+
+
+def build_robust_sweep(args: argparse.Namespace) -> list[tuple[str, es.ExItSearchConfig]]:
+    """6 non-self-exploiting equilibrium / risk-averse search setups sharing the same (depth, worlds) budget."""
+    base = dict(
+        mode="pdeep",
+        worlds=args.worlds,
+        k_own=args.k_own,
+        k_opp=args.k_opp,
+        mass_own=0.98,
+        mass_opp=0.98,
+        two_sided=False,
+        whole_teams=True,
+        skip_prior=args.skip_prior,
+        opp_temp=0.5,
+        pdeep_depth=args.depth,
+        pdeep_s1=1,
+        pdeep_s2=1,
+        pdeep_lazy_s_fine=3,
+        pdeep_lazy_delta=0.12,
+        pdeep_exp_slot=False,
+        pdeep_keep_own=2,
+        pdeep_keep_opp=3,
+        pdeep_margin1=0.14,
+        pdeep_margin2=0.06,
+        pdeep_k2_own=2,
+        pdeep_k2_opp=2,
+        pdeep_k3_own=2,
+        pdeep_k3_opp=2,
+        pdeep_pv3_cells=2,
+        pdeep_lam=0.75,
+        solve_1v1_budget=args.solve_1v1_budget,
+    )
+    return [
+        (
+            "qre_nash_clean",
+            es.ExItSearchConfig(
+                **base, pdeep_root_solver="qre_blend", pdeep_inner_solver="qre_blend",
+                pdeep_minimax_alpha=1.0, puct_value_scale=40.0,
+            ),
+        ),
+        (
+            "qre_nash_cvar",
+            es.ExItSearchConfig(
+                **base, pdeep_root_solver="qre_blend", pdeep_inner_solver="qre_blend",
+                pdeep_minimax_alpha=1.0, puct_value_scale=35.0, pdeep_world_cvar=0.30,
+            ),
+        ),
+        (
+            "qre_nash_bel",
+            es.ExItSearchConfig(
+                **base, pdeep_root_solver="qre_blend", pdeep_inner_solver="qre_blend",
+                pdeep_minimax_alpha=1.0, puct_value_scale=40.0,
+                belief_world_w=1.5, belief_oversample=3, belief_final_layer=True,
+            ),
+        ),
+        (
+            "asym_mmd_pikl",
+            es.ExItSearchConfig(
+                **base, pdeep_root_solver="mmd_eq", pdeep_inner_solver="mmd_eq",
+                tau=0.035, tau_opp=0.008, pdeep_tau_inner=0.06,
+            ),
+        ),
+        (
+            "pdeep_nash",
+            es.ExItSearchConfig(
+                **base, pdeep_root_solver="nash", pdeep_inner_solver="nash",
+                tau=0.035, tau_opp=0.01, pdeep_tau_inner=0.06,
+            ),
+        ),
+        (
+            "minimax_cvar",
+            es.ExItSearchConfig(
+                **base, pdeep_root_solver="minimax_blend", pdeep_inner_solver="minimax_blend",
+                pdeep_minimax_alpha=0.60, tau=0.04, pdeep_tau_inner=0.08, pdeep_world_cvar=0.25,
+            ),
+        ),
+    ]
 
 
 @torch.inference_mode()
@@ -236,15 +325,27 @@ def main() -> None:
     ap.add_argument("--opponent", action="append", default=None,
                     help="Opponent as name=spec (e.g. base=sp:selfplay/models/soup_second_half.pt or self)")
     ap.add_argument("--games", type=int, default=200)
-    ap.add_argument("--preset", choices=("pdeep_qre", "pdeep_eq"), default="pdeep_qre")
+    ap.add_argument("--preset", choices=("pdeep_qre", "pdeep_eq", "pdeep_nash", "pdeep_minimax", "pdeep_logit_qre"), default="pdeep_qre")
+    ap.add_argument("--sweep-robust", action="store_true",
+                    help="Run plain + 6 anti-self-exploitation search setups back-to-back (reusing compiled model)")
     ap.add_argument("--depth", type=int, default=3)
     ap.add_argument("--worlds", type=int, default=4)
     ap.add_argument("--k-own", type=int, default=4)
     ap.add_argument("--k-opp", type=int, default=4)
     ap.add_argument("--skip-prior", type=float, default=0.98)
+    ap.add_argument("--search-opp-temp", type=float, default=1.0,
+                    help="Temperature applied to internal opponent prior q0 inside search (<1 sharpens opponent beam)")
     ap.add_argument("--qre-alpha", type=float, default=0.40)
     ap.add_argument("--value-scale", type=float, default=50.0)
     ap.add_argument("--tau", type=float, default=0.02)
+    ap.add_argument("--tau-opp", type=float, default=None,
+                    help="Opponent KL anchor tau in pdeep_eq/pdeep_nash (smaller = more adversarial opponent)")
+    ap.add_argument("--world-cvar", type=float, default=0.0,
+                    help="Risk-averse weight on worst half of determinized worlds (e.g. 0.30)")
+    ap.add_argument("--belief-world-w", type=float, default=0.0,
+                    help="Belief-head log-likelihood temperature for weighting W worlds (0=uniform)")
+    ap.add_argument("--belief-oversample", type=int, default=1)
+    ap.add_argument("--belief-final-layer", action="store_true")
     ap.add_argument("--exp-slot", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--solve-1v1-budget", type=int, default=4000)
     ap.add_argument("--cand-temp", type=float, default=0.0)
@@ -272,7 +373,6 @@ def main() -> None:
 
     model = evalmod.load_selfplay(args.ckpt, device).eval().requires_grad_(False)
     runner = es.ModelRunner(model, device, dtype=dt, max_batch=args.max_batch, compile_model=(device.type == "cuda"))
-    scfg = build_search_cfg(args)
 
     raw_opps = args.opponent or [f"base=sp:{REPO / 'selfplay' / 'models' / 'soup_second_half.pt'}"]
     opps = []
@@ -289,34 +389,37 @@ def main() -> None:
             spec = f"sp:{spec}"
         opps.append((name, evalmod.make_player(spec, device)))
 
+    configs = build_robust_sweep(args) if args.sweep_robust else [(args.preset, build_search_cfg(args))]
+
     print(
-        f"eval_exit_search: ckpt={args.ckpt} | preset={args.preset}(d={args.depth},w={args.worlds}) | "
-        f"games={args.games} | cand_T={args.cand_temp:g} opp_T={args.opp_temp:g} | device={device} ({dt})",
+        f"eval_exit_search: ckpt={args.ckpt} | mode={'sweep-robust' if args.sweep_robust else args.preset}"
+        f"(d={args.depth},w={args.worlds}) | games={args.games} | cand_T={args.cand_temp:g} opp_T={args.opp_temp:g} | device={device} ({dt})",
         flush=True,
     )
     for name, opp in opps:
-        if args.also_plain:
+        if args.also_plain or args.sweep_robust:
             rp = run_match(
                 runner, None, opp, args.tables, team_dirs, team_shares, device,
                 games=args.games, seed=args.seed, threads=threads, max_turns=args.max_turns,
                 cand_temp=args.cand_temp, opp_temp=args.opp_temp,
             )
             print(
-                f"  plain  vs {name:8s}: {100 * rp['score']:5.1f}% ± {100 * rp['se']:3.1f} "
+                f"  {'plain':16s} vs {name:8s}: {100 * rp['score']:5.1f}% ± {100 * rp['se']:3.1f} "
                 f"({rp['wins']}-{rp['losses']}-{rp['ties']}, cut={rp['cut']}, Elo={rp['elo']:+5.1f}, {rp['seconds']:.1f}s)",
                 flush=True,
             )
-        rs = run_match(
-            runner, scfg, opp, args.tables, team_dirs, team_shares, device,
-            games=args.games, seed=args.seed, threads=threads, max_turns=args.max_turns,
-            cand_temp=args.cand_temp, opp_temp=args.opp_temp,
-        )
-        print(
-            f"  search vs {name:8s}: {100 * rs['score']:5.1f}% ± {100 * rs['se']:3.1f} "
-            f"({rs['wins']}-{rs['losses']}-{rs['ties']}, cut={rs['cut']}, Elo={rs['elo']:+5.1f}, "
-            f"ev/d={rs['ev_per_dec']}, {rs['seconds']:.1f}s)",
-            flush=True,
-        )
+        for cname, cfg_i in configs:
+            rs = run_match(
+                runner, cfg_i, opp, args.tables, team_dirs, team_shares, device,
+                games=args.games, seed=args.seed, threads=threads, max_turns=args.max_turns,
+                cand_temp=args.cand_temp, opp_temp=args.opp_temp,
+            )
+            print(
+                f"  {cname:16s} vs {name:8s}: {100 * rs['score']:5.1f}% ± {100 * rs['se']:3.1f} "
+                f"({rs['wins']}-{rs['losses']}-{rs['ties']}, cut={rs['cut']}, Elo={rs['elo']:+5.1f}, "
+                f"ev/d={rs['ev_per_dec']}, {rs['seconds']:.1f}s)",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":
