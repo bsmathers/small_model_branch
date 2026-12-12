@@ -2646,12 +2646,13 @@ class BatchedExItSearcher:
         if solver in ("mmd_mix", "mmd_eq"):
             t_o = max(float(tau), 1e-4)
             t_p = max(float(tau if tau_opp is None else tau_opp), 1e-4)
+            # Pure KL-magnet Mirror-Prox (alpha=0): zero uniform-entropy ratchet across ExIt iterations!
             x, ux, v = solve_ataraxos_matrix(
                 M, p0n, q0n, own_mask, opp_mask,
-                solver=solver, beta=t_o, alpha=0.1 * t_o, beta_opp=t_p, alpha_opp=0.1 * t_p, world_w=ww,
+                solver=solver, beta=t_o, alpha=0.0, beta_opp=t_p, alpha_opp=0.0, world_w=ww,
             )
             uy = -(M.transpose(-1, -2) @ x[:, None, :, None]).squeeze(-1)
-            y_cnt, _ = ataraxos_mmd_update(uy, q0n, opp_mask, t_p, 0.1 * t_p)
+            y_cnt, _ = ataraxos_mmd_update(uy, q0n, opp_mask, t_p, 0.0)
             return x, ux, v, normalize_masked(0.5 * q0n + 0.5 * y_cnt, opp_mask, floor=1e-12)
 
         # 'nash' or 'expectimax'
@@ -3179,12 +3180,10 @@ class BatchedExItSearcher:
 
         b2_no = no1_d[surv_m1]
         b2_np = np1_d[surv_m1]
-        b2_leg_o = leg1_own[surv_m1].clone()
-        b2_leg_p = leg1_opp[surv_m1].clone()
-        b2_leg_o[~b2_no] = False
-        b2_leg_o[~b2_no, 0] = True
-        b2_leg_p[~b2_np] = False
-        b2_leg_p[~b2_np, 0] = True
+        b2_leg_o = leg1_own[surv_m1] & b2_no[:, None]
+        b2_leg_o[:, 0] = b2_leg_o[:, 0] | (~b2_no)
+        b2_leg_p = leg1_opp[surv_m1] & b2_np[:, None]
+        b2_leg_p[:, 0] = b2_leg_p[:, 0] | (~b2_np)
         b2_po = normalize_masked(p1_own[surv_m1], b2_leg_o)
         b2_pp = normalize_masked(p1_opp[surv_m1], b2_leg_p)
 
@@ -3345,12 +3344,10 @@ class BatchedExItSearcher:
 
                     b3_no = no2_d[pv3_cidx]
                     b3_np = ((~ended2) & v_opp2).to(dev)[pv3_cidx]
-                    b3_lo = leg2_own[pv3_cidx].clone()
-                    b3_lp = leg2_opp[pv3_cidx].clone()
-                    b3_lo[~b3_no] = False
-                    b3_lo[~b3_no, 0] = True
-                    b3_lp[~b3_np] = False
-                    b3_lp[~b3_np, 0] = True
+                    b3_lo = leg2_own[pv3_cidx] & b3_no[:, None]
+                    b3_lo[:, 0] = b3_lo[:, 0] | (~b3_no)
+                    b3_lp = leg2_opp[pv3_cidx] & b3_np[:, None]
+                    b3_lp[:, 0] = b3_lp[:, 0] | (~b3_np)
                     b3_po = normalize_masked(p2_own[pv3_cidx], b3_lo)
                     b3_pp = normalize_masked(p2_opp[pv3_cidx], b3_lp)
                     m3_own = select_support(b3_po, b3_lo, c.pdeep_k3_own, c.mass2)
@@ -3496,12 +3493,10 @@ class BatchedExItSearcher:
 
                                     b4_no = no3_d[pv4_cidx]
                                     b4_np = ((~ended3) & v_opp3).to(dev)[pv4_cidx]
-                                    b4_lo = leg3_own[pv4_cidx].clone()
-                                    b4_lp = leg3_opp[pv4_cidx].clone()
-                                    b4_lo[~b4_no] = False
-                                    b4_lo[~b4_no, 0] = True
-                                    b4_lp[~b4_np] = False
-                                    b4_lp[~b4_np, 0] = True
+                                    b4_lo = leg3_own[pv4_cidx] & b4_no[:, None]
+                                    b4_lo[:, 0] = b4_lo[:, 0] | (~b4_no)
+                                    b4_lp = leg3_opp[pv4_cidx] & b4_np[:, None]
+                                    b4_lp[:, 0] = b4_lp[:, 0] | (~b4_np)
                                     b4_po = normalize_masked(p3_own[pv4_cidx], b4_lo)
                                     b4_pp = normalize_masked(p3_opp[pv4_cidx], b4_lp)
                                     m4_own = select_support(b4_po, b4_lo, c.pdeep_k4_own, c.mass2)

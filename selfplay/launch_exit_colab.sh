@@ -115,13 +115,15 @@ GATE=${GATE:-0.495}
 GATE_CONFIRM=${GATE_CONFIRM:-2}
 
 # Stage 1: Pure ExIt (Zero PPO policy loss)
-SEARCH_PRESET=${SEARCH_PRESET:-pdeep_eq}
+SEARCH_PRESET=${SEARCH_PRESET:-pdeep_qre}
 WORLDS=${WORLDS:-4}
 K_OWN=${K_OWN:-4}
 K_OPP=${K_OPP:-4}
 PDEEP_DEPTH=${PDEEP_DEPTH:-2}
 DEPTH_RAMP_ITER=${DEPTH_RAMP_ITER:-400}
-TAU=${TAU:-0.06}
+TAU=${TAU:-0.02}
+QRE_ALPHA=${QRE_ALPHA:-0.40}
+VALUE_SCALE=${VALUE_SCALE:-50.0}
 SKIP_PRIOR=${SKIP_PRIOR:-0.98}
 
 GAMES_SET_BY_USER=0
@@ -131,7 +133,9 @@ TURNS=${TURNS:-32}
 LANES=${LANES:-2}
 FAST_FRAC=${FAST_FRAC:-0.75}
 FAST_MODE=${FAST_MODE:-policy}
-FAST_DIR_EPS=${FAST_DIR_EPS:-0.15}
+FAST_TEMP=${FAST_TEMP:-0.65}
+FAST_DIR_EPS=${FAST_DIR_EPS:-0.05}
+SEARCH_TEMP=${SEARCH_TEMP:-0.75}
 MAX_BATCH=${MAX_BATCH:-4096}
 SCENARIO_FRAC=${SCENARIO_FRAC:-0.15}
 EG_RESCORE=${EG_RESCORE:-10000}
@@ -395,7 +399,7 @@ PY
   fi
 
   say "Stage 1: starting/resuming train_exit.py -> $EXIT_DIR"
-  say "  search=$SEARCH_PRESET(d=$PDEEP_DEPTH,ramp=$DEPTH_RAMP_ITER,w=$WORLDS,k=${K_OWN}x${K_OPP},tau=$TAU) fast_frac=$FAST_FRAC"
+  say "  search=$SEARCH_PRESET(d=$PDEEP_DEPTH,ramp=$DEPTH_RAMP_ITER,w=$WORLDS,k=${K_OWN}x${K_OPP},tau=$TAU,qre_a=$QRE_ALPHA,vs=$VALUE_SCALE) fast_frac=$FAST_FRAC(T=$FAST_TEMP,dir=$FAST_DIR_EPS) sr_T=$SEARCH_TEMP"
   say "  games=${GAMES}x${TURNS} lanes=$LANES pol_bs=$POL_BS val_bs=$VAL_BS buf=${POL_BUF_CAP}/${VAL_BUF_CAP} save_every=$SAVE_EVERY"
 
   "$PYTHON" selfplay/py/train_exit.py "$EXIT_DIR" \
@@ -403,9 +407,10 @@ PY
     --search-preset "$SEARCH_PRESET" \
     --worlds "$WORLDS" --k-own "$K_OWN" --k-opp "$K_OPP" \
     --pdeep-depth "$PDEEP_DEPTH" --depth-ramp-iter "$DEPTH_RAMP_ITER" \
-    --tau "$TAU" --skip-prior "$SKIP_PRIOR" \
+    --tau "$TAU" --qre-alpha "$QRE_ALPHA" --value-scale "$VALUE_SCALE" --skip-prior "$SKIP_PRIOR" \
     --games "$GAMES" --turns "$TURNS" --lanes "$LANES" \
-    --fast-frac "$FAST_FRAC" --fast-mode "$FAST_MODE" --fast-dir-eps "$FAST_DIR_EPS" \
+    --fast-frac "$FAST_FRAC" --fast-mode "$FAST_MODE" --fast-temp "$FAST_TEMP" --fast-dir-eps "$FAST_DIR_EPS" \
+    --search-temp "$SEARCH_TEMP" \
     --max-batch "$MAX_BATCH" --scenario-frac "$SCENARIO_FRAC" \
     --eg-rescore "$EG_RESCORE" --ovo-per-step "$OVO_PER_STEP" \
     --pol-buf-cap "$POL_BUF_CAP" --val-buf-cap "$VAL_BUF_CAP" \
