@@ -1,0 +1,323 @@
+"""Evaluate a stateless LoxiasModel checkpoint + ExIt search directly against any opponent (e.g. base/v2 soup).
+
+Examples:
+    python selfplay/py/eval_exit_search.py \
+        --ckpt /content/drive/MyDrive/metamon_exit/v1_ema5500_qre/exit/ema_500.pt \
+        --opponent base=sp:selfplay/models/soup_second_half.pt \
+        --games 400 --preset pdeep_qre --depth 3 --also-plain
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import evaluate as evalmod  # noqa: E402
+import exit_search as es  # noqa: E402
+import pkrl  # noqa: E402
+from cpus import available_cpus  # noqa: E402
+from distill_v65 import parse_team_mix  # noqa: E402
+
+
+def build_search_cfg(args: argparse.Namespace) -> es.ExItSearchConfig:
+    if args.preset == "pdeep_qre":
+        return es.ExItSearchConfig(
+            mode="pdeep",
+            worlds=args.worlds,
+            k_own=args.k_own,
+            k_opp=args.k_opp,
+            mass_own=0.98,
+            mass_opp=0.98,
+            two_sided=False,
+            whole_teams=True,
+            skip_prior=args.skip_prior,
+            pdeep_depth=args.depth,
+            pdeep_s1=1,
+            pdeep_s2=1,
+            pdeep_lazy_s_fine=3,
+            pdeep_lazy_delta=0.12,
+            pdeep_exp_slot=args.exp_slot,
+            pdeep_keep_own=2,
+            pdeep_keep_opp=3,
+            pdeep_margin1=0.14,
+            pdeep_margin2=0.06,
+            pdeep_k2_own=2,
+            pdeep_k2_opp=2,
+            pdeep_k3_own=2,
+            pdeep_k3_opp=2,
+            pdeep_pv3_cells=2,
+            pdeep_lam=0.75,
+            pdeep_root_solver="qre_blend",
+            pdeep_inner_solver="qre_blend",
+            pdeep_minimax_alpha=args.qre_alpha,
+            puct_value_scale=args.value_scale,
+            solve_1v1_budget=args.solve_1v1_budget,
+        )
+    if args.preset == "pdeep_eq":
+        return es.ExItSearchConfig(
+            mode="pdeep",
+            worlds=args.worlds,
+            k_own=args.k_own,
+            k_opp=args.k_opp,
+            mass_own=0.98,
+            mass_opp=0.98,
+            two_sided=False,
+            whole_teams=True,
+            skip_prior=args.skip_prior,
+            pdeep_depth=args.depth,
+            pdeep_s1=1,
+            pdeep_s2=1,
+            pdeep_lazy_s_fine=3,
+            pdeep_lazy_delta=0.12,
+            pdeep_exp_slot=args.exp_slot,
+            pdeep_keep_own=2,
+            pdeep_keep_opp=3,
+            pdeep_margin1=0.14,
+            pdeep_margin2=0.06,
+            pdeep_k2_own=2,
+            pdeep_k2_opp=2,
+            pdeep_k3_own=2,
+            pdeep_k3_opp=2,
+            pdeep_pv3_cells=2,
+            pdeep_lam=0.75,
+            pdeep_root_solver="mmd_eq",
+            pdeep_inner_solver="mmd_eq",
+            tau=args.tau,
+            tau_opp=args.tau,
+            pdeep_tau_inner=max(args.tau, 0.08),
+            solve_1v1_budget=args.solve_1v1_budget,
+        )
+    raise ValueError(f"Unknown --preset: {args.preset!r}")
+
+
+@torch.inference_mode()
+def run_match(
+    runner: es.ModelRunner,
+    scfg: es.ExItSearchConfig | None,
+    opp_player,
+    tables: str,
+    team_dirs: tuple[str, ...],
+    team_shares: tuple[float, ...],
+    device: torch.device,
+    *,
+    games: int,
+    seed: int,
+    threads: int,
+    max_turns: int,
+    cand_temp: float = 0.0,
+    opp_temp: float = 0.0,
+) -> dict:
+    amp = device.type == "cuda"
+    opp_stateless = bool(getattr(opp_player, "stateless", False))
+    opp_needs_events = (not opp_stateless) and (not isinstance(opp_player, evalmod.PolicyValuePlayer))
+    searcher = es.BatchedExItSearcher(runner, scfg, seed=seed) if scfg is not None else None
+    runner.evals = 0
+
+    env = pkrl.Env(games, min(threads, 16), seed, tables, team_dirs, shares=team_shares, max_turns=max_turns)
+    env.set_skip_events(not opp_needs_events)
+    obs = env.reset()
+    done = torch.zeros(games, dtype=torch.bool)
+    h_opp = None if opp_stateless else torch.zeros((2 * games, opp_player.d), dtype=torch.float32, device=device)
+
+    g_idx = torch.arange(games)
+    c_row = torch.where((g_idx % 2) == 0, 2 * g_idx, 2 * g_idx + 1)
+    o_row = torch.where((g_idx % 2) == 0, 2 * g_idx + 1, 2 * g_idx)
+    gen = torch.Generator().manual_seed(seed + 999)
+
+    wins = losses = ties = 0
+    t0 = time.time()
+    for _ in range(max_turns):
+        valid = obs["valid"].bool()
+        first = obs["first"].bool()
+        act = torch.zeros(2 * games, dtype=torch.uint8)
+        c_act = c_row[valid[c_row] & (~done)]
+        o_act = o_row[valid[o_row] & (~done)]
+
+        if c_act.numel() > 0:
+            lg, vv, _ = runner.forward(obs["ids"][c_act], obs["floats"][c_act], obs["legal"][c_act])
+            if searcher is not None:
+                if opp_needs_events:
+                    env.set_skip_events(True)
+                out = searcher.search(env, obs, c_act, lg, vv, None)
+                if opp_needs_events:
+                    env.set_skip_events(False)
+                pol = out["policy"]
+                if cand_temp <= 0.0:
+                    act[c_act] = pol.argmax(-1).cpu().to(torch.uint8)
+                else:
+                    if cand_temp != 1.0:
+                        leg_c = obs["legal"][c_act].bool().to(device)
+                        pol = torch.softmax((pol.clamp_min(1e-12).log() / cand_temp).masked_fill(~leg_c, float("-inf")), dim=-1)
+                    act[c_act] = torch.multinomial(pol.cpu().clamp_min(1e-12), 1, generator=gen).squeeze(-1).to(torch.uint8)
+            else:
+                leg_c = obs["legal"][c_act].bool().to(device)
+                lg_m = lg.masked_fill(~leg_c, float("-inf"))
+                if cand_temp <= 0.0:
+                    act[c_act] = lg_m.argmax(-1).cpu().to(torch.uint8)
+                else:
+                    p_c = torch.softmax(lg_m / cand_temp, dim=-1).cpu().clamp_min(1e-12)
+                    act[c_act] = torch.multinomial(p_c, 1, generator=gen).squeeze(-1).to(torch.uint8)
+
+        if o_act.numel() > 0:
+            ob_o = {
+                "ids": obs["ids"].to(device),
+                "floats": obs["floats"].to(device),
+                "legal": obs["legal"].to(device),
+            }
+            if opp_needs_events:
+                ob_o["events"] = obs["events"].to(device)
+                ob_o["n_events"] = obs["n_events"].to(device)
+            ho = (
+                torch.zeros((o_act.numel(), opp_player.d), device=device)
+                if h_opp is None
+                else torch.where(first[o_act, None].to(device), torch.zeros_like(h_opp[o_act]), h_opp[o_act])
+            )
+            lg_o, hn_o = opp_player(ob_o, o_act.to(device), ho, amp)
+            if h_opp is not None and hn_o is not None:
+                h_opp[o_act] = hn_o.float()
+            leg_o = obs["legal"][o_act].bool().to(device)
+            lg_om = lg_o.float().masked_fill(~leg_o, float("-inf"))
+            if opp_temp <= 0.0:
+                act[o_act] = lg_om.argmax(-1).cpu().to(torch.uint8)
+            else:
+                p_o = torch.softmax(lg_om / opp_temp, dim=-1).cpu().clamp_min(1e-12)
+                act[o_act] = torch.multinomial(p_o, 1, generator=gen).squeeze(-1).to(torch.uint8)
+
+        obs = env.step(act)
+        newly = obs["ended"].bool() & (~done)
+        if bool(newly.any()):
+            for gi in torch.nonzero(newly).reshape(-1).tolist():
+                oc = int(obs["outcome"][gi])
+                sc = oc if (gi % 2 == 0) else -oc
+                if sc > 0:
+                    wins += 1
+                elif sc < 0:
+                    losses += 1
+                else:
+                    ties += 1
+            done |= newly
+            if bool(done.all()):
+                break
+
+    env.close()
+    cut = int((~done).sum().item())
+    tot = wins + losses + ties
+    score = (wins + 0.5 * ties) / max(1, tot)
+    se = math.sqrt(max(score * (1.0 - score), 1e-9) / max(1, tot))
+    elo = 400.0 * math.log10(max(score, 1e-4) / max(1.0 - score, 1e-4))
+    ev_per_dec = round(runner.evals / max(1, searcher.stats.get("total_decisions", 1)), 1) if searcher is not None else 1.0
+    return {
+        "games": tot,
+        "cut": cut,
+        "wins": wins,
+        "losses": losses,
+        "ties": ties,
+        "score": score,
+        "se": se,
+        "elo": elo,
+        "ev_per_dec": ev_per_dec,
+        "seconds": time.time() - t0,
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ckpt", required=True, help="Stateless LoxiasModel checkpoint path")
+    ap.add_argument("--opponent", action="append", default=None,
+                    help="Opponent as name=spec (e.g. base=sp:selfplay/models/soup_second_half.pt or self)")
+    ap.add_argument("--games", type=int, default=200)
+    ap.add_argument("--preset", choices=("pdeep_qre", "pdeep_eq"), default="pdeep_qre")
+    ap.add_argument("--depth", type=int, default=3)
+    ap.add_argument("--worlds", type=int, default=4)
+    ap.add_argument("--k-own", type=int, default=4)
+    ap.add_argument("--k-opp", type=int, default=4)
+    ap.add_argument("--skip-prior", type=float, default=0.98)
+    ap.add_argument("--qre-alpha", type=float, default=0.40)
+    ap.add_argument("--value-scale", type=float, default=50.0)
+    ap.add_argument("--tau", type=float, default=0.02)
+    ap.add_argument("--exp-slot", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--solve-1v1-budget", type=int, default=4000)
+    ap.add_argument("--cand-temp", type=float, default=0.0)
+    ap.add_argument("--opp-temp", type=float, default=0.0)
+    ap.add_argument("--also-plain", action="store_true", help="Also run candidate without search on identical seed/teams")
+    ap.add_argument("--max-batch", type=int, default=2048)
+    ap.add_argument("--seed", type=int, default=12345)
+    ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--max-turns", type=int, default=350)
+    ap.add_argument("--tables", default=str(REPO / "selfplay" / "data" / "tables"))
+    ap.add_argument("--teams-a", default=str(REPO / "selfplay" / "teams" / "superpool" / "gen1ou"))
+    ap.add_argument("--teams-b", default=str(REPO / "selfplay" / "data" / "teams" / "hl_05_26" / "gen1ou"))
+    ap.add_argument("--teams-c", default=str(REPO / "selfplay" / "teams" / "strong_teams2" / "gen1ou"))
+    ap.add_argument("--shares", default="1,1,1")
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
+    args = ap.parse_args()
+
+    device = torch.device(args.device)
+    threads = args.threads or available_cpus()
+    dt = torch.bfloat16 if device.type == "cuda" else (torch.float16 if device.type == "mps" else torch.float32)
+
+    teams_c = args.teams_c if (args.teams_c.lower() != "none" and os.path.isdir(args.teams_c)) else "none"
+    shares_s = args.shares if teams_c != "none" else "1,1"
+    team_dirs, team_shares = parse_team_mix(args.teams_a, args.teams_b, teams_c, shares_s)
+
+    model = evalmod.load_selfplay(args.ckpt, device).eval().requires_grad_(False)
+    runner = es.ModelRunner(model, device, dtype=dt, max_batch=args.max_batch, compile_model=(device.type == "cuda"))
+    scfg = build_search_cfg(args)
+
+    raw_opps = args.opponent or [f"base=sp:{REPO / 'selfplay' / 'models' / 'soup_second_half.pt'}"]
+    opps = []
+    for raw in raw_opps:
+        if raw == "self":
+            opps.append(("self", evalmod.make_player(f"sp:{args.ckpt}", device)))
+            continue
+        if "=" in raw:
+            name, spec = raw.split("=", 1)
+        else:
+            spec = raw
+            name = Path(spec.split(":", 1)[-1]).stem
+        if not spec.startswith(("sp:", "pv:")):
+            spec = f"sp:{spec}"
+        opps.append((name, evalmod.make_player(spec, device)))
+
+    print(
+        f"eval_exit_search: ckpt={args.ckpt} | preset={args.preset}(d={args.depth},w={args.worlds}) | "
+        f"games={args.games} | cand_T={args.cand_temp:g} opp_T={args.opp_temp:g} | device={device} ({dt})",
+        flush=True,
+    )
+    for name, opp in opps:
+        if args.also_plain:
+            rp = run_match(
+                runner, None, opp, args.tables, team_dirs, team_shares, device,
+                games=args.games, seed=args.seed, threads=threads, max_turns=args.max_turns,
+                cand_temp=args.cand_temp, opp_temp=args.opp_temp,
+            )
+            print(
+                f"  plain  vs {name:8s}: {100 * rp['score']:5.1f}% ± {100 * rp['se']:3.1f} "
+                f"({rp['wins']}-{rp['losses']}-{rp['ties']}, cut={rp['cut']}, Elo={rp['elo']:+5.1f}, {rp['seconds']:.1f}s)",
+                flush=True,
+            )
+        rs = run_match(
+            runner, scfg, opp, args.tables, team_dirs, team_shares, device,
+            games=args.games, seed=args.seed, threads=threads, max_turns=args.max_turns,
+            cand_temp=args.cand_temp, opp_temp=args.opp_temp,
+        )
+        print(
+            f"  search vs {name:8s}: {100 * rs['score']:5.1f}% ± {100 * rs['se']:3.1f} "
+            f"({rs['wins']}-{rs['losses']}-{rs['ties']}, cut={rs['cut']}, Elo={rs['elo']:+5.1f}, "
+            f"ev/d={rs['ev_per_dec']}, {rs['seconds']:.1f}s)",
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    main()
