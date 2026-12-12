@@ -43,6 +43,7 @@ import os
 import signal
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 
@@ -75,7 +76,6 @@ from train_selfplay import (  # noqa: E402
     targets,
 )
 from train_v5 import V5OpponentPool  # noqa: E402
-from train_v65 import _LaneWorker  # noqa: E402
 
 
 def _exit_lr_schedule(
@@ -433,6 +433,18 @@ class FastExItCollector:
         self.runner = runner
         self.searcher = searcher
         self.fast_searcher = fast_searcher
+        # Independent per-lane searchers & RNGs so 2-lane CPU(Zig)/GPU coroutine overlap is 100% bit-exact & isolated!
+        self.searchers = [searcher] + [
+            BatchedExItSearcher(runner, searcher.cfg, seed=seed + 10007 * i) for i in range(1, len(self.envs))
+        ]
+        self.fast_searchers = (
+            None
+            if fast_searcher is None
+            else [fast_searcher] + [
+                BatchedExItSearcher(runner, fast_searcher.cfg, seed=seed + 7919 + 10007 * i)
+                for i in range(1, len(self.envs))
+            ]
+        )
         self.fast_frac = float(fast_frac)
         self.fast_temp = float(fast_temp)
         self.fast_dir_alpha = float(fast_dir_alpha)
@@ -455,8 +467,10 @@ class FastExItCollector:
         self.R = self.rows[-1][1]
         self.G = self.R // 2
         self.obs = [e.reset() for e in self.envs]
-        self._workers = [_LaneWorker(e) for e in self.envs]
-        self.cpu_gen = torch.Generator().manual_seed(seed * 131 + 17)
+        # Single-worker Zig executor: serializes Zig CPU work across all CPUs (zero thread oversubscription)
+        # while the Main thread simultaneously runs the other lane's GPU forwards & compiled MMD solves!
+        self._zig_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="exit_zig")
+        self.lane_gens = [torch.Generator().manual_seed(seed * 131 + 17 + 10007 * i) for i in range(len(self.envs))]
 
         # Optional PFSP pool (fast policy-only opponent on pool_frac of games!)
         self.pool_runner: ModelRunner | None = None
@@ -497,8 +511,7 @@ class FastExItCollector:
             self.buf["priv_floats"] = torch.zeros((T, R, e0.PRIV_FLOATS), dtype=torch.float16)
 
     def close(self) -> None:
-        for w in self._workers:
-            w.close()
+        self._zig_exec.shutdown(wait=True)
         for e in self.envs:
             e.close()
 
@@ -532,241 +545,217 @@ class FastExItCollector:
             self.buf["eg_ok"][t_idx, r0 + eg_rows] = True
             self.buf["eg_val"][t_idx, r0 + eg_rows] = 2.0 * eg_vals.float().clamp(0.0, 1.0) - 1.0
 
-    @torch.inference_mode()
-    def collect(self, amp: bool) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict]:
-        """Collect `turns` steps across all lanes with overlapped Zig stepping & playout-cap ExIt search."""
+    def _collect_lane_gen(self, i: int, amp: bool, pool_active: bool):
+        """Per-lane coroutine over `turns` steps: runs all GPU/PyTorch work on Main thread and yields Zig CPU callables."""
+        env = self.envs[i]
+        searcher = self.searchers[i]
+        fast_searcher = None if self.fast_searchers is None else self.fast_searchers[i]
+        cpu_gen = self.lane_gens[i]
+        (r0, r1), (g0, g1) = self.rows[i], self.gm[i]
+        n_lane_r = r1 - r0
         b = self.buf
         dev = self.device
-        self.searcher.reset_stats()
-        if self.fast_searcher is not None:
-            self.fast_searcher.reset_stats()
-        b["searched"].zero_()
-        b["eg_ok"].zero_()
-        b["eg_val"].zero_()
-
         pool_games = 0
         pool_score = 0.0
-        pool_active = self.pool_runner is not None or self.pool_player is not None
 
         for t in range(self.turns):
-            for i, env in enumerate(self.envs):
-                (r0, r1), (g0, g1) = self.rows[i], self.gm[i]
-                if t > 0:
-                    eg_res = self._workers[i].wait()
-                    raw_prev = self.obs[i]
-                    ended_p = raw_prev["ended"].bool()
-                    outcome_p = raw_prev["outcome"]
-                    b["ended"][t - 1, g0:g1].copy_(ended_p)
-                    b["outcome"][t - 1, g0:g1].copy_(outcome_p)
-                    if pool_active and bool(ended_p.any()):
-                        pm = ended_p & self.pool_game_cpu[g0:g1]
-                        if bool(pm.any()):
-                            pg_idx = torch.nonzero(pm).reshape(-1)
-                            pool_games += int(pg_idx.numel())
-                            # Learner is p0 when pool_side is p1 (row 2*g+1), else p1
-                            lrn_p0 = self.pool_side_cpu[r0 + 2 * pg_idx + 1]
-                            oc = outcome_p[pg_idx].float()
-                            sc = torch.where(lrn_p0, oc, -oc)
-                            pool_score += float((0.5 * (sc + 1.0)).sum().item())
-                    self._unpack_eg(t - 1, r0, eg_res)
+            raw = self.obs[i]
+            valid = raw["valid"].bool()
+            forced = raw["forced"].bool()
+            first = raw["first"].bool() & valid
+            act_host = torch.zeros(n_lane_r, dtype=torch.uint8)
 
-                raw = self.obs[i]
-                valid = raw["valid"].bool()
-                forced = raw["forced"].bool()
-                first = raw["first"].bool() & valid
-                n_lane_r = r1 - r0
-                act_host = torch.zeros(n_lane_r, dtype=torch.uint8)
+            pool_mask = self.pool_side_cpu[r0:r1] if pool_active else torch.zeros(n_lane_r, dtype=torch.bool)
+            lrn_valid = valid & (~pool_mask)
+            pool_valid = valid & pool_mask
 
-                pool_mask = self.pool_side_cpu[r0:r1] if pool_active else torch.zeros(n_lane_r, dtype=torch.bool)
-                lrn_valid = valid & (~pool_mask)
-                pool_valid = valid & pool_mask
+            lrn_rows = torch.nonzero(lrn_valid).reshape(-1)
+            if lrn_rows.numel() > 0:
+                if self.runner.qadv_head is not None and self.rgsc_w > 0.0:
+                    lg_l, vv_l, qa_l = self.runner.forward_with_qadv(
+                        raw["ids"][lrn_rows], raw["floats"][lrn_rows], raw["legal"][lrn_rows],
+                    )
+                else:
+                    lg_l, vv_l, _ = self.runner.forward(
+                        raw["ids"][lrn_rows], raw["floats"][lrn_rows], raw["legal"][lrn_rows],
+                    )
+                    qa_l = None
+                leg_l = raw["legal"][lrn_rows].bool().to(dev)
+                pi_prior_l = torch.softmax(lg_l.masked_fill(~leg_l, float("-inf")), dim=-1).nan_to_num(0.0)
 
-                lrn_rows = torch.nonzero(lrn_valid).reshape(-1)
-                if lrn_rows.numel() > 0:
-                    if self.runner.qadv_head is not None and self.rgsc_w > 0.0:
-                        lg_l, vv_l, qa_l = self.runner.forward_with_qadv(
-                            raw["ids"][lrn_rows], raw["floats"][lrn_rows], raw["legal"][lrn_rows],
-                        )
-                    else:
-                        lg_l, vv_l, _ = self.runner.forward(
-                            raw["ids"][lrn_rows], raw["floats"][lrn_rows], raw["legal"][lrn_rows],
-                        )
-                        qa_l = None
-                    leg_l = raw["legal"][lrn_rows].bool().to(dev)
-                    pi_prior_l = torch.softmax(lg_l.masked_fill(~leg_l, float("-inf")), dim=-1).nan_to_num(0.0)
+                # Store value probs [p_win, p_loss, 0] for TD(lambda) targets
+                pw = (0.5 * (vv_l.clamp(-1.0, 1.0) + 1.0)).cpu()
+                b["v_net"][t, r0 + lrn_rows] = vv_l.cpu()
+                b["probs"][t, r0 + lrn_rows, 0] = pw
+                b["probs"][t, r0 + lrn_rows, 1] = 1.0 - pw
+                b["probs"][t, r0 + lrn_rows, 2] = 0.0
 
-                    # Store value probs [p_win, p_loss, 0] for TD(lambda) targets
-                    pw = (0.5 * (vv_l.clamp(-1.0, 1.0) + 1.0)).cpu()
-                    b["v_net"][t, r0 + lrn_rows] = vv_l.cpu()
-                    b["probs"][t, r0 + lrn_rows, 0] = pw
-                    b["probs"][t, r0 + lrn_rows, 1] = 1.0 - pw
-                    b["probs"][t, r0 + lrn_rows, 2] = 0.0
+                # Candidate unforced decisions eligible for full search
+                unforced_l = (~forced[lrn_rows]) & (raw["legal"][lrn_rows].sum(-1) > 1)
+                act_probs = pi_prior_l.clone()
 
-                    # Candidate unforced decisions eligible for full search
-                    unforced_l = (~forced[lrn_rows]) & (raw["legal"][lrn_rows].sum(-1) > 1)
-                    act_probs = pi_prior_l.clone()
-
-                    # Playout-cap randomization: select (1 - fast_frac) of unforced turns for full search!
-                    uf_idx = torch.nonzero(unforced_l).reshape(-1)
-                    n_uf = int(uf_idx.numel())
-                    if n_uf > 0:
-                        if self.fast_frac > 0.0 and n_uf > 1:
-                            if self.rgsc_w > 0.0 and qa_l is not None:
-                                uf_d = uf_idx.to(dev)
-                                top1 = pi_prior_l[uf_d].max(-1).values
-                                qa_u = qa_l[uf_d]
-                                leg_u = leg_l[uf_d]
-                                qa_exp = (pi_prior_l[uf_d] * qa_u.masked_fill(~leg_u, 0.0)).sum(-1)
-                                reg_e = (qa_u.masked_fill(~leg_u, -1e9).max(-1).values - qa_exp).clamp_min(0.0)
-                                prio = ((1.0 - top1) + self.rgsc_w * reg_e).cpu()
-                            else:
-                                prio = torch.rand(n_uf, generator=self.cpu_gen)
-                            n_deep = max(1, int(round(n_uf * (1.0 - self.fast_frac))))
-                            order = torch.argsort(prio, descending=True)
-                            deep_sub = uf_idx[order[:n_deep]]
-                            fast_sub = uf_idx[order[n_deep:]]
+                # Playout-cap randomization: select (1 - fast_frac) of unforced turns for full search!
+                uf_idx = torch.nonzero(unforced_l).reshape(-1)
+                n_uf = int(uf_idx.numel())
+                if n_uf > 0:
+                    if self.fast_frac > 0.0 and n_uf > 1:
+                        if self.rgsc_w > 0.0 and qa_l is not None:
+                            uf_d = uf_idx.to(dev)
+                            top1 = pi_prior_l[uf_d].max(-1).values
+                            qa_u = qa_l[uf_d]
+                            leg_u = leg_l[uf_d]
+                            qa_exp = (pi_prior_l[uf_d] * qa_u.masked_fill(~leg_u, 0.0)).sum(-1)
+                            reg_e = (qa_u.masked_fill(~leg_u, -1e9).max(-1).values - qa_exp).clamp_min(0.0)
+                            prio = ((1.0 - top1) + self.rgsc_w * reg_e).cpu()
                         else:
-                            deep_sub = uf_idx
-                            fast_sub = torch.empty(0, dtype=torch.long)
+                            prio = torch.rand(n_uf, generator=cpu_gen)
+                        n_deep = max(1, int(round(n_uf * (1.0 - self.fast_frac))))
+                        order = torch.argsort(prio, descending=True)
+                        deep_sub = uf_idx[order[:n_deep]]
+                        fast_sub = uf_idx[order[n_deep:]]
+                    else:
+                        deep_sub = uf_idx
+                        fast_sub = torch.empty(0, dtype=torch.long)
 
-                        # Full equilibrium search on deep_sub (always skip_events=True inside tree_step!)
-                        if deep_sub.numel() > 0:
-                            deep_d = deep_sub.to(dev)
-                            deep_rows = lrn_rows[deep_sub]
-                            if not self._lane_skip[i]:
-                                env.set_skip_events(True)
-                            out = self.searcher.search(
-                                env, raw, deep_rows, lg_l[deep_d], vv_l[deep_d], None,
-                                q_adv_hint=None if qa_l is None else qa_l[deep_d],
+                    # Full equilibrium search on deep_sub (yields Zig calls to overlap with other lane's GPU!)
+                    if deep_sub.numel() > 0:
+                        deep_d = deep_sub.to(dev)
+                        deep_rows = lrn_rows[deep_sub]
+                        if not self._lane_skip[i]:
+                            env.set_skip_events(True)
+                        out = yield from searcher.search_gen(
+                            env, raw, deep_rows, lg_l[deep_d], vv_l[deep_d], None,
+                            q_adv_hint=None if qa_l is None else qa_l[deep_d],
+                        )
+                        if not self._lane_skip[i]:
+                            env.set_skip_events(False)
+                        sr_m = out["searched"].cpu()
+                        # Play from search policy (with optional temperature)
+                        p_play = out["policy"]
+                        if self.search_temp != 1.0 and self.search_temp > 0.0:
+                            lp_p = p_play.clamp_min(1e-12).log() / self.search_temp
+                            p_play = torch.softmax(lp_p.masked_fill(~leg_l[deep_d], float("-inf")), dim=-1).nan_to_num(0.0)
+                        elif self.search_temp <= 0.0:
+                            top_a = p_play.masked_fill(~leg_l[deep_d], -1.0).argmax(-1)
+                            p_play = F.one_hot(top_a, 9).float()
+                        act_probs[deep_d] = p_play
+
+                        if bool(sr_m.any()):
+                            sr_loc_c = torch.nonzero(sr_m).reshape(-1)
+                            sr_loc_d = sr_loc_c.to(dev)
+                            g_rows = r0 + deep_rows[sr_loc_c]
+                            pi_sr = out["policy"][sr_loc_d]
+                            pi_pr = pi_prior_l[deep_d[sr_loc_d]]
+                            q_sr = out["q"][sr_loc_d]
+                            v_sr = out["value"][sr_loc_d]
+                            leg_sr = leg_l[deep_d[sr_loc_d]]
+                            q_adv_sr = (q_sr - v_sr.unsqueeze(-1)).masked_fill(~leg_sr, 0.0)
+                            a_par = lg_l[deep_d[sr_loc_d]].masked_fill(~leg_sr, float("-inf")).argmax(-1)
+                            q_max = q_sr.masked_fill(~leg_sr, -1e9).max(-1).values
+                            q_par = q_sr.gather(1, a_par.unsqueeze(-1)).squeeze(-1)
+                            reg_sr = (q_max - q_par).clamp_min(0.0)
+
+                            b["searched"][t, g_rows] = True
+                            b["pi_search"][t, g_rows] = pi_sr.cpu()
+                            b["pi_prior"][t, g_rows] = pi_pr.cpu()
+                            b["q_adv"][t, g_rows] = q_adv_sr.cpu()
+                            b["regret"][t, g_rows] = reg_sr.cpu()
+                            b["v_search"][t, g_rows] = v_sr.cpu()
+
+                    # Fast turns (exploration play only; NOT stored in PolicySearchBuffer!)
+                    if fast_sub.numel() > 0:
+                        fast_d = fast_sub.to(dev)
+                        if fast_searcher is not None:
+                            f_out = yield from fast_searcher.search_gen(
+                                env, raw, lrn_rows[fast_sub], lg_l[fast_d], vv_l[fast_d], None,
                             )
-                            if not self._lane_skip[i]:
-                                env.set_skip_events(False)
-                            sr_m = out["searched"].cpu()
-                            # Play from search policy (with optional temperature)
-                            p_play = out["policy"]
-                            if self.search_temp != 1.0 and self.search_temp > 0.0:
-                                lp_p = p_play.clamp_min(1e-12).log() / self.search_temp
-                                p_play = torch.softmax(lp_p.masked_fill(~leg_l[deep_d], float("-inf")), dim=-1).nan_to_num(0.0)
-                            elif self.search_temp <= 0.0:
-                                top_a = p_play.masked_fill(~leg_l[deep_d], -1.0).argmax(-1)
-                                p_play = F.one_hot(top_a, 9).float()
-                            act_probs[deep_d] = p_play
-
-                            if bool(sr_m.any()):
-                                sr_loc_c = torch.nonzero(sr_m).reshape(-1)
-                                sr_loc_d = sr_loc_c.to(dev)
-                                g_rows = r0 + deep_rows[sr_loc_c]
-                                pi_sr = out["policy"][sr_loc_d]
-                                pi_pr = pi_prior_l[deep_d[sr_loc_d]]
-                                q_sr = out["q"][sr_loc_d]
-                                v_sr = out["value"][sr_loc_d]
-                                leg_sr = leg_l[deep_d[sr_loc_d]]
-                                q_adv_sr = (q_sr - v_sr.unsqueeze(-1)).masked_fill(~leg_sr, 0.0)
-                                a_par = lg_l[deep_d[sr_loc_d]].masked_fill(~leg_sr, float("-inf")).argmax(-1)
-                                q_max = q_sr.masked_fill(~leg_sr, -1e9).max(-1).values
-                                q_par = q_sr.gather(1, a_par.unsqueeze(-1)).squeeze(-1)
-                                reg_sr = (q_max - q_par).clamp_min(0.0)
-
-                                b["searched"][t, g_rows] = True
-                                b["pi_search"][t, g_rows] = pi_sr.cpu()
-                                b["pi_prior"][t, g_rows] = pi_pr.cpu()
-                                b["q_adv"][t, g_rows] = q_adv_sr.cpu()
-                                b["regret"][t, g_rows] = reg_sr.cpu()
-                                b["v_search"][t, g_rows] = v_sr.cpu()
-
-                        # Fast turns (exploration play only; NOT stored in PolicySearchBuffer!)
-                        if fast_sub.numel() > 0:
-                            fast_d = fast_sub.to(dev)
-                            if self.fast_searcher is not None:
-                                f_out = self.fast_searcher.search(
-                                    env, raw, lrn_rows[fast_sub], lg_l[fast_d], vv_l[fast_d], None,
-                                )
-                                pf = f_out["policy"]
-                            else:
-                                lf = lg_l[fast_d]
-                                if self.fast_temp != 1.0 and self.fast_temp > 0.0:
-                                    lf = lf / self.fast_temp
-                                pf = torch.softmax(lf.masked_fill(~leg_l[fast_d], float("-inf")), dim=-1).nan_to_num(0.0)
-                            # Root Dirichlet exploration noise on fast turns -> rich off-policy value coverage!
-                            if self.fast_dir_eps > 0.0:
-                                leg_f = leg_l[fast_d].float()
-                                gam = torch._standard_gamma(torch.full_like(leg_f, self.fast_dir_alpha)) * leg_f
-                                gam = gam / gam.sum(-1, keepdim=True).clamp_min(1e-12)
-                                pf = (1.0 - self.fast_dir_eps) * pf + self.fast_dir_eps * gam
-                            act_probs[fast_d] = pf
-
-                    # Sample learner actions cleanly on CPU (avoids MPS multinomial sync stalls)
-                    ap_cpu = act_probs.cpu().clamp_min(0.0)
-                    ap_s = ap_cpu.sum(-1, keepdim=True)
-                    leg_c = raw["legal"][lrn_rows].float()
-                    ap_cpu = torch.where(ap_s > 1e-12, ap_cpu / ap_s.clamp_min(1e-12), leg_c / leg_c.sum(-1, keepdim=True).clamp_min(1.0))
-                    a_lrn = torch.multinomial(ap_cpu, 1, generator=self.cpu_gen).squeeze(-1)
-                    act_host[lrn_rows] = a_lrn.to(torch.uint8)
-
-                # Fast policy-only PFSP pool opponent (zero search cost!)
-                pool_rows = torch.nonzero(pool_valid).reshape(-1)
-                if pool_rows.numel() > 0:
-                    if self.pool_player is not None:
-                        if self.has_recurrent_pool and self.pool_h is not None:
-                            g_pr = r0 + pool_rows
-                            rst = first[pool_rows].to(dev)
-                            hp = torch.where(rst[:, None], torch.zeros_like(self.pool_h[g_pr]), self.pool_h[g_pr])
+                            pf = f_out["policy"]
                         else:
-                            hp = torch.zeros((pool_rows.numel(), self.pool_player.d), device=dev)
-                        ob_p = {
-                            "ids": raw["ids"].to(dev),
-                            "floats": raw["floats"].to(dev),
-                            "legal": raw["legal"].to(dev),
-                        }
-                        if not getattr(self.pool_player, "stateless", False) and "events" in raw:
-                            ob_p["events"] = raw["events"].to(dev)
-                            ob_p["n_events"] = raw["n_events"].to(dev)
-                        lg_p, hn_p = self.pool_player(ob_p, pool_rows.to(dev), hp, amp)
-                        if self.has_recurrent_pool and self.pool_h is not None:
-                            self.pool_h[r0 + pool_rows] = hn_p.float()
+                            lf = lg_l[fast_d]
+                            if self.fast_temp != 1.0 and self.fast_temp > 0.0:
+                                lf = lf / self.fast_temp
+                            pf = torch.softmax(lf.masked_fill(~leg_l[fast_d], float("-inf")), dim=-1).nan_to_num(0.0)
+                        # Root Dirichlet exploration noise on fast turns -> rich off-policy value coverage!
+                        if self.fast_dir_eps > 0.0:
+                            leg_f = leg_l[fast_d].float()
+                            gam = torch._standard_gamma(torch.full_like(leg_f, self.fast_dir_alpha)) * leg_f
+                            gam = gam / gam.sum(-1, keepdim=True).clamp_min(1e-12)
+                            pf = (1.0 - self.fast_dir_eps) * pf + self.fast_dir_eps * gam
+                        act_probs[fast_d] = pf
+
+                # Sample learner actions cleanly on CPU (avoids MPS multinomial sync stalls)
+                ap_cpu = act_probs.cpu().clamp_min(0.0)
+                ap_s = ap_cpu.sum(-1, keepdim=True)
+                leg_c = raw["legal"][lrn_rows].float()
+                ap_cpu = torch.where(ap_s > 1e-12, ap_cpu / ap_s.clamp_min(1e-12), leg_c / leg_c.sum(-1, keepdim=True).clamp_min(1.0))
+                a_lrn = torch.multinomial(ap_cpu, 1, generator=cpu_gen).squeeze(-1)
+                act_host[lrn_rows] = a_lrn.to(torch.uint8)
+
+            # Fast policy-only PFSP pool opponent (zero search cost!)
+            pool_rows = torch.nonzero(pool_valid).reshape(-1)
+            if pool_rows.numel() > 0:
+                if self.pool_player is not None:
+                    if self.has_recurrent_pool and self.pool_h is not None:
+                        g_pr = r0 + pool_rows
+                        rst = first[pool_rows].to(dev)
+                        hp = torch.where(rst[:, None], torch.zeros_like(self.pool_h[g_pr]), self.pool_h[g_pr])
                     else:
-                        lg_p, _, _ = self.pool_runner.forward(
-                            raw["ids"][pool_rows], raw["floats"][pool_rows], raw["legal"][pool_rows],
-                        )
-                    leg_p = raw["legal"][pool_rows].bool().to(dev)
-                    pp = torch.softmax(lg_p.masked_fill(~leg_p, float("-inf")), dim=-1).nan_to_num(0.0).cpu()
-                    a_pool = torch.multinomial(pp.clamp_min(1e-12), 1, generator=self.cpu_gen).squeeze(-1)
-                    act_host[pool_rows] = a_pool.to(torch.uint8)
+                        hp = torch.zeros((pool_rows.numel(), self.pool_player.d), device=dev)
+                    ob_p = {
+                        "ids": raw["ids"].to(dev),
+                        "floats": raw["floats"].to(dev),
+                        "legal": raw["legal"].to(dev),
+                    }
+                    if not getattr(self.pool_player, "stateless", False) and "events" in raw:
+                        ob_p["events"] = raw["events"].to(dev)
+                        ob_p["n_events"] = raw["n_events"].to(dev)
+                    lg_p, hn_p = self.pool_player(ob_p, pool_rows.to(dev), hp, amp)
+                    if self.has_recurrent_pool and self.pool_h is not None:
+                        self.pool_h[r0 + pool_rows] = hn_p.float()
+                else:
+                    lg_p, _, _ = self.pool_runner.forward(
+                        raw["ids"][pool_rows], raw["floats"][pool_rows], raw["legal"][pool_rows],
+                    )
+                leg_p = raw["legal"][pool_rows].bool().to(dev)
+                pp = torch.softmax(lg_p.masked_fill(~leg_p, float("-inf")), dim=-1).nan_to_num(0.0).cpu()
+                a_pool = torch.multinomial(pp.clamp_min(1e-12), 1, generator=cpu_gen).squeeze(-1)
+                act_host[pool_rows] = a_pool.to(torch.uint8)
 
-                # Record chunk tensors on CPU (vectorized slice copy)
-                b["ids"][t, r0:r1].copy_(raw["ids"])
-                b["floats"][t, r0:r1].copy_(raw["floats"].half())
-                b["legal"][t, r0:r1].copy_(raw["legal"])
-                b["valid"][t, r0:r1].copy_(lrn_valid)
-                b["forced"][t, r0:r1].copy_(forced)
-                b["first"][t, r0:r1].copy_(first)
-                b["action"][t, r0:r1].copy_(act_host.long())
-                b["oppact"][t, r0:r1].copy_(
-                    oppact_classes(raw["ids"], valid, act_host.long(), self.n_moves, self.n_species).to(torch.int16)
-                )
-                if self.collect_priv:
-                    b["priv_ids"][t, r0:r1].copy_(raw["priv_ids"])
-                    b["priv_floats"][t, r0:r1].copy_(raw["priv_floats"].half())
+            # Record chunk tensors on CPU (vectorized slice copy into lane's disjoint r0:r1 slice)
+            b["ids"][t, r0:r1].copy_(raw["ids"])
+            b["floats"][t, r0:r1].copy_(raw["floats"].half())
+            b["legal"][t, r0:r1].copy_(raw["legal"])
+            b["valid"][t, r0:r1].copy_(lrn_valid)
+            b["forced"][t, r0:r1].copy_(forced)
+            b["first"][t, r0:r1].copy_(first)
+            b["action"][t, r0:r1].copy_(act_host.long())
+            b["oppact"][t, r0:r1].copy_(
+                oppact_classes(raw["ids"], valid, act_host.long(), self.n_moves, self.n_species).to(torch.int16)
+            )
+            if self.collect_priv:
+                b["priv_ids"][t, r0:r1].copy_(raw["priv_ids"])
+                b["priv_floats"][t, r0:r1].copy_(raw["priv_floats"].half())
 
-                # Toggle skip_events only when a recurrent SelfPlayModel external anchor needs battle logs
-                need_ev = self.has_recurrent_pool and (not isinstance(self.pool_player, evalmod.PolicyValuePlayer))
-                want_skip = not need_ev
-                if want_skip != self._lane_skip[i]:
-                    env.set_skip_events(want_skip)
-                    self._lane_skip[i] = want_skip
-                pre_fn = (lambda e=env, m=self.ovo_per_lane, nb=self.eg_rescore: e.rescore_1v1(m, nb)) if self.ovo_per_lane > 0 else None
-                self._workers[i].submit(act_host, pre=pre_fn)
+            # Toggle skip_events only when a recurrent SelfPlayModel external anchor needs battle logs
+            need_ev = self.has_recurrent_pool and (not isinstance(self.pool_player, evalmod.PolicyValuePlayer))
+            want_skip = not need_ev
+            if want_skip != self._lane_skip[i]:
+                env.set_skip_events(want_skip)
+                self._lane_skip[i] = want_skip
 
-        # Wait for final turn's step on all lanes
-        for i in range(len(self.envs)):
-            (r0, r1), (g0, g1) = self.rows[i], self.gm[i]
-            eg_res = self._workers[i].wait()
-            self._unpack_eg(self.turns - 1, r0, eg_res)
-            raw_last = self.obs[i]
-            ended_p = raw_last["ended"].bool()
-            outcome_p = raw_last["outcome"]
-            b["ended"][self.turns - 1, g0:g1].copy_(ended_p)
-            b["outcome"][self.turns - 1, g0:g1].copy_(outcome_p)
+            ovo_m, eg_nb = self.ovo_per_lane, self.eg_rescore
+
+            def _zig_step(e=env, a=act_host, m=ovo_m, nb=eg_nb):
+                eg = e.rescore_1v1(m, nb) if m > 0 else None
+                nxt = e.step(a)
+                return eg, nxt
+
+            eg_res, nxt_obs = yield _zig_step
+            self.obs[i] = nxt_obs
+            ended_p = nxt_obs["ended"].bool()
+            outcome_p = nxt_obs["outcome"]
+            b["ended"][t, g0:g1].copy_(ended_p)
+            b["outcome"][t, g0:g1].copy_(outcome_p)
             if pool_active and bool(ended_p.any()):
                 pm = ended_p & self.pool_game_cpu[g0:g1]
                 if bool(pm.any()):
@@ -776,6 +765,76 @@ class FastExItCollector:
                     oc = outcome_p[pg_idx].float()
                     sc = torch.where(lrn_p0, oc, -oc)
                     pool_score += float((0.5 * (sc + 1.0)).sum().item())
+            self._unpack_eg(t, r0, eg_res)
+
+        return pool_games, pool_score
+
+    @torch.inference_mode()
+    def collect(self, amp: bool, overlap: bool = True) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict]:
+        """Collect `turns` steps across all lanes, overlapping Zig CPU stepping/tree_step with GPU search & inference."""
+        b = self.buf
+        for s in self.searchers:
+            s.reset_stats()
+        if self.fast_searchers is not None:
+            for fs in self.fast_searchers:
+                fs.reset_stats()
+        b["searched"].zero_()
+        b["eg_ok"].zero_()
+        b["eg_val"].zero_()
+
+        pool_games = 0
+        pool_score = 0.0
+        pool_active = self.pool_runner is not None or self.pool_player is not None
+        n_lanes = len(self.envs)
+
+        if overlap and n_lanes >= 2:
+            gens = [self._collect_lane_gen(i, amp, pool_active) for i in range(n_lanes)]
+            pending: list = [None] * n_lanes
+            alive = [True] * n_lanes
+            try:
+                for i in range(n_lanes):
+                    try:
+                        zig_fn = gens[i].send(None)
+                        pending[i] = self._zig_exec.submit(zig_fn)
+                    except StopIteration as stop:
+                        pg, ps = stop.value
+                        pool_games += pg
+                        pool_score += ps
+                        alive[i] = False
+                while any(alive):
+                    for i in range(n_lanes):
+                        if not alive[i]:
+                            continue
+                        res = pending[i].result()
+                        pending[i] = None
+                        try:
+                            zig_fn = gens[i].send(res)
+                            pending[i] = self._zig_exec.submit(zig_fn)
+                        except StopIteration as stop:
+                            pg, ps = stop.value
+                            pool_games += pg
+                            pool_score += ps
+                            alive[i] = False
+            finally:
+                for j in range(n_lanes):
+                    if pending[j] is not None:
+                        try:
+                            pending[j].result()
+                        except Exception:  # noqa: BLE001
+                            pass
+        else:
+            for i in range(n_lanes):
+                gen = self._collect_lane_gen(i, amp, pool_active)
+                val = None
+                while True:
+                    try:
+                        zig_fn = gen.send(val)
+                        val = zig_fn()
+                    except StopIteration as stop:
+                        pg, ps = stop.value
+                        pool_games += pg
+                        pool_score += ps
+                        break
 
         # Bootstrap value at t = turns for unfinished episodes
         boot_valid = torch.zeros(self.R, dtype=torch.bool)
@@ -783,7 +842,7 @@ class FastExItCollector:
         boot_probs = torch.zeros((self.R, 3), dtype=torch.float32)
         boot_probs[:, 0] = 0.5
         boot_probs[:, 1] = 0.5
-        for i in range(len(self.envs)):
+        for i in range(n_lanes):
             r0, r1 = self.rows[i]
             raw = self.obs[i]
             val = raw["valid"].bool()
@@ -801,7 +860,11 @@ class FastExItCollector:
 
         self.last_pool_stats = (pool_games, pool_score)
         boot = {"valid": boot_valid, "first": boot_first, "probs": boot_probs}
-        return b, boot, dict(self.searcher.stats)
+        agg_stats: dict = {}
+        for s in self.searchers:
+            for k, v in s.stats.items():
+                agg_stats[k] = agg_stats.get(k, 0) + v
+        return b, boot, agg_stats
 
 
 # --------------------------------------------------------------------------- #
@@ -875,9 +938,11 @@ def flat_pure_exit_step(
     # Policy entropy & gentle floor (prevents PPO-style collapse below entropy_floor)
     ent_vec = -(prob * logp.clamp_min(NEG)).masked_fill(~p_legal, 0.0).sum(-1)
     non_forced = p_legal.sum(-1) > 1
-    ent_mean = ent_vec[non_forced].mean() if bool(non_forced.any()) else ent_vec.mean()
+    nf_f = non_forced.float()
+    nf_cnt = nf_f.sum()
+    ent_mean = torch.where(nf_cnt > 0.0, (ent_vec * nf_f).sum() / nf_cnt.clamp_min(1.0), ent_vec.mean())
     if entropy_floor > 0.0 and entropy_floor_w > 0.0:
-        ent_pen = (F.relu(entropy_floor - ent_vec) ** 2 * non_forced.float()).sum() / non_forced.float().sum().clamp_min(1.0)
+        ent_pen = (F.relu(entropy_floor - ent_vec) ** 2 * nf_f).sum() / nf_cnt.clamp_min(1.0)
     else:
         ent_pen = torch.zeros((), device=p_ids.device)
 

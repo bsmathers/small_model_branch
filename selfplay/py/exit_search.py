@@ -215,100 +215,253 @@ def solve_batched_matrix(
     return x_t, ux_t, (x_t * ux_t).sum(-1)
 
 
-@torch.no_grad()
-def solve_rm_nash_batched(
+def _drain_gen(gen):
+    """Run a Zig-yielding search generator synchronously on the current thread."""
+    val = None
+    while True:
+        try:
+            zig_fn = gen.send(val)
+            val = zig_fn()
+        except StopIteration as stop:
+            return stop.value
+
+
+def _pack_leaf_keys(ids_np: np.ndarray, fl_np: np.ndarray, rows: np.ndarray) -> list[bytes]:
+    """Pack lossless per-row leaf-cache byte keys in C (1 contiguous buffer instead of 3N .tobytes() + 2N concats)."""
+    n = len(rows)
+    if n == 0:
+        return []
+    id_b = np.ascontiguousarray(ids_np[rows]).view(np.uint8).reshape(n, -1)
+    fl_head = np.ascontiguousarray(fl_np[rows, :175]).view(np.uint8).reshape(n, -1)
+    if fl_np.shape[1] > 463:
+        fl_tail = np.ascontiguousarray(fl_np[rows, 463:]).view(np.uint8).reshape(n, -1)
+        mat = np.concatenate((id_b, fl_head, fl_tail), axis=1)
+    else:
+        mat = np.concatenate((id_b, fl_head), axis=1)
+    stride = mat.shape[1]
+    raw = mat.tobytes()
+    return [raw[i : i + stride] for i in range(0, len(raw), stride)]
+
+
+def _mmd_eq_block_impl(
+    M_f: torch.Tensor,
+    Mt_f: torch.Tensor,
+    ww3: torch.Tensor,
+    own_mask: torch.Tensor,
+    opp_mask: torch.Tensor,
+    eta: torch.Tensor,
+    inv_x: torch.Tensor,
+    inv_y: torch.Tensor,
+    eb_lp0: torch.Tensor,
+    eb_lq0: torch.Tensor,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    lx: torch.Tensor,
+    ly: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """8 Mirror-Prox iterations with all-tensor args for clean torch.compile fusion (zero .item() syncs)."""
+    neg_inf = -1e9
+    for _ in range(8):
+        ux = ((M_f @ y.unsqueeze(-1)).squeeze(-1) * ww3).sum(dim=1)
+        uy = -(Mt_f @ x[:, None, :, None]).squeeze(-1)
+        zx = ((lx + eta * ux + eb_lp0) * inv_x).masked_fill(~own_mask, neg_inf)
+        zy = ((ly + eta * uy + eb_lq0) * inv_y).masked_fill(~opp_mask, neg_inf)
+        xp = torch.softmax(zx, dim=-1).nan_to_num(0.0)
+        yp = torch.softmax(zy, dim=-1).nan_to_num(0.0)
+        vx = ((M_f @ yp.unsqueeze(-1)).squeeze(-1) * ww3).sum(dim=1)
+        vy = -(Mt_f @ xp[:, None, :, None]).squeeze(-1)
+        zx2 = ((lx + eta * vx + eb_lp0) * inv_x).masked_fill(~own_mask, neg_inf)
+        zy2 = ((ly + eta * vy + eb_lq0) * inv_y).masked_fill(~opp_mask, neg_inf)
+        lx = torch.log_softmax(zx2, dim=-1)
+        ly = torch.log_softmax(zy2, dim=-1)
+        x = lx.exp().masked_fill(~own_mask, 0.0)
+        y = ly.exp().masked_fill(~opp_mask, 0.0)
+    return x, y, lx, ly
+
+
+def _rm_nash_block_impl(
+    M_f: torch.Tensor,
+    Mt_f: torch.Tensor,
+    ww3: torch.Tensor,
+    own_mask: torch.Tensor,
+    opp_mask: torch.Tensor,
+    unif_x: torch.Tensor,
+    unif_y: torch.Tensor,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    rx: torch.Tensor,
+    ry: torch.Tensor,
+    sx: torch.Tensor,
+    sy: torch.Tensor,
+    t0: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """8 Linear Regret Matching+ iterations with all-tensor args for clean torch.compile fusion."""
+    for k in range(8):
+        ux = ((M_f @ y.unsqueeze(-1)).squeeze(-1) * ww3).sum(dim=1)
+        vx = (x * ux).sum(dim=-1, keepdim=True)
+        rx = (rx + torch.where(own_mask, ux - vx, 0.0)).clamp_min(0.0)
+        rx_s = rx.sum(dim=-1, keepdim=True)
+        x = torch.where(rx_s > 1e-12, rx / rx_s.clamp_min(1e-12), unif_x)
+
+        uy = -(Mt_f @ x[:, None, :, None]).squeeze(-1)
+        vy = (y * uy).sum(dim=-1, keepdim=True)
+        ry = (ry + torch.where(opp_mask, uy - vy, 0.0)).clamp_min(0.0)
+        ry_s = ry.sum(dim=-1, keepdim=True)
+        y = torch.where(ry_s > 1e-12, ry / ry_s.clamp_min(1e-12), unif_y)
+
+        wt = t0 + float(k)
+        sx = sx + wt * x
+        sy = sy + wt * y
+    return x, y, rx, ry, sx, sy
+
+
+_COMPILED_MMD_EQ_BLOCK = None
+_COMPILED_RM_NASH_BLOCK = None
+
+
+def _get_mmd_eq_block(use_compile: bool):
+    global _COMPILED_MMD_EQ_BLOCK
+    if not use_compile:
+        return _mmd_eq_block_impl
+    if _COMPILED_MMD_EQ_BLOCK is None:
+        try:
+            _COMPILED_MMD_EQ_BLOCK = torch.compile(_mmd_eq_block_impl, dynamic=True)
+        except Exception:  # noqa: BLE001
+            _COMPILED_MMD_EQ_BLOCK = _mmd_eq_block_impl
+    return _COMPILED_MMD_EQ_BLOCK
+
+
+def _get_rm_nash_block(use_compile: bool):
+    global _COMPILED_RM_NASH_BLOCK
+    if not use_compile:
+        return _rm_nash_block_impl
+    if _COMPILED_RM_NASH_BLOCK is None:
+        try:
+            _COMPILED_RM_NASH_BLOCK = torch.compile(_rm_nash_block_impl, dynamic=True)
+        except Exception:  # noqa: BLE001
+            _COMPILED_RM_NASH_BLOCK = _rm_nash_block_impl
+    return _COMPILED_RM_NASH_BLOCK
+
+
+def _solve_mmd_eq_torch(
+    M_f: torch.Tensor,
+    p0n: torch.Tensor,
+    q0n: torch.Tensor,
+    own_mask: torch.Tensor,
+    opp_mask: torch.Tensor,
+    ww_t: torch.Tensor,
+    b_o: float,
+    a_o: float,
+    b_p: float,
+    a_p: float,
+    iters: int,
+    use_compile: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pure-PyTorch zero-sync Mirror-Prox MMD equilibrium solver (fuses 8-iter blocks on CUDA)."""
+    dev = M_f.device
+    if M_f.shape[0] == 0:
+        return p0n, torch.zeros_like(p0n), torch.zeros(0, dtype=torch.float32, device=dev)
+    Mt_f = M_f.transpose(-1, -2)
+    x = p0n
+    y = q0n
+    lp0 = x.clamp_min(1e-30).log()
+    lq0 = y.clamp_min(1e-30).log()
+    lx = lp0.clone()
+    ly = lq0.clone()
+    reg_x = b_o + a_o
+    reg_y = b_p + a_p
+    ww3 = ww_t.unsqueeze(-1)
+    m_max = M_f.abs().amax().clamp_min(0.1)
+    eta = 0.5 / (m_max + (max(reg_x, reg_y) + 1e-4))
+    inv_x = 1.0 / (1.0 + eta * reg_x)
+    inv_y = 1.0 / (1.0 + eta * reg_y)
+    eb_lp0 = (eta * b_o) * lp0
+    eb_lq0 = (eta * b_p) * lq0
+    n_blk = iters // 8
+    rem = iters % 8
+    if n_blk > 0:
+        blk_fn = _get_mmd_eq_block(use_compile)
+        for _ in range(n_blk):
+            x, y, lx, ly = blk_fn(M_f, Mt_f, ww3, own_mask, opp_mask, eta, inv_x, inv_y, eb_lp0, eb_lq0, x, y, lx, ly)
+    neg_inf = -1e9
+    for _ in range(rem):
+        ux = ((M_f @ y.unsqueeze(-1)).squeeze(-1) * ww3).sum(dim=1)
+        uy = -(Mt_f @ x[:, None, :, None]).squeeze(-1)
+        zx = ((lx + eta * ux + eb_lp0) * inv_x).masked_fill(~own_mask, neg_inf)
+        zy = ((ly + eta * uy + eb_lq0) * inv_y).masked_fill(~opp_mask, neg_inf)
+        xp = torch.softmax(zx, dim=-1).nan_to_num(0.0)
+        yp = torch.softmax(zy, dim=-1).nan_to_num(0.0)
+        vx = ((M_f @ yp.unsqueeze(-1)).squeeze(-1) * ww3).sum(dim=1)
+        vy = -(Mt_f @ xp[:, None, :, None]).squeeze(-1)
+        zx2 = ((lx + eta * vx + eb_lp0) * inv_x).masked_fill(~own_mask, neg_inf)
+        zy2 = ((ly + eta * vy + eb_lq0) * inv_y).masked_fill(~opp_mask, neg_inf)
+        lx = torch.log_softmax(zx2, dim=-1)
+        ly = torch.log_softmax(zy2, dim=-1)
+        x = lx.exp().masked_fill(~own_mask, 0.0)
+        y = ly.exp().masked_fill(~opp_mask, 0.0)
+    ux = ((M_f @ y.unsqueeze(-1)).squeeze(-1) * ww3).sum(dim=1)
+    return x, ux, (x * ux).sum(-1)
+
+
+def _solve_rm_nash_torch(
     M: torch.Tensor,
     own_mask: torch.Tensor,
     opp_mask: torch.Tensor,
-    world_w: torch.Tensor | None = None,
-    iters: int = 32,
+    world_w: torch.Tensor | None,
+    iters: int,
+    use_compile: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fast vectorized Linear Regret Matching+ over batched [B, W, 9, 9] zero-sum Bayesian games.
-    Returns (x_nash [B, 9], y_nash [B, W, 9]) on M.device."""
+    """Pure-PyTorch zero-sync Linear Regret Matching+ solver (fuses 8-iter blocks on CUDA)."""
     dev = M.device
     B, W, _, _ = M.shape
-    if dev.type == "cuda":
-        M_f = M.detach().float()
-        Mt_f = M_f.transpose(-1, -2)
-        ww3 = (
-            torch.full((B, W, 1), 1.0 / float(max(1, W)), dtype=torch.float32, device=dev)
-            if world_w is None
-            else world_w.detach().float().unsqueeze(-1)
-        )
-        om_f = own_mask.float()
-        pm_f = opp_mask.float()
-        unif_x = om_f / om_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
-        unif_y = pm_f / pm_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
-        rx = torch.zeros((B, 9), dtype=torch.float32, device=dev)
-        ry = torch.zeros((B, W, 9), dtype=torch.float32, device=dev)
-        sx = torch.zeros((B, 9), dtype=torch.float32, device=dev)
-        sy = torch.zeros((B, W, 9), dtype=torch.float32, device=dev)
-        x, y = unif_x, unif_y
-        for t in range(1, iters + 1):
-            ux = ((M_f @ y.unsqueeze(-1)).squeeze(-1) * ww3).sum(dim=1)
-            vx = (x * ux).sum(dim=-1, keepdim=True)
-            rx = (rx + torch.where(own_mask, ux - vx, 0.0)).clamp_min(0.0)
-            rx_s = rx.sum(dim=-1, keepdim=True)
-            x = torch.where(rx_s > 1e-12, rx / rx_s.clamp_min(1e-12), unif_x)
+    M_f = M.detach().float()
+    om_f = own_mask.float()
+    pm_f = opp_mask.float()
+    unif_x = om_f / om_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+    unif_y = pm_f / pm_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+    if B == 0:
+        return unif_x, unif_y
+    Mt_f = M_f.transpose(-1, -2)
+    ww3 = (
+        torch.full((B, W, 1), 1.0 / float(max(1, W)), dtype=torch.float32, device=dev)
+        if world_w is None
+        else world_w.detach().float().unsqueeze(-1)
+    )
+    rx = torch.zeros((B, 9), dtype=torch.float32, device=dev)
+    ry = torch.zeros((B, W, 9), dtype=torch.float32, device=dev)
+    sx = torch.zeros((B, 9), dtype=torch.float32, device=dev)
+    sy = torch.zeros((B, W, 9), dtype=torch.float32, device=dev)
+    x, y = unif_x, unif_y
+    n_blk = iters // 8
+    rem = iters % 8
+    t_cur = 1
+    if n_blk > 0:
+        blk_fn = _get_rm_nash_block(use_compile)
+        for _ in range(n_blk):
+            t0 = torch.tensor(float(t_cur), dtype=torch.float32, device=dev)
+            x, y, rx, ry, sx, sy = blk_fn(M_f, Mt_f, ww3, own_mask, opp_mask, unif_x, unif_y, x, y, rx, ry, sx, sy, t0)
+            t_cur += 8
+    for _ in range(rem):
+        ux = ((M_f @ y.unsqueeze(-1)).squeeze(-1) * ww3).sum(dim=1)
+        vx = (x * ux).sum(dim=-1, keepdim=True)
+        rx = (rx + torch.where(own_mask, ux - vx, 0.0)).clamp_min(0.0)
+        rx_s = rx.sum(dim=-1, keepdim=True)
+        x = torch.where(rx_s > 1e-12, rx / rx_s.clamp_min(1e-12), unif_x)
 
-            uy = -(Mt_f @ x[:, None, :, None]).squeeze(-1)
-            vy = (y * uy).sum(dim=-1, keepdim=True)
-            ry = (ry + torch.where(opp_mask, uy - vy, 0.0)).clamp_min(0.0)
-            ry_s = ry.sum(dim=-1, keepdim=True)
-            y = torch.where(ry_s > 1e-12, ry / ry_s.clamp_min(1e-12), unif_y)
+        uy = -(Mt_f @ x[:, None, :, None]).squeeze(-1)
+        vy = (y * uy).sum(dim=-1, keepdim=True)
+        ry = (ry + torch.where(opp_mask, uy - vy, 0.0)).clamp_min(0.0)
+        ry_s = ry.sum(dim=-1, keepdim=True)
+        y = torch.where(ry_s > 1e-12, ry / ry_s.clamp_min(1e-12), unif_y)
 
-            sx = sx + float(t) * x
-            sy = sy + float(t) * y
-        sx_s = sx.sum(dim=-1, keepdim=True)
-        sy_s = sy.sum(dim=-1, keepdim=True)
-        x_avg = torch.where(sx_s > 1e-12, sx / sx_s.clamp_min(1e-12), unif_x)
-        y_avg = torch.where(sy_s > 1e-12, sy / sy_s.clamp_min(1e-12), unif_y)
-        return x_avg, y_avg
-
-    M_np = M.detach().float().cpu().numpy()
-    Mt_np = np.ascontiguousarray(np.swapaxes(M_np, -1, -2))
-    om = own_mask.detach().cpu().numpy()
-    pm = opp_mask.detach().cpu().numpy()
-    if world_w is None:
-        ww = np.full((B, W, 1), 1.0 / float(max(1, W)), dtype=np.float32)
-    else:
-        ww = world_w.detach().float().cpu().numpy()[:, :, None]
-
-    om_f = om.astype(np.float32)
-    pm_f = pm.astype(np.float32)
-    unif_x = om_f / np.maximum(om_f.sum(axis=-1, keepdims=True), np.float32(1.0))
-    unif_y = pm_f / np.maximum(pm_f.sum(axis=-1, keepdims=True), np.float32(1.0))
-
-    rx = np.zeros((B, 9), dtype=np.float32)
-    ry = np.zeros((B, W, 9), dtype=np.float32)
-    sx = np.zeros((B, 9), dtype=np.float32)
-    sy = np.zeros((B, W, 9), dtype=np.float32)
-    x = unif_x.copy()
-    y = unif_y.copy()
-
-    for t in range(1, iters + 1):
-        # Regret Matching+ updates with linear weighting w_t = t
-        ux = ((M_np @ y[..., None])[..., 0] * ww).sum(axis=1)      # [B, 9]
-        vx = (x * ux).sum(axis=-1, keepdims=True)
-        rx = np.maximum(rx + np.where(om, ux - vx, np.float32(0.0)), np.float32(0.0))
-        rx_s = rx.sum(axis=-1, keepdims=True)
-        x = np.where(rx_s > 1e-12, rx / np.maximum(rx_s, np.float32(1e-12)), unif_x)
-
-        uy = -(Mt_np @ x[:, None, :, None])[..., 0]                # [B, W, 9]
-        vy = (y * uy).sum(axis=-1, keepdims=True)
-        ry = np.maximum(ry + np.where(pm, uy - vy, np.float32(0.0)), np.float32(0.0))
-        ry_s = ry.sum(axis=-1, keepdims=True)
-        y = np.where(ry_s > 1e-12, ry / np.maximum(ry_s, np.float32(1e-12)), unif_y)
-
-        wt = np.float32(t)
-        sx += wt * x
-        sy += wt * y
-
-    sx_s = sx.sum(axis=-1, keepdims=True)
-    sy_s = sy.sum(axis=-1, keepdims=True)
-    x_avg = np.where(sx_s > 1e-12, sx / np.maximum(sx_s, np.float32(1e-12)), unif_x)
-    y_avg = np.where(sy_s > 1e-12, sy / np.maximum(sy_s, np.float32(1e-12)), unif_y)
-    return torch.from_numpy(x_avg).to(dev), torch.from_numpy(y_avg).to(dev)
+        sx = sx + float(t_cur) * x
+        sy = sy + float(t_cur) * y
+        t_cur += 1
+    sx_s = sx.sum(dim=-1, keepdim=True)
+    sy_s = sy.sum(dim=-1, keepdim=True)
+    x_avg = torch.where(sx_s > 1e-12, sx / sx_s.clamp_min(1e-12), unif_x)
+    y_avg = torch.where(sy_s > 1e-12, sy / sy_s.clamp_min(1e-12), unif_y)
+    return x_avg, y_avg
 
 
 def ataraxos_mmd_update(
@@ -406,40 +559,7 @@ def solve_ataraxos_matrix(
 
     # Full Magnet-Regularized Simultaneous MMD Equilibrium (QRE) via log-domain Mirror-Prox
     if dev.type == "cuda":
-        Mt_f = M_f.transpose(-1, -2)
-        x = p0n
-        y = q0n
-        lp0 = x.clamp_min(1e-30).log()
-        lq0 = y.clamp_min(1e-30).log()
-        lx = lp0.clone()
-        ly = lq0.clone()
-        reg_x = b_o + a_o
-        reg_y = b_p + a_p
-        ww3 = ww_t.unsqueeze(-1)
-        m_max = max(float(M_f.abs().max().item()) if M_f.numel() > 0 else 0.1, 0.1)
-        eta = 0.5 / (m_max + max(reg_x, reg_y) + 1e-4)
-        inv_x = 1.0 / (1.0 + eta * reg_x)
-        inv_y = 1.0 / (1.0 + eta * reg_y)
-        eb_lp0 = (eta * b_o) * lp0
-        eb_lq0 = (eta * b_p) * lq0
-        neg_inf = -1e9
-        for it in range(1, iters + 1):
-            ux = ((M_f @ y.unsqueeze(-1)).squeeze(-1) * ww3).sum(dim=1)
-            uy = -(Mt_f @ x[:, None, :, None]).squeeze(-1)
-            zx = ((lx + eta * ux + eb_lp0) * inv_x).masked_fill(~own_mask, neg_inf)
-            zy = ((ly + eta * uy + eb_lq0) * inv_y).masked_fill(~opp_mask, neg_inf)
-            xp = torch.softmax(zx, dim=-1).nan_to_num(0.0)
-            yp = torch.softmax(zy, dim=-1).nan_to_num(0.0)
-            vx = ((M_f @ yp.unsqueeze(-1)).squeeze(-1) * ww3).sum(dim=1)
-            vy = -(Mt_f @ xp[:, None, :, None]).squeeze(-1)
-            zx2 = ((lx + eta * vx + eb_lp0) * inv_x).masked_fill(~own_mask, neg_inf)
-            zy2 = ((ly + eta * vy + eb_lq0) * inv_y).masked_fill(~opp_mask, neg_inf)
-            lx = torch.log_softmax(zx2, dim=-1)
-            ly = torch.log_softmax(zy2, dim=-1)
-            x = lx.exp().masked_fill(~own_mask, 0.0)
-            y = ly.exp().masked_fill(~opp_mask, 0.0)
-        ux = ((M_f @ y.unsqueeze(-1)).squeeze(-1) * ww3).sum(dim=1)
-        return x, ux, (x * ux).sum(-1)
+        return _solve_mmd_eq_torch(M_f, p0n, q0n, own_mask, opp_mask, ww_t, b_o, a_o, b_p, a_p, iters, use_compile=True)
 
     M_np = M_f.cpu().numpy()
     Mt_np = np.ascontiguousarray(np.swapaxes(M_np, -1, -2))
@@ -502,42 +622,7 @@ def solve_rm_nash_batched(
     dev = M.device
     B, W, _, _ = M.shape
     if dev.type == "cuda":
-        M_f = M.detach().float()
-        Mt_f = M_f.transpose(-1, -2)
-        ww3 = (
-            torch.full((B, W, 1), 1.0 / float(max(1, W)), dtype=torch.float32, device=dev)
-            if world_w is None
-            else world_w.detach().float().unsqueeze(-1)
-        )
-        om_f = own_mask.float()
-        pm_f = opp_mask.float()
-        unif_x = om_f / om_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
-        unif_y = pm_f / pm_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
-        rx = torch.zeros((B, 9), dtype=torch.float32, device=dev)
-        ry = torch.zeros((B, W, 9), dtype=torch.float32, device=dev)
-        sx = torch.zeros((B, 9), dtype=torch.float32, device=dev)
-        sy = torch.zeros((B, W, 9), dtype=torch.float32, device=dev)
-        x, y = unif_x, unif_y
-        for t in range(1, iters + 1):
-            ux = ((M_f @ y.unsqueeze(-1)).squeeze(-1) * ww3).sum(dim=1)
-            vx = (x * ux).sum(dim=-1, keepdim=True)
-            rx = (rx + torch.where(own_mask, ux - vx, 0.0)).clamp_min(0.0)
-            rx_s = rx.sum(dim=-1, keepdim=True)
-            x = torch.where(rx_s > 1e-12, rx / rx_s.clamp_min(1e-12), unif_x)
-
-            uy = -(Mt_f @ x[:, None, :, None]).squeeze(-1)
-            vy = (y * uy).sum(dim=-1, keepdim=True)
-            ry = (ry + torch.where(opp_mask, uy - vy, 0.0)).clamp_min(0.0)
-            ry_s = ry.sum(dim=-1, keepdim=True)
-            y = torch.where(ry_s > 1e-12, ry / ry_s.clamp_min(1e-12), unif_y)
-
-            sx = sx + float(t) * x
-            sy = sy + float(t) * y
-        sx_s = sx.sum(dim=-1, keepdim=True)
-        sy_s = sy.sum(dim=-1, keepdim=True)
-        x_avg = torch.where(sx_s > 1e-12, sx / sx_s.clamp_min(1e-12), unif_x)
-        y_avg = torch.where(sy_s > 1e-12, sy / sy_s.clamp_min(1e-12), unif_y)
-        return x_avg, y_avg
+        return _solve_rm_nash_torch(M, own_mask, opp_mask, world_w, iters, use_compile=True)
 
     M_np = M.detach().float().cpu().numpy()
     Mt_np = np.ascontiguousarray(np.swapaxes(M_np, -1, -2))
@@ -1389,14 +1474,14 @@ class BatchedExItSearcher:
     def _init_worlds(
         self, env, o: dict, srows: torch.Tensor, W: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, int]:
-        """Create N*W determinized root nodes via env.tree_root and evaluate hypothetical opponent priors.
-        Supports belief-guided oversampling (M = W * belief_oversample -> keep top W distinct worlds).
-        Returns (root_node_ids [N, W] int32 CPU, q0 [N, W, 9] dev, opp_legal [N, W, 9] dev, h_opp [N, W, d] dev | None,
-                 dets [N, W] int64 CPU, next_free_node)."""
+        return _drain_gen(self._init_worlds_gen(env, o, srows, W))
+
+    def _init_worlds_gen(
+        self, env, o: dict, srows: torch.Tensor, W: int
+    ):
+        """Generator version of _init_worlds: yields the Zig tree_root callable for CPU/GPU lane overlap."""
         N = int(srows.numel())
-        env.set_team_det(self.cfg.whole_teams)
-        # Pre-reserve full upper-bound node budget BEFORE tree_root (tree_reserve frees prior nodes!)
-        self._ensure_tree(env, self._estimate_tree_need(N))
+        need_tree = self._estimate_tree_need(N)
         srows_cpu = srows.cpu()
         use_particles = self.cfg.particles and (self._p_seeds is not None) and (self._p_seeds.shape[1] == W)
         os_k = int(self.cfg.belief_oversample) if (
@@ -1414,7 +1499,15 @@ class BatchedExItSearcher:
             dets_all = self._p_seeds[srows_cpu].clone()
         else:
             dets_all = nonzero_seeds((N, M), self.gen)
-        ob = self._tree_root_copy(env, cand_ids, games, dets_all.reshape(-1), me)
+        dets_flat = dets_all.reshape(-1)
+
+        def _zig_root():
+            env.set_team_det(self.cfg.whole_teams)
+            # Pre-reserve full upper-bound node budget BEFORE tree_root (tree_reserve frees prior nodes!)
+            self._ensure_tree(env, need_tree)
+            return self._tree_root_copy(env, cand_ids, games, dets_flat, me)
+
+        ob = yield _zig_root
         opp_side = (1 - me).long()
         opp_r_all = 2 * torch.arange(N * M) + opp_side
 
@@ -1517,8 +1610,12 @@ class BatchedExItSearcher:
     def _solve_1v1_roots(
         self, env, o: dict, srows: torch.Tensor, s_leg: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Zero-leak exact 1v1 Nash root solver for any 1v1 positions in `srows`.
-        Returns (solved_mask [N] bool on dev, pol [N, 9] dev, q [N, 9] dev in [-1,1], val [N] dev in [-1,1])."""
+        return _drain_gen(self._solve_1v1_roots_gen(env, o, srows, s_leg))
+
+    def _solve_1v1_roots_gen(
+        self, env, o: dict, srows: torch.Tensor, s_leg: torch.Tensor
+    ):
+        """Zero-leak exact 1v1 Nash root solver (generator yielding Zig calls for CPU/GPU overlap)."""
         N = int(srows.numel())
         dev = self.device
         solved_m = torch.zeros(N, dtype=torch.bool, device=dev)
@@ -1541,18 +1638,23 @@ class BatchedExItSearcher:
         W = max(1, int(self.cfg.worlds))
         K = int(cand_1v1.numel())
         sub_rows = srows_cpu[cand_1v1]
-        env.set_team_det(self.cfg.whole_teams)
         os_k = int(self.cfg.belief_oversample) if (
             self.cfg.det and self.cfg.belief_world_w > 0.0 and int(self.cfg.belief_oversample) > 1
             and self.runner.is_loxias and hasattr(self.runner.model, "belief_species")
         ) else 1
         M = W * os_k
-        self._ensure_tree(env, K * M + 256)
         cand_ids = torch.arange(K * M, dtype=torch.int32)
         games = (sub_rows // 2).repeat_interleave(M).to(torch.int32)
         me = (sub_rows % 2).repeat_interleave(M).to(torch.uint8)
         dets = nonzero_seeds((K, M), self.gen) if self.cfg.det else torch.zeros((K, M), dtype=torch.int64)
-        ob = self._tree_root_copy(env, cand_ids, games, dets.reshape(-1), me)
+        dets_flat = dets.reshape(-1)
+
+        def _zig_1v1_root():
+            env.set_team_det(self.cfg.whole_teams)
+            self._ensure_tree(env, K * M + 256)
+            return self._tree_root_copy(env, cand_ids, games, dets_flat, me)
+
+        ob = yield _zig_1v1_root
         opp_r_all = 2 * torch.arange(K * M) + (1 - me).long()
 
         # Reuse root belief slice if present
@@ -1581,9 +1683,15 @@ class BatchedExItSearcher:
 
         sides = (sub_rows % 2).repeat_interleave(W).to(torch.uint8)
         seeds = nonzero_seeds((K * W,), self.gen)
-        ts = time.perf_counter()
-        slv, vals_w, pol_w, q_w = env.solve_1v1_nodes(rids, sides, seeds, self.cfg.solve_1v1_budget)
-        self.stats["solve_s"] += time.perf_counter() - ts
+        budget = self.cfg.solve_1v1_budget
+
+        def _zig_1v1_solve():
+            ts = time.perf_counter()
+            res = env.solve_1v1_nodes(rids, sides, seeds, budget)
+            self.stats["solve_s"] += time.perf_counter() - ts
+            return res
+
+        slv, vals_w, pol_w, q_w = yield _zig_1v1_solve
         slv_kw = slv.view(K, W)
         vals_kw = vals_w.view(K, W)
         pol_kw = pol_w.view(K, W, 9)
@@ -1624,164 +1732,179 @@ class BatchedExItSearcher:
         """Search a batch of valid root rows.
         rows [B] (dev or cpu), logits [B, 9] (dev), value [B] (dev, P(win)-P(loss)), h_after [B, d] | None (dev).
         Returns dict with policy [B, 9], q [B, 9], value [B], kl [B], searched [B] (bool)."""
-        t0 = time.perf_counter()
-        B = int(rows.numel())
-        dev = self.device
-        rows_idx = rows.to(o["legal"].device)
-        legal = o["legal"][rows_idx].bool().to(dev)
-        forced = o["forced"][rows_idx].bool().to(dev)
-        lg = logits.float().masked_fill(~legal, float("-inf"))
-        p0 = torch.softmax(lg, dim=-1).nan_to_num(0.0)
-        p0 = normalize_masked(p0, legal, floor=1e-12)
-        n_legal = legal.sum(-1)
-        top1 = p0.max(-1).values
+        return _drain_gen(self.search_gen(env, o, rows, logits, value, h_after, q_adv_hint, root_belief))
 
-        do_search = (~forced) & (n_legal >= 2) & (top1 < self.cfg.skip_prior)
-        self.stats["total_decisions"] += B
-        n_s = int(do_search.sum())
-        self.stats["searched_decisions"] += n_s
-        self.stats["skipped_decisions"] += B - n_s
+    def search_gen(
+        self,
+        env,
+        o: dict,
+        rows: torch.Tensor,
+        logits: torch.Tensor,
+        value: torch.Tensor,
+        h_after: torch.Tensor | None = None,
+        q_adv_hint: torch.Tensor | None = None,
+        root_belief: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ):
+        """Generator version of search(): yields Zig CPU callables so 2-lane collectors overlap Zig with GPU."""
+        with torch.no_grad():
+            t0 = time.perf_counter()
+            B = int(rows.numel())
+            dev = self.device
+            rows_idx = rows.to(o["legal"].device)
+            legal = o["legal"][rows_idx].bool().to(dev)
+            forced = o["forced"][rows_idx].bool().to(dev)
+            lg = logits.float().masked_fill(~legal, float("-inf"))
+            p0 = torch.softmax(lg, dim=-1).nan_to_num(0.0)
+            p0 = normalize_masked(p0, legal, floor=1e-12)
+            n_legal = legal.sum(-1)
+            top1 = p0.max(-1).values
 
-        policy = p0.clone()
-        q_out = value[:, None].expand(B, 9).clone()
-        val_out = value.clone()
-        kl_out = torch.zeros(B, dtype=torch.float32, device=dev)
+            do_search = (~forced) & (n_legal >= 2) & (top1 < self.cfg.skip_prior)
+            self.stats["total_decisions"] += B
+            n_s = int(do_search.sum())
+            self.stats["searched_decisions"] += n_s
+            self.stats["skipped_decisions"] += B - n_s
 
-        if n_s > 0:
-            s_idx = torch.nonzero(do_search).reshape(-1)
-            srows = rows[s_idx.to(rows.device)]
-            s_lg = lg[s_idx]
-            s_p0 = p0[s_idx]
-            s_leg = legal[s_idx]
-            s_val = value[s_idx]
-            s_h = None if h_after is None else h_after[s_idx]
-            s_rb_all = None
-            if root_belief is not None:
-                s_idx_cpu = s_idx.cpu()
-                s_rb_all = (root_belief[0][s_idx_cpu], root_belief[1][s_idx_cpu])
-            self._root_belief = s_rb_all
+            policy = p0.clone()
+            q_out = value[:, None].expand(B, 9).clone()
+            val_out = value.clone()
+            kl_out = torch.zeros(B, dtype=torch.float32, device=dev)
 
-            spol = s_p0.clone()
-            sq = s_val[:, None].expand(s_p0.shape[0], 9).clone()
-            sval = s_val.clone()
+            if n_s > 0:
+                s_idx = torch.nonzero(do_search).reshape(-1)
+                srows = rows[s_idx.to(rows.device)]
+                s_lg = lg[s_idx]
+                s_p0 = p0[s_idx]
+                s_leg = legal[s_idx]
+                s_val = value[s_idx]
+                s_h = None if h_after is None else h_after[s_idx]
+                s_rb_all = None
+                if root_belief is not None:
+                    s_idx_cpu = s_idx.cpu()
+                    s_rb_all = (root_belief[0][s_idx_cpu], root_belief[1][s_idx_cpu])
+                self._root_belief = s_rb_all
 
-            # Optional zero-leak exact 1v1 endgame Nash solver (0 GPU evals on 1v1 roots!)
-            rem_mask = torch.ones(n_s, dtype=torch.bool, device=dev)
-            if self.cfg.solve_1v1_budget > 0:
-                slv_m, slv_p, slv_q, slv_v = self._solve_1v1_roots(env, o, srows, s_leg)
-                if bool(slv_m.any()):
-                    spol[slv_m] = slv_p[slv_m]
-                    sq[slv_m] = slv_q[slv_m]
-                    sval[slv_m] = slv_v[slv_m]
-                    rem_mask = ~slv_m
+                spol = s_p0.clone()
+                sq = s_val[:, None].expand(s_p0.shape[0], 9).clone()
+                sval = s_val.clone()
 
-            if bool(rem_mask.any()):
-                rem_idx = torch.nonzero(rem_mask).reshape(-1)
-                if int(rem_idx.numel()) == n_s:
-                    r_rows, r_lg, r_p0, r_leg, r_val, r_h = srows, s_lg, s_p0, s_leg, s_val, s_h
-                    r_qadv = None if q_adv_hint is None else q_adv_hint[s_idx]
-                    self._root_belief = s_rb_all
-                else:
-                    r_rows = srows[rem_idx.to(srows.device)]
-                    r_lg, r_p0, r_leg, r_val = s_lg[rem_idx], s_p0[rem_idx], s_leg[rem_idx], s_val[rem_idx]
-                    r_h = None if s_h is None else s_h[rem_idx]
-                    r_qadv = None if q_adv_hint is None else q_adv_hint[s_idx[rem_idx]]
-                    if s_rb_all is not None:
-                        ri_cpu = rem_idx.cpu()
-                        self._root_belief = (s_rb_all[0][ri_cpu], s_rb_all[1][ri_cpu])
+                # Optional zero-leak exact 1v1 endgame Nash solver (0 GPU evals on 1v1 roots!)
+                rem_mask = torch.ones(n_s, dtype=torch.bool, device=dev)
+                if self.cfg.solve_1v1_budget > 0:
+                    slv_m, slv_p, slv_q, slv_v = yield from self._solve_1v1_roots_gen(env, o, srows, s_leg)
+                    if bool(slv_m.any()):
+                        spol[slv_m] = slv_p[slv_m]
+                        sq[slv_m] = slv_q[slv_m]
+                        sval[slv_m] = slv_v[slv_m]
+                        rem_mask = ~slv_m
 
-                # Optional Regret-Transfer warm-start (Simultaneous AlphaZero, arXiv:2512.12486)
-                r_lg_w, r_p0_w = r_lg, r_p0
-                if self.cfg.regret_warm_w > 0.0 and r_qadv is not None:
-                    r_lg_w = (r_lg + self.cfg.regret_warm_w * r_qadv.to(dev)).masked_fill(~r_leg, float("-inf"))
-                    r_p0_w = normalize_masked(torch.softmax(r_lg_w, dim=-1).nan_to_num(0.0), r_leg, floor=1e-12)
-
-                mode = self.cfg.mode
-                if mode in ("expectimax", "nash"):
-                    mpol, mq, mval = self._search_1ply_matrix(env, o, r_rows, r_p0_w, r_leg, r_h, mode=mode)
-                elif mode == "gumbel":
-                    mpol, mq, mval = self._search_gumbel(env, o, r_rows, r_lg_w, r_p0_w, r_leg, r_val, r_h)
-                elif mode == "gumbel_eq":
-                    mpol, mq, mval = self._search_gumbel_eq(env, o, r_rows, r_lg_w, r_p0_w, r_leg, r_val, r_h)
-                elif mode == "beam2":
-                    mpol, mq, mval = self._search_beam2(env, o, r_rows, r_p0_w, r_leg, r_h)
-                elif mode == "pdeep":
-                    mpol, mq, mval = self._search_pdeep(env, o, r_rows, r_p0_w, r_leg, r_h)
-                elif mode == "pdeep_puct":
-                    mpol, mq, mval = self._search_pdeep_puct(env, o, r_rows, r_p0_w, r_leg, r_val, r_h)
-                elif mode == "puct":
-                    if c_ap := self.cfg.puct_adaptive_prior:
-                        r_top1 = r_p0.max(-1).values
-                        hard_m = r_top1 < c_ap
-                        easy_m = ~hard_m
-                        mpol = r_p0.clone()
-                        mq = r_val[:, None].expand(r_p0.shape[0], 9).clone()
-                        mval = r_val.clone()
-                        rb_cur = self._root_belief
-                        if bool(hard_m.any()):
-                            hi = torch.nonzero(hard_m).reshape(-1)
-                            if rb_cur is not None:
-                                hi_c = hi.cpu()
-                                self._root_belief = (rb_cur[0][hi_c], rb_cur[1][hi_c])
-                            hp, hq, hv = self._search_puct(
-                                env, o, r_rows[hi.to(r_rows.device)], r_p0_w[hi], r_leg[hi], r_val[hi],
-                                None if r_h is None else r_h[hi],
-                            )
-                            mpol[hi], mq[hi], mval[hi] = hp, hq, hv
-                        if bool(easy_m.any()) and self.cfg.puct_tier1 != "none":
-                            ei = torch.nonzero(easy_m).reshape(-1)
-                            erows = r_rows[ei.to(r_rows.device)]
-                            eh = None if r_h is None else r_h[ei]
-                            if rb_cur is not None:
-                                ei_c = ei.cpu()
-                                self._root_belief = (rb_cur[0][ei_c], rb_cur[1][ei_c])
-                            if self.cfg.puct_tier1 == "fast_puct":
-                                old_sims = self.cfg.puct_sims
-                                self.cfg.puct_sims = self.cfg.puct_fast_sims
-                                try:
-                                    ep, eq, ev = self._search_puct(env, o, erows, r_p0_w[ei], r_leg[ei], r_val[ei], eh)
-                                finally:
-                                    self.cfg.puct_sims = old_sims
-                            elif self.cfg.puct_tier1 == "ataraxos":
-                                ep, eq, ev = self._search_ataraxos(env, o, erows, r_p0_w[ei], r_leg[ei], eh)
-                            else:
-                                old_cs = self.cfg.cont_steps
-                                self.cfg.cont_steps = max(1, old_cs)
-                                try:
-                                    ep, eq, ev = self._search_1ply_matrix(env, o, erows, r_p0_w[ei], r_leg[ei], eh, mode="expectimax")
-                                finally:
-                                    self.cfg.cont_steps = old_cs
-                            mpol[ei], mq[ei], mval[ei] = ep, eq, ev
+                if bool(rem_mask.any()):
+                    rem_idx = torch.nonzero(rem_mask).reshape(-1)
+                    if int(rem_idx.numel()) == n_s:
+                        r_rows, r_lg, r_p0, r_leg, r_val, r_h = srows, s_lg, s_p0, s_leg, s_val, s_h
+                        r_qadv = None if q_adv_hint is None else q_adv_hint[s_idx]
+                        self._root_belief = s_rb_all
                     else:
-                        mpol, mq, mval = self._search_puct(env, o, r_rows, r_p0_w, r_leg, r_val, r_h)
-                elif mode == "ataraxos":
-                    mpol, mq, mval = self._search_ataraxos(env, o, r_rows, r_p0_w, r_leg, r_h)
-                else:
-                    raise ValueError(f"Unknown ExIt search mode: {mode!r}")
+                        r_rows = srows[rem_idx.to(srows.device)]
+                        r_lg, r_p0, r_leg, r_val = s_lg[rem_idx], s_p0[rem_idx], s_leg[rem_idx], s_val[rem_idx]
+                        r_h = None if s_h is None else s_h[rem_idx]
+                        r_qadv = None if q_adv_hint is None else q_adv_hint[s_idx[rem_idx]]
+                        if s_rb_all is not None:
+                            ri_cpu = rem_idx.cpu()
+                            self._root_belief = (s_rb_all[0][ri_cpu], s_rb_all[1][ri_cpu])
 
-                if int(rem_idx.numel()) == n_s:
-                    spol, sq, sval = mpol, mq, mval
-                else:
-                    spol[rem_idx], sq[rem_idx], sval[rem_idx] = mpol, mq, mval
-            self._root_belief = None
+                    # Optional Regret-Transfer warm-start (Simultaneous AlphaZero, arXiv:2512.12486)
+                    r_lg_w, r_p0_w = r_lg, r_p0
+                    if self.cfg.regret_warm_w > 0.0 and r_qadv is not None:
+                        r_lg_w = (r_lg + self.cfg.regret_warm_w * r_qadv.to(dev)).masked_fill(~r_leg, float("-inf"))
+                        r_p0_w = normalize_masked(torch.softmax(r_lg_w, dim=-1).nan_to_num(0.0), r_leg, floor=1e-12)
 
-            spol = normalize_masked(spol, s_leg, floor=1e-12)
-            kl_s = (spol * (spol.clamp_min(1e-30).log() - s_p0.clamp_min(1e-30).log())).masked_fill(~s_leg, 0.0).sum(-1)
-            ent_pi = -(s_p0 * s_p0.clamp_min(1e-30).log()).masked_fill(~s_leg, 0.0).sum(-1)
-            ent_sr = -(spol * spol.clamp_min(1e-30).log()).masked_fill(~s_leg, 0.0).sum(-1)
-            flips = (spol.argmax(-1) != s_p0.argmax(-1)).sum()
+                    mode = self.cfg.mode
+                    if mode in ("expectimax", "nash"):
+                        mpol, mq, mval = self._search_1ply_matrix(env, o, r_rows, r_p0_w, r_leg, r_h, mode=mode)
+                    elif mode == "gumbel":
+                        mpol, mq, mval = self._search_gumbel(env, o, r_rows, r_lg_w, r_p0_w, r_leg, r_val, r_h)
+                    elif mode == "gumbel_eq":
+                        mpol, mq, mval = self._search_gumbel_eq(env, o, r_rows, r_lg_w, r_p0_w, r_leg, r_val, r_h)
+                    elif mode == "beam2":
+                        mpol, mq, mval = self._search_beam2(env, o, r_rows, r_p0_w, r_leg, r_h)
+                    elif mode == "pdeep":
+                        mpol, mq, mval = yield from self._search_pdeep_gen(env, o, r_rows, r_p0_w, r_leg, r_h)
+                    elif mode == "pdeep_puct":
+                        mpol, mq, mval = self._search_pdeep_puct(env, o, r_rows, r_p0_w, r_leg, r_val, r_h)
+                    elif mode == "puct":
+                        if c_ap := self.cfg.puct_adaptive_prior:
+                            r_top1 = r_p0.max(-1).values
+                            hard_m = r_top1 < c_ap
+                            easy_m = ~hard_m
+                            mpol = r_p0.clone()
+                            mq = r_val[:, None].expand(r_p0.shape[0], 9).clone()
+                            mval = r_val.clone()
+                            rb_cur = self._root_belief
+                            if bool(hard_m.any()):
+                                hi = torch.nonzero(hard_m).reshape(-1)
+                                if rb_cur is not None:
+                                    hi_c = hi.cpu()
+                                    self._root_belief = (rb_cur[0][hi_c], rb_cur[1][hi_c])
+                                hp, hq, hv = self._search_puct(
+                                    env, o, r_rows[hi.to(r_rows.device)], r_p0_w[hi], r_leg[hi], r_val[hi],
+                                    None if r_h is None else r_h[hi],
+                                )
+                                mpol[hi], mq[hi], mval[hi] = hp, hq, hv
+                            if bool(easy_m.any()) and self.cfg.puct_tier1 != "none":
+                                ei = torch.nonzero(easy_m).reshape(-1)
+                                erows = r_rows[ei.to(r_rows.device)]
+                                eh = None if r_h is None else r_h[ei]
+                                if rb_cur is not None:
+                                    ei_c = ei.cpu()
+                                    self._root_belief = (rb_cur[0][ei_c], rb_cur[1][ei_c])
+                                if self.cfg.puct_tier1 == "fast_puct":
+                                    old_sims = self.cfg.puct_sims
+                                    self.cfg.puct_sims = self.cfg.puct_fast_sims
+                                    try:
+                                        ep, eq, ev = self._search_puct(env, o, erows, r_p0_w[ei], r_leg[ei], r_val[ei], eh)
+                                    finally:
+                                        self.cfg.puct_sims = old_sims
+                                elif self.cfg.puct_tier1 == "ataraxos":
+                                    ep, eq, ev = self._search_ataraxos(env, o, erows, r_p0_w[ei], r_leg[ei], eh)
+                                else:
+                                    old_cs = self.cfg.cont_steps
+                                    self.cfg.cont_steps = max(1, old_cs)
+                                    try:
+                                        ep, eq, ev = self._search_1ply_matrix(env, o, erows, r_p0_w[ei], r_leg[ei], eh, mode="expectimax")
+                                    finally:
+                                        self.cfg.cont_steps = old_cs
+                                mpol[ei], mq[ei], mval[ei] = ep, eq, ev
+                        else:
+                            mpol, mq, mval = self._search_puct(env, o, r_rows, r_p0_w, r_leg, r_val, r_h)
+                    elif mode == "ataraxos":
+                        mpol, mq, mval = self._search_ataraxos(env, o, r_rows, r_p0_w, r_leg, r_h)
+                    else:
+                        raise ValueError(f"Unknown ExIt search mode: {mode!r}")
 
-            policy[s_idx] = spol
-            q_out[s_idx] = sq
-            val_out[s_idx] = sval
-            kl_out[s_idx] = kl_s
-            self.stats["kl_sum"] += float(kl_s.sum())
-            self.stats["ent_pi_sum"] += float(ent_pi.sum())
-            self.stats["ent_sr_sum"] += float(ent_sr.sum())
-            self.stats["argmax_flips"] += int(flips)
+                    if int(rem_idx.numel()) == n_s:
+                        spol, sq, sval = mpol, mq, mval
+                    else:
+                        spol[rem_idx], sq[rem_idx], sval[rem_idx] = mpol, mq, mval
+                self._root_belief = None
 
-        self.stats["search_s"] += time.perf_counter() - t0
-        return {"policy": policy, "q": q_out, "value": val_out, "kl": kl_out, "searched": do_search}
+                spol = normalize_masked(spol, s_leg, floor=1e-12)
+                kl_s = (spol * (spol.clamp_min(1e-30).log() - s_p0.clamp_min(1e-30).log())).masked_fill(~s_leg, 0.0).sum(-1)
+                ent_pi = -(s_p0 * s_p0.clamp_min(1e-30).log()).masked_fill(~s_leg, 0.0).sum(-1)
+                ent_sr = -(spol * spol.clamp_min(1e-30).log()).masked_fill(~s_leg, 0.0).sum(-1)
+                flips = (spol.argmax(-1) != s_p0.argmax(-1)).sum()
+
+                policy[s_idx] = spol
+                q_out[s_idx] = sq
+                val_out[s_idx] = sval
+                kl_out[s_idx] = kl_s
+                self.stats["kl_sum"] += float(kl_s.sum())
+                self.stats["ent_pi_sum"] += float(ent_pi.sum())
+                self.stats["ent_sr_sum"] += float(ent_sr.sum())
+                self.stats["argmax_flips"] += int(flips)
+
+            self.stats["search_s"] += time.perf_counter() - t0
+            return {"policy": policy, "q": q_out, "value": val_out, "kl": kl_out, "searched": do_search}
 
     def _merge_tail_policy(self, solved_x: torch.Tensor, p0: torch.Tensor, own_mask: torch.Tensor) -> torch.Tensor:
         """Preserve original probability mass on unsearched tail actions (MewsTruck trick)."""
@@ -2723,7 +2846,13 @@ class BatchedExItSearcher:
         self, env, o: dict, srows: torch.Tensor, p0: torch.Tensor, own_leg: torch.Tensor,
         h_own: torch.Tensor | None, return_surv: bool = False,
     ):
-        """Progressive Deepening with Iterative Branch Pruning (2-3 plies, flat GPU batches, CRN ply-1 dice).
+        return _drain_gen(self._search_pdeep_gen(env, o, srows, p0, own_leg, h_own, return_surv=return_surv))
+
+    def _search_pdeep_gen(
+        self, env, o: dict, srows: torch.Tensor, p0: torch.Tensor, own_leg: torch.Tensor,
+        h_own: torch.Tensor | None, return_surv: bool = False,
+    ):
+        """Progressive Deepening with Iterative Branch Pruning (generator yielding Zig calls for CPU/GPU overlap).
 
         Stage 1 (Depth 1): CRN-paired screening over top k_own x k_opp; discards dominated own actions & weak opp replies.
                            Roots with only 1 surviving move exit immediately!
@@ -2734,7 +2863,7 @@ class BatchedExItSearcher:
         S1 = max(1, int(c.pdeep_s1))
         S2 = max(1, min(int(c.pdeep_s2), S1))
         dev = self.device
-        root_ids, q0, opp_leg, h_opp, _, next_node = self._init_worlds(env, o, srows, W)
+        root_ids, q0, opp_leg, h_opp, _, next_node = yield from self._init_worlds_gen(env, o, srows, W)
         ww = self._last_world_w
 
         # --- Stage 1: Depth-1 CRN screening over reasonable root actions (+ optional Gumbel exploratory slot!) ---
@@ -2777,7 +2906,9 @@ class BatchedExItSearcher:
         dice_tbl = nonzero_seeds((N, W, 9, S1), self.gen)
         dice1 = dice_tbl[ir_c, iw_c, ib_c_l, is_c]
         S_fine = max(0, int(c.pdeep_lazy_s_fine))
-        ob1 = self._tree_step_copy(env, root_ids[ir_c, iw_c], c1_ids, a1, a2, dice1, copy=(c.pdeep_depth >= 2 or S_fine > 0))
+        p1_parents = root_ids[ir_c, iw_c]
+        p1_copy = (c.pdeep_depth >= 2 or S_fine > 0)
+        ob1 = yield (lambda: self._tree_step_copy(env, p1_parents, c1_ids, a1, a2, dice1, copy=p1_copy))
 
         ended1 = ob1["ended"].bool()
         out1 = ob1["outcome"].float()
@@ -2860,15 +2991,13 @@ class BatchedExItSearcher:
             use_leaf_cache = self.runner.is_loxias and (not c.two_sided)
             leaf_cache: dict[bytes, float] = {}
             if use_leaf_cache:
-                ids_np1 = ob1["ids"].numpy()
-                fl_np1 = ob1["floats"].numpy()
-                has_ex1 = fl_np1.shape[1] > 463
-                val1_cpu_l = val1.cpu().tolist()
-                for m_i in range(M1):
-                    if not ended1[m_i] and v_own1[m_i]:
-                        ri = int(own_r1[m_i])
-                        k_b = ids_np1[ri].tobytes() + fl_np1[ri, :175].tobytes() + (fl_np1[ri, 463:].tobytes() if has_ex1 else b"")
-                        leaf_cache[k_b] = val1_cpu_l[m_i]
+                valid_c1 = (~ended1) & v_own1
+                if bool(valid_c1.any()):
+                    vc1_idx = torch.nonzero(valid_c1).reshape(-1)
+                    vc1_rows = own_r1[vc1_idx].numpy()
+                    vc1_keys = _pack_leaf_keys(ob1["ids"].numpy(), ob1["floats"].numpy(), vc1_rows)
+                    vc1_vals = val1[vc1_idx.to(dev)].cpu().tolist()
+                    leaf_cache = dict(zip(vc1_keys, vc1_vals))
             upgraded = torch.zeros((N, W, 9, 9), dtype=torch.bool, device=dev)
             delta_lc = float(c.pdeep_lazy_delta)
             dice_fine_tbl = nonzero_seeds((N, W, 9, S_fine), self.gen)
@@ -2904,51 +3033,58 @@ class BatchedExItSearcher:
                 a1_u = torch.where(me_u == 0, ua_u, ub_u)
                 a2_u = torch.where(me_u == 1, ua_u, ub_u)
                 d_u = dice_fine_tbl[ur_c, uw_c, ub_cl, us_c]
-                ob_u = self._tree_step_copy(env, root_ids[ur_c, uw_c], cu_ids, a1_u, a2_u, d_u, copy=False)
+                pu_parents = root_ids[ur_c, uw_c]
+                ob_u = yield (lambda: self._tree_step_copy(env, pu_parents, cu_ids, a1_u, a2_u, d_u, copy=False))
 
                 if use_leaf_cache:
-                    end_u = ob_u["ended"].bool().tolist()
-                    out_u = ob_u["outcome"].float().tolist()
+                    end_u_t = ob_u["ended"].bool()
+                    out_u_t = ob_u["outcome"].float()
                     own_ru = 2 * torch.arange(MU) + me_u
                     opp_ru = 2 * torch.arange(MU) + (1 - me_u)
-                    vo_u = ob_u["valid"][own_ru].bool().tolist()
-                    vp_u = ob_u["valid"][opp_ru].bool().tolist()
-                    ids_nu = ob_u["ids"].numpy()
-                    fl_nu = ob_u["floats"].numpy()
-                    has_exu = fl_nu.shape[1] > 463
+                    vo_u_t = ob_u["valid"][own_ru].bool()
+                    vp_u_t = ob_u["valid"][opp_ru].bool()
                     vals_u_l = [0.0] * MU
+                    if bool(end_u_t.any()):
+                        end_idx = torch.nonzero(end_u_t).reshape(-1)
+                        end_v = torch.where(me_u[end_idx] == 0, out_u_t[end_idx], -out_u_t[end_idx]).tolist()
+                        for pos, vv in zip(end_idx.tolist(), end_v):
+                            vals_u_l[pos] = vv
+
+                    own_cand_t = (~end_u_t) & vo_u_t
                     miss_own_rows: list[int] = []
                     miss_own_pos: list[int] = []
                     miss_own_keys: list[bytes] = []
-                    miss_opp_rows: list[int] = []
-                    miss_opp_pos: list[int] = []
                     batch_k_map: dict[bytes, int] = {}
                     batch_followers: list[tuple[int, int]] = []
                     hits_u = 0
-                    me_ul = me_u.tolist()
-                    for mi in range(MU):
-                        if end_u[mi]:
-                            vals_u_l[mi] = out_u[mi] if me_ul[mi] == 0 else -out_u[mi]
-                        elif vo_u[mi]:
-                            ri = int(own_ru[mi])
-                            kb = ids_nu[ri].tobytes() + fl_nu[ri, :175].tobytes() + (fl_nu[ri, 463:].tobytes() if has_exu else b"")
-                            cv = leaf_cache.get(kb)
+                    if bool(own_cand_t.any()):
+                        oc_idx = torch.nonzero(own_cand_t).reshape(-1)
+                        oc_rows = own_ru[oc_idx].numpy()
+                        oc_keys = _pack_leaf_keys(ob_u["ids"].numpy(), ob_u["floats"].numpy(), oc_rows)
+                        oc_pos = oc_idx.tolist()
+                        oc_rows_l = oc_rows.tolist()
+                        lc_get = leaf_cache.get
+                        bm_get = batch_k_map.get
+                        for pos, ri, kb in zip(oc_pos, oc_rows_l, oc_keys):
+                            cv = lc_get(kb)
                             if cv is not None:
-                                vals_u_l[mi] = cv
+                                vals_u_l[pos] = cv
                                 hits_u += 1
                             else:
-                                b_idx = batch_k_map.get(kb)
+                                b_idx = bm_get(kb)
                                 if b_idx is not None:
-                                    batch_followers.append((mi, b_idx))
+                                    batch_followers.append((pos, b_idx))
                                     hits_u += 1
                                 else:
                                     batch_k_map[kb] = len(miss_own_rows)
                                     miss_own_rows.append(ri)
-                                    miss_own_pos.append(mi)
+                                    miss_own_pos.append(pos)
                                     miss_own_keys.append(kb)
-                        elif vp_u[mi]:
-                            miss_opp_rows.append(int(opp_ru[mi]))
-                            miss_opp_pos.append(mi)
+
+                    opp_cand_t = (~end_u_t) & (~vo_u_t) & vp_u_t
+                    miss_opp_pos = torch.nonzero(opp_cand_t).reshape(-1).tolist() if bool(opp_cand_t.any()) else []
+                    miss_opp_rows = opp_ru[opp_cand_t].tolist() if miss_opp_pos else []
+
                     self.stats["pdeep_cache_hits"] = self.stats.get("pdeep_cache_hits", 0) + hits_u
                     if miss_own_rows:
                         _, v_mo, _ = self._eval_rows(ob_u, torch.tensor(miss_own_rows, dtype=torch.long), None)
@@ -3068,7 +3204,9 @@ class BatchedExItSearcher:
         a1_2 = torch.where(me2_c == 0, ja2_u, jb2_u)
         a2_2 = torch.where(me2_c == 1, ja2_u, jb2_u)
         dice2 = nonzero_seeds((B2,), self.gen)[jb_c]
-        ob2 = self._tree_step_copy(env, c1_ids[m1_of_c2], c2_ids, a1_2, a2_2, dice2, copy=(c.pdeep_depth >= 3 or c.pdeep_ata_roll_plies > 0))
+        p2_parents = c1_ids[m1_of_c2]
+        p2_copy = (c.pdeep_depth >= 3 or c.pdeep_ata_roll_plies > 0)
+        ob2 = yield (lambda: self._tree_step_copy(env, p2_parents, c2_ids, a1_2, a2_2, dice2, copy=p2_copy))
 
         ended2 = ob2["ended"].bool()
         out2 = ob2["outcome"].float()
@@ -3231,7 +3369,9 @@ class BatchedExItSearcher:
                         a1_3 = torch.where(me3_c == 0, ka3_u, kb3_u)
                         a2_3 = torch.where(me3_c == 1, ka3_u, kb3_u)
                         dice3 = nonzero_seeds((B3,), self.gen)[kb_c]
-                        ob3 = self._tree_step_copy(env, c2_ids[c2_of_c3], c3_ids, a1_3, a2_3, dice3, copy=(c.pdeep_depth >= 4))
+                        p3_parents = c2_ids[c2_of_c3]
+                        p3_copy = (c.pdeep_depth >= 4)
+                        ob3 = yield (lambda: self._tree_step_copy(env, p3_parents, c3_ids, a1_3, a2_3, dice3, copy=p3_copy))
                         h3_o = None if h2_own is None else h2_own[pv3_cidx[kb]]
                         h3_p = None if h2_opp is None else h2_opp[pv3_cidx[kb]]
 
@@ -3380,7 +3520,8 @@ class BatchedExItSearcher:
                                         a1_4 = torch.where(me4_c == 0, la4_u, lb4_u)
                                         a2_4 = torch.where(me4_c == 1, la4_u, lb4_u)
                                         dice4 = nonzero_seeds((B4,), self.gen)[lb_c]
-                                        ob4 = self._tree_step_copy(env, c3_ids[c3_of_c4], c4_ids, a1_4, a2_4, dice4)
+                                        p4_parents = c3_ids[c3_of_c4]
+                                        ob4 = yield (lambda: self._tree_step_copy(env, p4_parents, c4_ids, a1_4, a2_4, dice4))
                                         h4_o = None if h3_own_out is None else h3_own_out[pv4_cidx[lb]]
                                         h4_p = None if h3_opp_out is None else h3_opp_out[pv4_cidx[lb]]
                                         v4_leaf, next_node = self._eval_leaves(env, ob4, c4_ids, me4_c, h4_o, h4_p, next_node, False, c.two_sided)
