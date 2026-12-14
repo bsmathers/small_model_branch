@@ -55,6 +55,7 @@ class LoxiasConfig:
     policy_experts: int = 0     # (v8.5 MoLE: >1 replaces single linear policy head with K-expert Mixture of Logistic Experts)
     policy_hidden: int = 0      # (v8.5: >0 adds global-conditioned 2-layer residual MLP per action + 2-layer gate)
     mc_value_head: bool = False  # (v9: separate auxiliary Monte Carlo search critic head)
+    mc_heads: int = 1            # (v9: number of ensemble MC critic heads; >1 enables LCB uncertainty leaf eval)
 
     @property
     def n_oppact(self) -> int:
@@ -195,13 +196,24 @@ class LoxiasModel(nn.Module):
         self.value_head = nn.Sequential(*vlayers, nn.Linear(vw, 3))
         self.value_trunk_scale = 1.0
         if cfg.mc_value_head:
-            mclayers, mcw = [nn.LayerNorm(d)], d
-            for _ in range(cfg.value_layers):
-                mclayers += [nn.Linear(mcw, cfg.value_hidden), nn.GELU()]
-                mcw = cfg.value_hidden
-            self.mc_value_head = nn.Sequential(*mclayers, nn.Linear(mcw, 3))
+            k_mc = max(1, int(cfg.mc_heads))
+
+            def _make_mc_mlp():
+                ml, mw = [nn.LayerNorm(d)], d
+                for _ in range(cfg.value_layers):
+                    ml += [nn.Linear(mw, cfg.value_hidden), nn.GELU()]
+                    mw = cfg.value_hidden
+                return nn.Sequential(*ml, nn.Linear(mw, 3))
+
+            if k_mc > 1:
+                self.mc_value_head = None
+                self.mc_value_heads = nn.ModuleList([_make_mc_mlp() for _ in range(k_mc)])
+            else:
+                self.mc_value_head = _make_mc_mlp()
+                self.mc_value_heads = None
         else:
             self.mc_value_head = None
+            self.mc_value_heads = None
 
         # Auxiliary heads (Loxias opponent-action head + KataGo end-state heads + optional belief heads)
         if cfg.oppact_head:
@@ -279,13 +291,18 @@ class LoxiasModel(nn.Module):
             return logits, None
         return logits
 
+    def has_mc_value(self) -> bool:
+        return (self.mc_value_heads is not None) or (self.mc_value_head is not None)
+
     def mc_value_from_global(self, g_tok: torch.Tensor) -> torch.Tensor:
-        """Compute auxiliary Monte Carlo search critic logits [B, 3] from final global token [B, d]."""
-        assert self.mc_value_head is not None, "mc_value_head is disabled in LoxiasConfig"
+        """Compute auxiliary Monte Carlo search critic logits [B, K, 3] from final global token [B, d]."""
         vx = g_tok
         if self.value_trunk_scale != 1.0:
             vx = vx * self.value_trunk_scale + vx.detach() * (1.0 - self.value_trunk_scale)
-        return self.mc_value_head(vx).float()
+        if self.mc_value_heads is not None:
+            return torch.stack([h(vx).float() for h in self.mc_value_heads], dim=1)
+        assert self.mc_value_head is not None, "mc_value_head is disabled in LoxiasConfig"
+        return self.mc_value_head(vx).float().unsqueeze(1)
 
     def forward(
         self,

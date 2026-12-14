@@ -424,7 +424,8 @@ def main() -> None:
     ap.add_argument("--teams-c", default=str(REPO / "selfplay" / "teams" / "strong_teams2" / "gen1ou"))
     ap.add_argument("--shares", default="1,1,1")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
-    ap.add_argument("--use-mc-value", action="store_true", help="swap value_head with v9 mc_value_head for search leaf evaluation")
+    ap.add_argument("--use-mc-value", action="store_true", help="swap value_head with v9 mc_value_head(s) for search leaf evaluation")
+    ap.add_argument("--mc-lcb-c", type=float, default=0.5, help="LCB pessimism weight c in mu - c*sigma when using ensemble mc_value_heads")
     args = ap.parse_args()
 
     device = torch.device(args.device)
@@ -437,9 +438,33 @@ def main() -> None:
 
     model = evalmod.load_selfplay(args.ckpt, device).eval().requires_grad_(False)
     if args.use_mc_value:
-        if getattr(model, "mc_value_head", None) is None:
-            raise SystemExit("--use-mc-value requested, but checkpoint has no mc_value_head")
-        model.value_head = model.mc_value_head
+        mc_heads = getattr(model, "mc_value_heads", None)
+        mc_single = getattr(model, "mc_value_head", None)
+        if mc_heads is not None:
+            class _ConservativeMCValueHead(torch.nn.Module):
+                def __init__(self, heads, lcb_c: float):
+                    super().__init__()
+                    self.heads = heads
+                    self.lcb_c = float(lcb_c)
+
+                def forward(self, vx: torch.Tensor) -> torch.Tensor:
+                    probs = torch.stack([torch.softmax(h(vx).float(), dim=-1) for h in self.heads], dim=1)  # [B, K, 3]
+                    v = probs[..., 0] - probs[..., 1]  # [B, K] in [-1, 1]
+                    mu = v.mean(dim=1)
+                    if self.lcb_c > 0.0 and v.shape[1] > 1:
+                        sig = v.std(dim=1, unbiased=False)
+                        v_eff = (mu - self.lcb_c * sig).clamp(-0.999, 0.999)
+                    else:
+                        v_eff = mu.clamp(-0.999, 0.999)
+                    pw = 0.5 * (1.0 + v_eff)
+                    pl = 1.0 - pw
+                    return torch.stack([pw.log(), pl.log(), torch.full_like(pw, -20.0)], dim=-1)
+
+            model.value_head = _ConservativeMCValueHead(mc_heads, args.mc_lcb_c)
+        elif mc_single is not None:
+            model.value_head = mc_single
+        else:
+            raise SystemExit("--use-mc-value requested, but checkpoint has no mc_value_head(s)")
     runner = es.ModelRunner(model, device, dtype=dt, max_batch=args.max_batch, compile_model=(device.type == "cuda"))
 
     raw_opps = args.opponent or [f"base=sp:{REPO / 'selfplay' / 'models' / 'soup_second_half.pt'}"]

@@ -25,6 +25,8 @@ from train_v9 import (  # noqa: E402
     compute_consistency_targets,
     compute_mc_targets,
     flat_ppo_step_v9,
+    solve_matrix_nash_value,
+    targets_v9,
 )
 
 TABLES = str(ROOT / "selfplay" / "data" / "tables")
@@ -36,7 +38,7 @@ def _tiny_cfg(**kw) -> LoxiasConfig:
         d=64, layers=2, ff=128, emb=8, value_hidden=64, value_layers=1,
         pair_bias=True, oppact_head=True, katago_heads=True, belief_heads=True,
         last_token=True, qk_norm=True, belief_input=True, belief_layer=1,
-        softcap=30.0, mc_value_head=True,
+        softcap=30.0, mc_value_head=True, mc_heads=4,
     )
     base.update(kw)
     return LoxiasConfig(**base)
@@ -85,22 +87,22 @@ def test_policy_param_noise_exact():
 
 
 def test_mc_value_head_and_muon_routing():
-    """Item 5: Separate mc_value_head builds cleanly, respects value_trunk_scale, and routes properly in Muon."""
-    cfg = _tiny_cfg(mc_value_head=True)
+    """Item 5 + #3: Multi-head MC critic ensemble builds cleanly, returns [B,K,3], and routes properly in Muon."""
+    cfg = _tiny_cfg(mc_value_head=True, mc_heads=4)
     model = LoxiasModel(cfg)
-    assert model.mc_value_head is not None
+    assert model.mc_value_heads is not None and len(model.mc_value_heads) == 4
     ids, floats, legal, _, _ = _dummy_batch(B=4, seed=2)
     _, val, x = model(ids, floats, legal, features=True)
     mc_v = model.mc_value_from_global(x[:, 0])
-    assert val.shape == (4, 3) and mc_v.shape == (4, 3)
+    assert val.shape == (4, 3) and mc_v.shape == (4, 4, 3)
 
-    # Verify Muon splits mc_value_head hidden vs final 3-class Linear cleanly
+    # Verify Muon splits all mc_value_heads final 3-class Linear layers to AdamW
     groups = split_muon_param_groups(model, lr=1e-4)
     opt = MuonAdamW(groups)
-    mc_final_id = id(model.mc_value_head[-1].weight)
+    mc_final_ids = {id(h[-1].weight) for h in model.mc_value_heads}
     for g in opt.param_groups:
-        if any(id(p) == mc_final_id for p in g["params"]):
-            assert not g.get("use_muon", False), "mc_value_head final linear layer must use AdamW, not Muon"
+        if any(id(p) in mc_final_ids for p in g["params"]):
+            assert not g.get("use_muon", False), "mc_value_heads final linear layers must use AdamW, not Muon"
     print("PASS test_mc_value_head_and_muon_routing")
 
 
@@ -141,14 +143,16 @@ def test_normalized_entropy_floor_and_temp_ratio():
     z = torch.zeros(B)
 
     # Case A: Floor below current entropy -> ent_loss == 0, kl_step == 0, clip_frac == 0
+    cf_val = torch.zeros(B)
+    cf_ok = torch.ones(B, dtype=torch.bool)
     out_a = flat_ppo_step_v9(
         model, ids, floats, legal, forced, action, beh_lp0, beh_lp0, temp,
-        adv, tgt_v, keep, mc_tgt, mc_w, cons_tgt, cons_ok, oppact, pid, pfl, beh_lp0,
+        adv, tgt_v, keep, mc_tgt, mc_w, cons_tgt, cons_ok, cf_val, cf_ok, oppact, pid, pfl, beh_lp0,
         z, z, z, z, z, z,
         False, 0.2, 0.05, 0.10, 0.5,
-        torch.tensor(1.0), 2.0, 1.0, 0.5, 0.0, 0.0, 0.0, torch.tensor(0.0), torch.tensor(0.0), False,
+        torch.tensor(1.0), 2.0, 1.0, 0.75, 0.5, 0.5, 0.0, 0.0, 0.0, torch.tensor(0.0), torch.tensor(0.0), False,
     )
-    loss_a, _, _, _, entl_a, clip_a, kl_a, _, hnorm_a, *_ = out_a
+    loss_a, _, _, _, _, _, entl_a, clip_a, kl_a, _, hnorm_a, *_ = out_a
     assert abs(float(hnorm_a) - expected_hnorm) < 1e-4, f"hnorm mismatch: {float(hnorm_a)} vs {expected_hnorm}"
     assert float(entl_a) == 0.0, f"expected 0 ent_loss above floor, got {float(entl_a)}"
     assert float(clip_a) == 0.0, f"expected 0 clip_frac at step 0 across T in [0.7,1.8], got {float(clip_a)}"
@@ -157,12 +161,12 @@ def test_normalized_entropy_floor_and_temp_ratio():
     # Case B: Floor above current entropy (0.99) -> ent_loss == 0.5 * (0.99 - expected_hnorm)
     out_b = flat_ppo_step_v9(
         model, ids, floats, legal, forced, action, beh_lp0, beh_lp0, temp,
-        adv, tgt_v, keep, mc_tgt, mc_w, cons_tgt, cons_ok, oppact, pid, pfl, beh_lp0,
+        adv, tgt_v, keep, mc_tgt, mc_w, cons_tgt, cons_ok, cf_val, cf_ok, oppact, pid, pfl, beh_lp0,
         z, z, z, z, z, z,
         False, 0.2, 0.05, 0.99, 0.5,
-        torch.tensor(1.0), 2.0, 1.0, 0.5, 0.0, 0.0, 0.0, torch.tensor(0.0), torch.tensor(0.0), False,
+        torch.tensor(1.0), 2.0, 1.0, 0.75, 0.5, 0.5, 0.0, 0.0, 0.0, torch.tensor(0.0), torch.tensor(0.0), False,
     )
-    entl_b = float(out_b[4])
+    entl_b = float(out_b[6])
     exp_entl = 0.5 * max(0.0, 0.99 - expected_hnorm)
     assert abs(entl_b - exp_entl) < 1e-4, f"ent_loss mismatch: {entl_b} vs {exp_entl}"
     print("PASS test_normalized_entropy_floor_and_temp_ratio")
@@ -280,7 +284,45 @@ def test_mc_and_consistency_targets():
     assert ok4[2, 2] and abs(ct4[2, 2].item() - v_ema[6, 2].item()) < 1e-6, "game 1 t=2 + 4 = t=6 (alive)"
     assert ok4[4, 2] and abs(ct4[4, 2].item() - (-1.0)) < 1e-6, "game 1 t=4 + 4 reaches terminal t=7 -> -1"
     assert ok4[8, 2] and abs(ct4[8, 2].item() - 0.0) < 1e-6, "game 1 t=8 + 4 reaches terminal t=9 tie -> 0"
+
+    # --- Test #2: Mid-game T=3 burst (pre -> in_mc_rand -> mc_post) truncation in targets_v9 & MC ---
+    # Game 0: t=0..1 ordinary (pre), t=2..3 T=3 random burst, t=4..5 mc_post ending +1
+    in_mid = torch.zeros(T, R, dtype=torch.bool)
+    in_mid[2:4, 0:2] = True
+    post_mid = torch.zeros(T, R, dtype=torch.bool)
+    post_mid[4:6, 0:2] = True
+    probs_mid = torch.full((T, R, 3), 0.0)
+    probs_mid[..., 0] = 0.5
+    probs_mid[..., 1] = 0.5
+    # Set distinct value at burst entry t=2: v[2, 0] = +0.2 (0.6 win, 0.4 loss)
+    probs_mid[2, 0] = torch.tensor([0.6, 0.4, 0.0])
+    b_mid = {**b, "in_mc_rand": in_mid, "mc_post": post_mid, "probs": probs_mid}
+    boot_mid = {**boot, "probs": boot_mc_probs}
+    adv_m, _ = targets_v9(b_mid, boot_mid, lam_adv=0.5, lam_val=0.8, probs_key="probs")
+    # Pre-burst turn t=1 must bootstrap from v[2,0]=0.2 (adv = 0.2 - 0.0 = 0.2), ZERO leak from t=5 outcome +1!
+    assert abs(adv_m[1, 0].item() - 0.2) < 1e-5, f"pre-burst GAE leaked across T=3 burst: {adv_m[1, 0].item()}"
+    assert adv_m[2, 0].item() == 0.0 and adv_m[3, 0].item() == 0.0, "in_mc_rand turns must have 0 adv"
+    # Post-burst turn t=5 gets full terminal outcome +1 (adv = 1.0 - 0.0 = 1.0)
+    assert abs(adv_m[5, 0].item() - 1.0) < 1e-5, f"post-burst GAE wrong: {adv_m[5, 0].item()}"
+    # MC targets must exclude BOTH in_mc_rand (t=2..3) AND pre-burst (t=0..1) while keeping mc_post (t=4..5)
+    _, mc_w_mid, _ = compute_mc_targets(b_mid, boot_mid, boot_mc_probs, mc_only_post=False, mc_post_weight=2.0)
+    assert (mc_w_mid[0:4, 0] == 0.0).all(), "pre-burst & in_mc_rand turns must have 0 MC weight"
+    assert (mc_w_mid[4:6, 0] == 2.0).all(), "mc_post turns must get mc_post_weight"
     print("PASS test_mc_and_consistency_targets")
+
+
+def test_matrix_nash_and_1ply_cf():
+    """Item #4: Verify RM+ zero-sum Nash solver (Matching Pennies = 0, Dominance = exact) & live 1-ply env.branch."""
+    # Matching pennies: Nash value = 0.0; dominated row game: Nash value = 0.5
+    Q = torch.tensor([
+        [[1.0, -1.0], [-1.0, 1.0]],
+        [[0.5, 0.8], [-0.5, -0.2]],
+    ], dtype=torch.float32)
+    m = torch.ones(2, 2, dtype=torch.bool)
+    v_eq = solve_matrix_nash_value(Q, m, m, iters=32)
+    assert abs(v_eq[0].item() - 0.0) < 0.02, f"Matching pennies Nash != 0: {v_eq[0].item()}"
+    assert abs(v_eq[1].item() - 0.5) < 0.02, f"Dominated game Nash != 0.5: {v_eq[1].item()}"
+    print(f"PASS test_matrix_nash_and_1ply_cf (v_eq={v_eq.tolist()})")
 
 
 def test_collector_v9_all_mechanisms():
@@ -291,12 +333,14 @@ def test_collector_v9_all_mechanisms():
     pool_p = LoxiasModel(cfg).eval()
     envs = make_envs(40, 2, 0, TABLES, [TEAMS], lanes=2, shares=[1.0], max_turns=200)
     col = CollectorV9(
-        envs, torch.device("cpu"), turns=16, cfg=cfg,
+        envs, torch.device("cpu"), turns=20, cfg=cfg,
         unif_frac=0.40, pfsp_frac=0.40,
         temp_min=0.7, temp_max=1.8,
         opp_dropout_frac=0.20, opp_logit_noise=0.75,
-        mc_rand_frac=0.25, mc_rand_min=4, mc_rand_max=8, mc_rand_temp=3.0,
-        opp_param_noise=0.15, eg_rescore=0, ovo_per_step=0, seed=123,
+        mc_rand_frac=0.40, mc_rand_start_min=0, mc_rand_start_max=8,
+        mc_rand_min=4, mc_rand_max=6, mc_rand_temp=3.0,
+        opp_param_noise=0.15, cf_frac=0.05, cf_max_per_step=8, cf_k=4,
+        eg_rescore=0, ovo_per_step=0, seed=123,
     )
     col.set_pool_models(pool_u, pool_p)
 
@@ -306,7 +350,16 @@ def test_collector_v9_all_mechanisms():
     assert int(col.sp_game_cpu.sum()) == 8, f"expected 8/40 sp games, got {int(col.sp_game_cpu.sum())}"
 
     gen = torch.Generator().manual_seed(0)
-    b = col.run(model, amp=False, generator=gen)
+    b = col.run(model, amp=False, generator=gen, ema_model=model)
+
+    # Check Item #4: 1-ply counterfactual Nash values populated cleanly in [-1, 1]
+    assert bool(b["cf_ok"].any()), "expected 1-ply counterfactual backups to populate cf_ok"
+    cf_vals = b["cf_val"][b["cf_ok"]]
+    assert torch.isfinite(cf_vals).all() and float(cf_vals.abs().max()) <= 1.001
+
+    # Check Item #2: random-start T=3 bursts start at varied turns (not all at turn 0)
+    starts = col.mc_rand_start_cpu[col.mc_has_rand_cpu]
+    assert starts.numel() >= 2 and int(starts.max()) > int(starts.min()), f"expected varied random start turns: {starts}"
 
     # Check Item 1: ordinary temperatures lie in [0.7, 1.8] and vary across games
     ord_m = b["valid"] & (~b["in_mc_rand"])
@@ -353,15 +406,17 @@ def test_dynamo_zero_graph_breaks():
     mc_w = torch.ones(B)
     cons_tgt = torch.zeros(B)
     cons_ok = torch.ones(B, dtype=torch.bool)
+    cf_val = torch.zeros(B)
+    cf_ok = torch.ones(B, dtype=torch.bool)
     oppact = torch.full((B,), cfg.n_oppact - 1, dtype=torch.int16)
     z = torch.zeros(B)
 
     exp = torch._dynamo.explain(flat_ppo_step_v9)(
         model, ids, floats, legal, forced, action, lp, lp, temp,
-        adv, tgt_v, keep, mc_tgt, mc_w, cons_tgt, cons_ok, oppact, pid, pfl, lp.float(),
+        adv, tgt_v, keep, mc_tgt, mc_w, cons_tgt, cons_ok, cf_val, cf_ok, oppact, pid, pfl, lp.float(),
         z, z, z, z, z, z,
         False, 0.2, 0.05, 0.25, 0.5,
-        torch.tensor(1.0), 2.0, 1.0, 0.5, 0.10, 0.0, 0.08, torch.tensor(0.0), torch.tensor(0.0), False,
+        torch.tensor(1.0), 2.0, 1.0, 0.75, 0.5, 0.5, 0.10, 0.0, 0.08, torch.tensor(0.0), torch.tensor(0.0), False,
     )
     assert exp.graph_break_count == 0, f"expected 0 graph breaks, got {exp.graph_break_count}: {exp.break_reasons}"
     print("PASS test_dynamo_zero_graph_breaks")
@@ -396,7 +451,7 @@ def test_train_v9_e2e_and_resume():
         assert (out_dir / "ema_4.pt").exists(), "missing ema_4.pt after resume"
         log_txt = (out_dir / "log.txt").read_text()
         assert "resumed train_v9 at iter 3" in log_txt
-        assert "Hn " in log_txt and "cons " in log_txt and "mc " in log_txt and "lg(" in log_txt
+        assert "Hn " in log_txt and "cons " in log_txt and "mc " in log_txt and "cf " in log_txt and "lg(" in log_txt
     print("PASS test_train_v9_e2e_and_resume")
 
 
@@ -425,9 +480,9 @@ def test_pre_v9_init_upgrade_and_eval_compat():
         subprocess.run(cmd, capture_output=True, text=True, check=True)
         ema_p = out_dir / "ema_2.pt"
         ck = torch.load(ema_p, map_location="cpu", weights_only=False)
-        assert ck["cfg"]["mc_value_head"] is True
+        assert ck["cfg"]["mc_value_head"] is True and ck["cfg"]["mc_heads"] == 4
         pl = evalmod.make_player(f"sp:{ema_p}", torch.device("cpu"))
-        assert isinstance(pl.model, LoxiasModel) and pl.model.mc_value_head is not None
+        assert isinstance(pl.model, LoxiasModel) and pl.model.mc_value_heads is not None and len(pl.model.mc_value_heads) == 4
     print("PASS test_pre_v9_init_upgrade_and_eval_compat")
 
 
@@ -437,8 +492,9 @@ if __name__ == "__main__":
     test_normalized_entropy_floor_and_temp_ratio()
     test_league_pool_uniform_and_pfsp()
     test_mc_and_consistency_targets()
+    test_matrix_nash_and_1ply_cf()
     test_collector_v9_all_mechanisms()
     test_dynamo_zero_graph_breaks()
     test_train_v9_e2e_and_resume()
     test_pre_v9_init_upgrade_and_eval_compat()
-    print("\nALL 9 v9 TESTS PASSED!")
+    print("\nALL 10 v9 TESTS PASSED!")

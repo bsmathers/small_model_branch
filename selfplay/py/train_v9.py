@@ -124,19 +124,59 @@ def _ema_values_forward(
     legal: torch.Tensor,
     amp: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return (val_scalar [B] in [-1, 1], mc_probs [B, 3]) from EMA critic."""
+    """Return (val_scalar [B] in [-1, 1], mc_probs [B, 3] averaged over MC ensemble heads) from EMA critic."""
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
         fl_in = floats.bfloat16() if amp else floats.float()
-        if ema_model.mc_value_head is not None:
+        if ema_model.has_mc_value():
             _, val_logits, x = ema_model(ids, fl_in, legal, features=True)
-            mc_logits = ema_model.mc_value_from_global(x[:, 0])
+            mc_logits = ema_model.mc_value_from_global(x[:, 0])  # [B, K, 3]
+            mc_probs = torch.softmax(mc_logits.float(), dim=-1).mean(dim=1)  # [B, 3]
         else:
             _, val_logits = ema_model(ids, fl_in, legal, features=False)
-            mc_logits = val_logits
+            mc_probs = torch.softmax(val_logits.float(), dim=-1)
     v_probs = torch.softmax(val_logits.float(), -1)
     v_scalar = v_probs[:, 0] - v_probs[:, 1]
-    mc_probs = torch.softmax(mc_logits.float(), -1)
     return v_scalar, mc_probs
+
+
+@torch.no_grad()
+def solve_matrix_nash_value(
+    Q: torch.Tensor,
+    m_own: torch.Tensor,
+    m_opp: torch.Tensor,
+    iters: int = 16,
+) -> torch.Tensor:
+    """Vectorized Regret Matching+ solver returning exact 1-ply zero-sum Nash value [M] for [M, Ko, Kp] payoffs."""
+    M, Ko, Kp = Q.shape
+    dev = Q.device
+    mo = m_own.float()  # [M, Ko]
+    mp = m_opp.float()  # [M, Kp]
+    x = mo / mo.sum(dim=-1, keepdim=True).clamp_min(1.0)
+    y = mp / mp.sum(dim=-1, keepdim=True).clamp_min(1.0)
+    r_x = torch.zeros(M, Ko, dtype=torch.float32, device=dev)
+    r_y = torch.zeros(M, Kp, dtype=torch.float32, device=dev)
+    x_sum = torch.zeros_like(x)
+    y_sum = torch.zeros_like(y)
+    # Linear weighting (t + 1) gives rapid RM+ convergence in 16 steps
+    for t in range(1, iters + 1):
+        u_own = torch.bmm(Q, y.unsqueeze(-1)).squeeze(-1)  # [M, Ko]
+        v_cur = (x * u_own).sum(dim=-1, keepdim=True)      # [M, 1]
+        r_x = (r_x + (u_own - v_cur)).clamp_min(0.0) * mo
+        sx = r_x.sum(dim=-1, keepdim=True)
+        x = torch.where(sx > 1e-12, r_x / sx.clamp_min(1e-12), mo / mo.sum(dim=-1, keepdim=True).clamp_min(1.0))
+
+        u_opp = torch.bmm(x.unsqueeze(1), Q).squeeze(1)    # [M, Kp] (own payoff; opp minimizes)
+        v_cur2 = (y * u_opp).sum(dim=-1, keepdim=True)     # [M, 1]
+        r_y = (r_y + (v_cur2 - u_opp)).clamp_min(0.0) * mp
+        sy = r_y.sum(dim=-1, keepdim=True)
+        y = torch.where(sy > 1e-12, r_y / sy.clamp_min(1e-12), mp / mp.sum(dim=-1, keepdim=True).clamp_min(1.0))
+
+        w = float(t)
+        x_sum = x_sum + w * x
+        y_sum = y_sum + w * y
+    x_avg = x_sum / x_sum.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    y_avg = y_sum / y_sum.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    return torch.bmm(torch.bmm(x_avg.unsqueeze(1), Q), y_avg.unsqueeze(-1)).squeeze(-1).squeeze(-1)
 
 
 # --------------------------------------------------------------------------- #
@@ -187,6 +227,78 @@ class LeagueOpponentPool(V5OpponentPool):
 # --------------------------------------------------------------------------- #
 # Items 5 & 6: Pure MC Return Targets & Multistep EMA Value Consistency Targets
 # --------------------------------------------------------------------------- #
+
+@torch.no_grad()
+def targets_v9(b: dict, boot: dict, lam_adv: float, lam_val: float, probs_key: str = "probs") -> tuple[torch.Tensor, torch.Tensor]:
+    """GAE advantages [T, R] and lambda-return value targets [T, R, 3] (gamma=1) with clean truncation at T=3 random bursts.
+
+    When a game enters an `in_mc_rand` (T=3 random perturbation) window mid-game at turn t0:
+      - Decisions AFTER the window (`mc_post`) receive full uncontaminated GAE + terminal outcomes.
+      - Decisions BEFORE the window (`t < t0`) bootstrap cleanly from V(s_t0) (the state reached right before
+        the first T=3 random move) with next_a = 0, so zero T=3 chaos leaks backward into ordinary turns.
+    """
+    T, R = b["valid"].shape
+    dev = b["valid"].device
+    probs = b[probs_key].float()
+    v = probs[..., 0] - probs[..., 1]
+    rows_ar = torch.arange(R, device=dev)
+    player_is_p1 = (rows_ar & 1) == 0
+    game = rows_ar // 2
+    opp = rows_ar ^ 1
+    adv = torch.zeros(T, R, device=dev)
+    tgt = torch.zeros(T, R, 3, device=dev)
+
+    ended_all = b["ended"][:, game]
+    o_all = b["outcome"][:, game]
+    mine_all = torch.where(player_is_p1[None, :], o_all, -o_all)
+    mine_f_all = mine_all.float()
+    onehot_all = torch.stack([(mine_all == 1), (mine_all == -1), (mine_all == 0)], -1).float()
+    in_rand_all = b["in_mc_rand"]
+
+    has = boot["valid"] & ~boot["first"]
+    bp = boot[probs_key].float()
+    opp_has = boot.get("raw_valid", boot["valid"])[opp] & ~boot["first"][opp]
+    use_opp = ~has & opp_has
+    bp_eff = torch.where(use_opp[:, None], bp[opp][:, [1, 0, 2]], bp)
+    has_eff = has | use_opp
+    next_v = torch.where(has_eff, bp_eff[:, 0] - bp_eff[:, 1], torch.full((R,), float("nan"), device=dev))
+    next_p = torch.where(has_eff[:, None], bp_eff, torch.full((R, 3), float("nan"), device=dev))
+    next_g = next_p.clone()
+    zero_r = torch.zeros(R, device=dev)
+    next_a = zero_r
+
+    for t in range(T - 1, -1, -1):
+        ended = ended_all[t]
+        ended_2d = ended[:, None]
+        onehot = onehot_all[t]
+        next_v = torch.where(ended, mine_f_all[t], next_v)
+        next_p = torch.where(ended_2d, onehot, next_p)
+        next_g = torch.where(ended_2d, onehot, next_g)
+        next_a = torch.where(ended, zero_r, next_a)
+
+        valid = b["valid"][t]
+        rand_t = in_rand_all[t]
+        ord_valid = valid & (~rand_t)
+        vt = v[t]
+        pt = probs[t]
+
+        nv = torch.where(torch.isnan(next_v), vt, next_v)
+        a_t = (nv - vt) + lam_adv * next_a
+        np_ = torch.where(torch.isnan(next_p), pt, next_p)
+        ng = torch.where(torch.isnan(next_g), pt, next_g)
+        g_t = (1.0 - lam_val) * np_ + lam_val * ng
+
+        adv[t] = torch.where(ord_valid, a_t, zero_r)
+        tgt[t] = torch.where(ord_valid[:, None], g_t, 0.0)
+
+        # At ordinary valid turns: normal GAE backward step
+        # At in_mc_rand turns: truncate backward GAE and bootstrap preceding turn cleanly from V(s_t) with next_a = 0
+        next_v = torch.where(valid, vt, next_v)
+        next_p = torch.where(valid[:, None], pt, next_p)
+        next_g = torch.where(ord_valid[:, None], g_t, torch.where(rand_t[:, None], pt, next_g))
+        next_a = torch.where(ord_valid, a_t, torch.where(rand_t, zero_r, next_a))
+    return adv, tgt
+
 
 @torch.no_grad()
 def compute_mc_targets(
@@ -258,10 +370,11 @@ def compute_mc_targets(
             total_cnt += float(elig.sum())
             exact_cnt += float((elig & cur_exact).sum())
 
-        # Zero cross-episode leakage across `first` boundaries
-        fst = first_all[t]
-        cur_ok = torch.where(fst, torch.zeros_like(cur_ok), cur_ok)
-        cur_exact = torch.where(fst, torch.zeros_like(cur_exact), cur_exact)
+        # Zero cross-episode leakage across `first` boundaries AND break MC chain across T=3 random bursts
+        # so pre-burst turns never inherit post-chaos terminal outcomes
+        brk = first_all[t] | in_rand_all[t]
+        cur_ok = torch.where(brk, torch.zeros_like(cur_ok), cur_ok)
+        cur_exact = torch.where(brk, torch.zeros_like(cur_exact), cur_exact)
 
     return mc_tgt, mc_w, (exact_cnt / max(total_cnt, 1.0))
 
@@ -383,10 +496,15 @@ class CollectorV9:
         opp_dropout_frac: float = 0.20,
         opp_logit_noise: float = 0.75,
         mc_rand_frac: float = 0.20,
+        mc_rand_start_min: int = 0,
+        mc_rand_start_max: int = 25,
         mc_rand_min: int = 4,
         mc_rand_max: int = 10,
         mc_rand_temp: float = 3.0,
         opp_param_noise: float = 0.15,
+        cf_frac: float = 0.015,
+        cf_max_per_step: int = 32,
+        cf_k: int = 4,
         eg_rescore: int = 10000,
         ovo_per_step: int = 32,
         seed: int = 0,
@@ -409,10 +527,15 @@ class CollectorV9:
         self.opp_dropout_frac = float(opp_dropout_frac)
         self.opp_logit_noise = float(opp_logit_noise)
         self.mc_rand_frac = float(mc_rand_frac)
+        self.mc_rand_start_min = int(mc_rand_start_min)
+        self.mc_rand_start_max = int(mc_rand_start_max)
         self.mc_rand_min = int(mc_rand_min)
         self.mc_rand_max = int(mc_rand_max)
         self.mc_rand_temp = float(mc_rand_temp)
         self.opp_param_noise = float(opp_param_noise)
+        self.cf_frac = float(cf_frac)
+        self.cf_max_per_lane = max(1, int(cf_max_per_step) // max(len(self.envs), 1)) if (cf_frac > 0.0 and cf_max_per_step > 0) else 0
+        self.cf_k = max(2, min(9, int(cf_k)))
 
         self.eg_rescore = int(eg_rescore)
         self.ovo_per_lane = max(1, int(ovo_per_step) // max(len(self.envs), 1)) if (eg_rescore > 0 and ovo_per_step > 0) else 0
@@ -497,6 +620,7 @@ class CollectorV9:
         self.game_temp_cpu = torch.ones(G, dtype=torch.float32)
         self.opp_drop_cpu = torch.zeros(G, dtype=torch.bool)
         self.mc_has_rand_cpu = torch.zeros(G, dtype=torch.bool)
+        self.mc_rand_start_cpu = torch.full((G,), -1, dtype=torch.int32)
         self.mc_rand_until_cpu = torch.full((G,), -1, dtype=torch.int32)
         self._game_inited_cpu = torch.zeros(G, dtype=torch.bool)
 
@@ -543,6 +667,8 @@ class CollectorV9:
             "outcome": torch.zeros(self.turns, G, dtype=torch.int8, device=device),
             "eg_val": torch.zeros(self.turns, R, dtype=torch.float32, device=device),
             "eg_ok": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+            "cf_val": torch.zeros(self.turns, R, dtype=torch.float32, device=device),
+            "cf_ok": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
         }
         if self.collect_priv:
             self.buf["priv_ids"] = torch.zeros(self.turns, R, e0.PRIV_IDS, dtype=torch.int16, device=device)
@@ -633,15 +759,28 @@ class CollectorV9:
                 d_new = torch.zeros(k, dtype=torch.bool)
             self.opp_drop_cpu[glob_idx] = d_new
 
-            # Item 5: MC random T=3 prefix (20% of games, 4..10 turns inclusive)
+            # Item 5: MC random T=3 burst at a random point throughout the game (20% of games, 4..10 turns inclusive)
             if self.mc_rand_frac > 0.0 and self.mc_rand_max >= self.mc_rand_min > 0:
                 mc_flag = torch.rand(k, generator=self._cpu_gen) < self.mc_rand_frac
-                mc_len = torch.randint(self.mc_rand_min, self.mc_rand_max + 1, (k,), generator=self._cpu_gen, dtype=torch.int32)
-                mc_until = torch.where(mc_flag, cur_turn[loc_idx] + mc_len, torch.full((k,), -1, dtype=torch.int32))
+                if self.mc_rand_start_max > self.mc_rand_start_min:
+                    mc_off = torch.randint(
+                        self.mc_rand_start_min, self.mc_rand_start_max + 1, (k,),
+                        generator=self._cpu_gen, dtype=torch.int32,
+                    )
+                else:
+                    mc_off = torch.full((k,), self.mc_rand_start_min, dtype=torch.int32)
+                mc_len = torch.randint(
+                    self.mc_rand_min, self.mc_rand_max + 1, (k,),
+                    generator=self._cpu_gen, dtype=torch.int32,
+                )
+                mc_start = torch.where(mc_flag, cur_turn[loc_idx] + mc_off, torch.full((k,), -1, dtype=torch.int32))
+                mc_until = torch.where(mc_flag, mc_start + mc_len, torch.full((k,), -1, dtype=torch.int32))
             else:
                 mc_flag = torch.zeros(k, dtype=torch.bool)
+                mc_start = torch.full((k,), -1, dtype=torch.int32)
                 mc_until = torch.full((k,), -1, dtype=torch.int32)
             self.mc_has_rand_cpu[glob_idx] = mc_flag
+            self.mc_rand_start_cpu[glob_idx] = mc_start
             self.mc_rand_until_cpu[glob_idx] = mc_until
             self._game_inited_cpu[glob_idx] = True
 
@@ -665,8 +804,9 @@ class CollectorV9:
                 self.db_switch[g_dev] = db_sw.to(self.device, non_blocking=True)
 
         has_rand = self.mc_has_rand_cpu[g0:g1]
+        start = self.mc_rand_start_cpu[g0:g1]
         until = self.mc_rand_until_cpu[g0:g1]
-        in_rand_g = has_rand & (cur_turn < until)
+        in_rand_g = has_rand & (cur_turn >= start) & (cur_turn < until)
         post_g = has_rand & (cur_turn >= until)
         if self.device.type == "cpu":
             return in_rand_g.clone(), post_g.clone()
@@ -758,11 +898,138 @@ class CollectorV9:
                 self._eg_ok[t_prev, r0 + eg_rows] = True
 
     @torch.no_grad()
-    def run(self, model: LoxiasModel, amp: bool, generator: torch.Generator) -> dict:
+    def _run_1ply_cf(
+        self,
+        env,
+        raw_i: dict,
+        logits: torch.Tensor,
+        legal_m: torch.Tensor,
+        train_valid: torch.Tensor,
+        forced: torch.Tensor,
+        in_rand_r: torch.Tensor,
+        ema_model: LoxiasModel,
+        amp: bool,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Item #4: Cheap 1-ply counterfactual equilibrium backup on ~1-2% of non-forced ordinary learner states.
+        Uses env.branch with player-view determinization (zero info leak) + EMA MC critic + RM+ Nash solver."""
+        if self.cf_max_per_lane <= 0 or ema_model is None:
+            return None, None
+        elig = train_valid & (~forced) & (~in_rand_r) & (legal_m.sum(-1) > 1)
+        elig_idx = torch.nonzero(elig, as_tuple=False).squeeze(1)
+        n_el = int(elig_idx.numel())
+        if n_el == 0:
+            return None, None
+        m_want = min(self.cf_max_per_lane, max(1, round(n_el * self.cf_frac)))
+        if m_want < n_el:
+            perm = torch.randperm(n_el, generator=self._cpu_gen)[:m_want].to(self.device)
+            sel = elig_idx[perm]
+        else:
+            sel = elig_idx
+        M = int(sel.numel())
+        K = self.cf_k
+
+        # Top-K legal moves for learner `sel` and opponent `sel ^ 1`
+        opp_sel = sel ^ 1
+        raw_val_dev = raw_i["valid"].to(self.device, non_blocking=True).bool() if self.device.type != "cpu" else raw_i["valid"].bool()
+        opp_has_dec = raw_val_dev[opp_sel]
+
+        own_lg = logits[sel].masked_fill(~legal_m[sel], -1e9)
+        opp_lg = logits[opp_sel].masked_fill(~legal_m[opp_sel], -1e9)
+        own_topv, own_topa = torch.topk(own_lg, k=K, dim=-1)  # [M, K]
+        opp_topv, opp_topa = torch.topk(opp_lg, k=K, dim=-1)  # [M, K]
+        m_own = own_topv > -1e8
+        m_opp = (opp_topv > -1e8) & opp_has_dec[:, None]
+        # Ensure at least slot 0 is active when opponent has no decision (solo forced switch)
+        m_opp[:, 0] = m_opp[:, 0] | (~opp_has_dec)
+        opp_topa = torch.where(opp_has_dec[:, None], opp_topa, torch.zeros_like(opp_topa))
+
+        # Build flat [M * K * K] branch batch (filtering only active (own, opp) pairs!)
+        pair_m = m_own[:, :, None] & m_opp[:, None, :]  # [M, K, K]
+        p_idx = torch.nonzero(pair_m, as_tuple=False)   # [N_br, 3]: (m, ko, kp)
+        N_br = int(p_idx.shape[0])
+        if N_br == 0:
+            return None, None
+        pm, pko, pkp = p_idx[:, 0], p_idx[:, 1], p_idx[:, 2]
+        sel_rows = sel[pm]
+        br_games = (sel_rows >> 1).cpu()
+        br_players = (sel_rows & 1).cpu()
+        br_own = own_topa[pm, pko].cpu()
+        br_opp = opp_topa[pm, pkp].cpu()
+        br_seeds = torch.randint(1, 2**31 - 1, (N_br,), generator=self._cpu_gen, dtype=torch.int64)
+        # Share one determinization seed per position m across all (ko, kp) counterfactual pairs
+        det_per_m = torch.randint(1, 2**31 - 1, (M,), generator=self._cpu_gen, dtype=torch.int64)
+        br_dets = det_per_m[pm.cpu()]
+
+        out = env.branch(br_games, br_players, br_own, br_opp, br_seeds, det_seeds=br_dets, det_for=br_players)
+        ended_cpu = out["ended"].bool()
+        valid_cpu = out["valid"].bool()
+        outcome_cpu = out["outcome"].float()
+        mine_cpu = torch.where(br_players == 0, outcome_cpu, -outcome_cpu)
+
+        vals = torch.zeros(N_br, dtype=torch.float32, device=self.device)
+        ok_br = ended_cpu.clone()
+        if bool(ended_cpu.any()):
+            e_idx = torch.nonzero(ended_cpu, as_tuple=False).squeeze(1)
+            vals[e_idx.to(self.device)] = mine_cpu[e_idx].to(self.device)
+
+        # Evaluate non-terminal valid children with EMA MC critic
+        need_v = (~ended_cpu) & valid_cpu
+        if bool(need_v.any()):
+            nv_idx = torch.nonzero(need_v, as_tuple=False).squeeze(1)
+            c_ids = out["ids"][nv_idx].to(self.device, non_blocking=True)
+            c_fl = out["floats"][nv_idx].to(self.device, non_blocking=True)
+            c_leg = out["legal"][nv_idx].to(self.device, non_blocking=True)
+            c_leg[c_leg.sum(-1) == 0, 0] = 1
+            _, mc_p = _ema_values_forward(ema_model, c_ids, c_fl, c_leg, amp)
+            vals[nv_idx.to(self.device)] = mc_p[:, 0] - mc_p[:, 1]
+            ok_br[nv_idx] = True
+
+        # Post-KO opponent forced switch (~ended & ~valid): evaluate from opponent's view and negate
+        miss = (~ended_cpu) & (~valid_cpu)
+        if bool(miss.any()):
+            mi_idx = torch.nonzero(miss, as_tuple=False).squeeze(1)
+            out_o = env.branch(
+                br_games[mi_idx],
+                (1 - br_players[mi_idx]).to(torch.uint8),
+                br_opp[mi_idx],
+                br_own[mi_idx],
+                br_seeds[mi_idx],
+                det_seeds=br_dets[mi_idx],
+                det_for=br_players[mi_idx],
+            )
+            ov = out_o["valid"].bool()
+            if bool(ov.any()):
+                ov_loc = torch.nonzero(ov, as_tuple=False).squeeze(1)
+                c_ids = out_o["ids"][ov_loc].to(self.device, non_blocking=True)
+                c_fl = out_o["floats"][ov_loc].to(self.device, non_blocking=True)
+                c_leg = out_o["legal"][ov_loc].to(self.device, non_blocking=True)
+                c_leg[c_leg.sum(-1) == 0, 0] = 1
+                _, mc_po = _ema_values_forward(ema_model, c_ids, c_fl, c_leg, amp)
+                vals[mi_idx[ov_loc].to(self.device)] = -(mc_po[:, 0] - mc_po[:, 1])
+                ok_br[mi_idx[ov_loc]] = True
+
+        # Assemble [M, K, K] payoff matrix and keep only positions where all active cells evaluated cleanly
+        Q = torch.zeros(M, K, K, dtype=torch.float32, device=self.device)
+        Q[pm, pko, pkp] = vals
+        ok_mat = torch.ones(M, K, K, dtype=torch.bool, device=self.device)
+        ok_mat[pm, pko, pkp] = ok_br.to(self.device)
+        pos_ok = ok_mat.all(dim=-1).all(dim=-1)
+        if not bool(pos_ok.any()):
+            return None, None
+
+        v_eq = solve_matrix_nash_value(Q[pos_ok], m_own[pos_ok], m_opp[pos_ok], iters=16)
+        return sel[pos_ok], v_eq
+
+    @torch.no_grad()
+    def run(self, model: LoxiasModel, amp: bool, generator: torch.Generator, ema_model: LoxiasModel | None = None) -> dict:
         model.eval()
+        if ema_model is not None:
+            ema_model.eval()
         b = self.buf
         self._eg_ok.zero_()
         self._eg_val.zero_()
+        b["cf_ok"].zero_()
+        b["cf_val"].zero_()
         pending = [False] * len(self.envs)
 
         # Reference policy-head weight scale for Item 7 persistent parameter noise
@@ -841,8 +1108,26 @@ class CollectorV9:
                 mc_post_r = mc_post_g.repeat_interleave(2)
                 opp_side_l = self.opp_side[r0:r1]
 
-                # Item 4: Opponent logit dropout (20% of games, per-decision Gaussian noise on opponent logits)
                 opp_drop_r = self.opp_drop[g0:g1].repeat_interleave(2) & opp_side_l & (~in_rand_r)
+
+                # Learner training validity mask:
+                # - Never train on pool opponent rows (unif or pfsp)
+                # - Never train on perturbed self-play opponent rows (param noise or logit dropout)
+                if self.opp_param_noise > 0.0:
+                    train_valid = valid & (~opp_side_l)
+                else:
+                    train_valid = valid & (~self.unif_side[r0:r1]) & (~self.pfsp_side[r0:r1]) & (~opp_drop_r)
+
+                # Item #4: Cheap 1-ply counterfactual equilibrium backup BEFORE env.step() mutates state
+                if self.cf_max_per_lane > 0 and ema_model is not None:
+                    cf_rows, cf_vals = self._run_1ply_cf(
+                        env, raw_i, logits, legal_m, train_valid, forced, in_rand_r, ema_model, amp,
+                    )
+                    if cf_rows is not None and cf_rows.numel() > 0:
+                        b["cf_val"][t, r0 + cf_rows] = cf_vals
+                        b["cf_ok"][t, r0 + cf_rows] = True
+
+                # Item 4: Opponent logit dropout (20% of games, per-decision Gaussian noise on opponent logits)
                 if self.opp_logit_noise > 0.0 and self.opp_dropout_frac > 0.0:
                     g_noise = torch.randn(logits.shape, device=self.device, generator=generator) * self.opp_logit_noise
                     logits = torch.where(opp_drop_r[:, None] & legal_m, logits + g_noise, logits)
@@ -869,14 +1154,6 @@ class CollectorV9:
 
                 opp_cls = oppact_classes(ids, valid, action, self.n_moves, self.n_species)
                 probs = torch.softmax(value, -1).half()
-
-                # Learner training validity mask:
-                # - Never train on pool opponent rows (unif or pfsp)
-                # - Never train on perturbed self-play opponent rows (param noise or logit dropout)
-                if self.opp_param_noise > 0.0:
-                    train_valid = valid & (~opp_side_l)
-                else:
-                    train_valid = valid & (~self.unif_side[r0:r1]) & (~self.pfsp_side[r0:r1]) & (~opp_drop_r)
 
                 b["oppact"][t, r0:r1] = opp_cls.to(torch.int16)
                 b["ids"][t, r0:r1] = ids
@@ -957,6 +1234,7 @@ def flat_ppo_step_v9(
     adv, tgt_v, keep,
     mc_tgt, mc_w,
     cons_tgt, cons_ok,
+    cf_val, cf_ok,
     oppact, priv_ids, priv_floats, ref_logp,
     kt_own, kt_own_m, kt_opp, kt_opp_m, kt_margin, kt_ok,
     amp: bool,
@@ -967,7 +1245,9 @@ def flat_ppo_step_v9(
     policy_weight: torch.Tensor,
     value_weight: float,
     mc_weight: float,
+    mc_boot_prob: float,
     cons_weight: float,
+    cf_weight: float,
     oppact_weight: float,
     katago_weight: float,
     belief_weight: float,
@@ -982,13 +1262,14 @@ def flat_ppo_step_v9(
       - Normalized entropy floor hinge L_H = ent_floor_w * max(0, ent_floor - E[H(pi)/log|A|]) (excl. forced)
       - Main GAE value head CE loss
       - Multistep EMA consistency MSE loss on V_theta(s_t) vs sg[V_EMA(s_{t+k})] (or terminal)
-      - Separate MC search critic CE loss on mc_value_head
+      - Multi-head bootstrapped Monte Carlo search critic CE loss on mc_value_head(s)
+      - 1-ply counterfactual equilibrium value consistency loss on mc_value_head(s)
       - Optional Loxias auxiliary heads (oppact, katago, belief/belin) & optional MMD KL
     """
     use_opp = oppact_weight > 0 and hasattr(model, "oppact")
     use_kt = katago_weight > 0 and hasattr(model, "katago_own")
     use_bel = belief_weight > 0 and hasattr(model, "belief_species")
-    use_mc = mc_weight > 0 and (model.mc_value_head is not None)
+    use_mc = (mc_weight > 0 or cf_weight > 0) and model.has_mc_value()
     use_belin = model.cfg.belief_input
     need_feat = use_opp or use_kt or use_bel or use_mc
 
@@ -1070,12 +1351,33 @@ def flat_ppo_step_v9(
     c_m = cons_ok.float()
     cons_loss = ((v_pred - cons_tgt.float()).pow(2) * c_m).sum() / c_m.sum().clamp_min(1.0)
 
-    # Item 5: Separate Monte Carlo search critic loss
+    # Item 5 + #3: Multi-head bootstrapped Monte Carlo search critic loss & #4: 1-ply counterfactual consistency
     mc_loss = torch.zeros((), device=ids.device)
+    cf_loss = torch.zeros((), device=ids.device)
+    mc_std = torch.zeros((), device=ids.device)
     if use_mc and mc_logits is not None:
-        mc_ce = -(mc_tgt.float() * torch.log_softmax(mc_logits.float(), -1)).sum(-1)
-        mw = mc_w.float()
-        mc_loss = (mc_ce * mw).sum() / mw.sum().clamp_min(1.0)
+        # mc_logits: [B, K, 3]
+        k_mc = mc_logits.shape[1]
+        mc_logp = torch.log_softmax(mc_logits.float(), dim=-1)
+        mc_p = mc_logp.exp()
+        mc_v_k = mc_p[..., 0] - mc_p[..., 1]  # [B, K] in [-1, 1]
+        if k_mc > 1:
+            mc_std = mc_v_k.detach().std(dim=1, unbiased=False).mean()
+        if mc_weight > 0:
+            mc_ce = -(mc_tgt[:, None, :].float() * mc_logp).sum(-1)  # [B, K]
+            if k_mc > 1 and mc_boot_prob < 1.0:
+                bmask = (torch.rand(mc_ce.shape, device=ids.device) < mc_boot_prob).float()
+                mw = mc_w[:, None].float() * bmask
+            else:
+                mw = mc_w[:, None].float().expand_as(mc_ce)
+            mc_loss = (mc_ce * mw).sum() / mw.sum().clamp_min(1.0)
+        if cf_weight > 0:
+            cfm = cf_ok[:, None].float()
+            cf_err = (mc_v_k - cf_val[:, None].float()).pow(2)
+            cf_loss = (cf_err * cfm).sum() / (cfm.sum() * float(k_mc)).clamp_min(1.0)
+    elif cf_weight > 0:
+        cfm = cf_ok.float()
+        cf_loss = ((v_pred - cf_val.float()).pow(2) * cfm).sum() / cfm.sum().clamp_min(1.0)
 
     # Optional reference / MMD KL
     kl_r = (p_t1 * (logp_t1 - ref_logp.float())).masked_fill(~legal, 0.0).sum(-1)
@@ -1086,6 +1388,7 @@ def flat_ppo_step_v9(
         + value_weight * val_loss
         + cons_weight * cons_loss
         + mc_weight * mc_loss
+        + cf_weight * cf_loss
     )
 
     opp_val = torch.zeros((), device=ids.device)
@@ -1124,7 +1427,9 @@ def flat_ppo_step_v9(
         loss,
         val_loss.detach(),
         mc_loss.detach(),
+        mc_std,
         cons_loss.detach(),
+        cf_loss.detach(),
         ent_loss.detach(),
         clip_frac,
         kl_step,
@@ -1202,18 +1507,28 @@ def main() -> None:
     ap.add_argument("--opp-dropout-frac", type=float, default=0.20, help="fraction of games with opponent logit dropout")
     ap.add_argument("--opp-logit-noise", type=float, default=0.75, help="std of Gaussian noise added to opponent logits")
 
-    # Item 5: Auxiliary Monte Carlo search critic + T=3 random prefix
-    ap.add_argument("--mc-rand-frac", type=float, default=0.20, help="fraction of games starting with T=3 random turns")
+    # Item 5: Auxiliary Monte Carlo search critic + T=3 random perturbation burst at random game turns
+    ap.add_argument("--mc-rand-frac", type=float, default=0.20, help="fraction of games with a T=3 random burst")
+    ap.add_argument("--mc-rand-start-min", type=int, default=0, help="min start turn offset for T=3 random burst")
+    ap.add_argument("--mc-rand-start-max", type=int, default=25, help="max start turn offset for T=3 random burst (inclusive)")
     ap.add_argument("--mc-rand-min", type=int, default=4, help="min turns of T=3 random play")
     ap.add_argument("--mc-rand-max", type=int, default=10, help="max turns of T=3 random play (inclusive)")
     ap.add_argument("--mc-rand-temp", type=float, default=3.0, help="temperature during random prefix turns")
-    ap.add_argument("--mc-weight", type=float, default=1.0, help="loss weight for auxiliary MC search critic head")
+    ap.add_argument("--mc-weight", type=float, default=1.0, help="loss weight for auxiliary MC search critic head(s)")
+    ap.add_argument("--mc-heads", type=int, default=4, help="number of ensemble MC critic heads (Item #3, >1 for LCB uncertainty)")
+    ap.add_argument("--mc-boot-prob", type=float, default=0.75, help="per-head bootstrap inclusion probability for ensemble diversity")
     ap.add_argument("--mc-post-weight", type=float, default=2.0, help="relative weight on post-random continuation states")
     ap.add_argument("--mc-only-post", action="store_true", help="train MC head exclusively on post-random states")
 
     # Item 6: Multistep EMA value consistency
     ap.add_argument("--cons-weight", type=float, default=0.5, help="loss weight for multistep EMA consistency loss")
     ap.add_argument("--cons-ks", default="1,2,4", help="comma-separated consistency step horizons k")
+
+    # Item #4: Cheap 1-ply counterfactual equilibrium value consistency
+    ap.add_argument("--cf-frac", type=float, default=0.015, help="fraction of ordinary decisions getting 1-ply Nash backup (0=off)")
+    ap.add_argument("--cf-max-per-step", type=int, default=32, help="cap on 1-ply counterfactual backups per turn across lanes")
+    ap.add_argument("--cf-k", type=int, default=4, help="top-K own/opp actions in 1-ply counterfactual matrix")
+    ap.add_argument("--cf-weight", type=float, default=0.5, help="loss weight for 1-ply counterfactual value consistency")
 
     # Item 7: Persistent per-game opponent policy-head parameter noise
     ap.add_argument("--opp-param-noise", type=float, default=0.15, help="relative std of per-game opponent policy-head weight noise")
@@ -1314,6 +1629,7 @@ def main() -> None:
             "policy_experts": want_experts,
             "policy_hidden": want_p_hid,
             "mc_value_head": True,
+            "mc_heads": max(1, int(args.mc_heads)),
         })
     else:
         use_belin = not args.no_belief_input
@@ -1331,6 +1647,7 @@ def main() -> None:
             policy_experts=args.policy_experts if args.policy_experts > 1 else 0,
             policy_hidden=args.policy_hidden if args.policy_hidden > 0 else 0,
             mc_value_head=True,
+            mc_heads=max(1, int(args.mc_heads)),
         )
 
     model = LoxiasModel(cfg).to(device)
@@ -1344,9 +1661,20 @@ def main() -> None:
         missing, unexpected = model.load_state_dict(init_sd, strict=False)
         if cfg.policy_hidden > 0 and src_phid == 0:
             zero_init_policy_mlp_residual(model)
-        # Warm-start mc_value_head from value_head when upgrading a pre-v9 checkpoint
+        # Warm-start mc_value_head(s) from value_head (+ small symmetry-breaking noise for ensemble diversity)
         if model.mc_value_head is not None and any(k.startswith("mc_value_head.") for k in missing):
             model.mc_value_head.load_state_dict(model.value_head.state_dict())
+        elif model.mc_value_heads is not None and any(k.startswith("mc_value_heads.") for k in missing):
+            vh_sd = model.value_head.state_dict()
+            div_gen = torch.Generator(device="cpu").manual_seed(args.seed + 777)
+            for h_mod in model.mc_value_heads:
+                h_mod.load_state_dict(vh_sd)
+                with torch.no_grad():
+                    for p in h_mod.parameters():
+                        if p.ndim >= 2:
+                            std = max(float(p.detach().float().std()), 1e-3)
+                            eps = torch.randn(p.shape, generator=div_gen) * (0.05 * std)
+                            p.add_(eps.to(device=p.device, dtype=p.dtype))
         if missing or unexpected:
             log(out, f"loaded --init {args.init} (new keys: {len(missing)}, ignored: {len(unexpected)})")
 
@@ -1428,9 +1756,12 @@ def main() -> None:
         unif_frac=args.unif_frac, pfsp_frac=args.pfsp_frac,
         temp_min=args.temp_min, temp_max=args.temp_max,
         opp_dropout_frac=args.opp_dropout_frac, opp_logit_noise=args.opp_logit_noise,
-        mc_rand_frac=args.mc_rand_frac, mc_rand_min=args.mc_rand_min,
+        mc_rand_frac=args.mc_rand_frac,
+        mc_rand_start_min=args.mc_rand_start_min, mc_rand_start_max=args.mc_rand_start_max,
+        mc_rand_min=args.mc_rand_min,
         mc_rand_max=args.mc_rand_max, mc_rand_temp=args.mc_rand_temp,
         opp_param_noise=args.opp_param_noise,
+        cf_frac=args.cf_frac, cf_max_per_step=args.cf_max_per_step, cf_k=args.cf_k,
         eg_rescore=args.eg_rescore, ovo_per_step=args.ovo_per_step,
         seed=args.seed,
     )
@@ -1511,6 +1842,8 @@ def main() -> None:
     val_head_ids = {id(p) for p in model.value_head.parameters()}
     if model.mc_value_head is not None:
         val_head_ids |= {id(p) for p in model.mc_value_head.parameters()}
+    if model.mc_value_heads is not None:
+        val_head_ids |= {id(p) for p in model.mc_value_heads.parameters()}
     for nm in ("oppact", "katago_own", "katago_opp", "katago_margin", "belief_species", "belief_moves"):
         if hasattr(model, nm):
             val_head_ids |= {id(p) for p in getattr(model, nm).parameters()}
@@ -1524,12 +1857,12 @@ def main() -> None:
     sp_frac = max(0.0, 1.0 - args.unif_frac - args.pfsp_frac)
     cd_str = f"cd={args.cooldown_from}+{args.cooldown_iters}({args.cooldown_shape})" if args.cooldown_from > 0 else "plateau"
     log(out, f"train_v9: LoxiasModel {count_parameters(model):,} params (d={cfg.d} L={cfg.layers} ff={cfg.ff} "
-             f"belin={cfg.belief_input}@{cfg.belief_layer} softcap={cfg.softcap:g} mc_head={cfg.mc_value_head}) | "
+             f"belin={cfg.belief_input}@{cfg.belief_layer} softcap={cfg.softcap:g} mc_heads={cfg.mc_heads}) | "
              f"T=[{args.temp_min:g},{args.temp_max:g}] league={int(round(100*args.unif_frac))}/{int(round(100*args.pfsp_frac))}/{int(round(100*sp_frac))} "
              f"(n={args.pool_size},ext={ext_names}) ent_floor={args.entropy_floor:g}(w={args.entropy_floor_w:g}) "
              f"opp_drop={args.opp_dropout_frac:g}(sig={args.opp_logit_noise:g}) "
-             f"mc_rand={args.mc_rand_frac:g}({args.mc_rand_min}-{args.mc_rand_max}t@T={args.mc_rand_temp:g},w={args.mc_weight:g}) "
-             f"cons(k={cons_ks},w={args.cons_weight:g}) param_noise={args.opp_param_noise:g} | "
+             f"mc_rand={args.mc_rand_frac:g}(t{args.mc_rand_start_min}-{args.mc_rand_start_max},len={args.mc_rand_min}-{args.mc_rand_max}@T={args.mc_rand_temp:g},w={args.mc_weight:g}) "
+             f"cons(k={cons_ks},w={args.cons_weight:g}) cf1p(f={args.cf_frac:g},k={args.cf_k},w={args.cf_weight:g}) param_noise={args.opp_param_noise:g} | "
              f"opt={args.optimizer}(r={args.muon_lr_ratio:g}) sched={args.lr_schedule}({cd_str}) "
              f"bs={args.batch_size}x{args.accum}x{args.epochs}ep teams={pool_sz}({share_fmt}); "
              f"{args.games}x{args.turns} on {device} ({threads}t)")
@@ -1560,7 +1893,7 @@ def main() -> None:
             if pool is not None:
                 pool_iters_left -= 1
 
-            b = collector.run(model, amp, gen)
+            b = collector.run(model, amp, gen, ema_model=ema if args.cf_frac > 0 and args.cf_weight > 0 else None)
             if pool is not None:
                 ug, us = collector.last_unif_stats
                 pg, ps = collector.last_pfsp_stats
@@ -1568,8 +1901,8 @@ def main() -> None:
                 pool.update_entry(pfsp_entry, pg, ps)
             t_act = time.time() - t0
 
-            # GAE advantages & value targets (gamma = 1, standard GAE critic)
-            adv_v, tgt_v = targets(b, collector.boot, args.lambda_adv, args.lambda_value, probs_key="probs")
+            # GAE advantages & value targets (gamma = 1, cleanly truncated at mid-game T=3 random bursts)
+            adv_v, tgt_v = targets_v9(b, collector.boot, args.lambda_adv, args.lambda_value, probs_key="probs")
             eg_mask = b["eg_ok"] & b["valid"] & (~b["in_mc_rand"])
             eg_count = int(eg_mask.sum())
             if eg_count > 0:
@@ -1666,8 +1999,11 @@ def main() -> None:
             f_mc_w = _sel(mc_w)
             f_cons_tgt = _sel(cons_tgt)
             f_cons_ok = _sel(cons_ok)
+            f_cf_val = _sel(b["cf_val"])
+            f_cf_ok = _sel(b["cf_ok"])
             f_opp = _sel(b["oppact"])
             mc_post_cnt = int((train_mask & b["mc_post"]).sum())
+            cf_cnt = int(f_cf_ok.sum())
             cons_cov = float(f_cons_ok.float().mean())
 
             if collector.collect_priv:
@@ -1709,7 +2045,7 @@ def main() -> None:
             t_pol_w = torch.tensor(0.0 if warm else 1.0, dtype=torch.float32, device=device)
             t_ref_kl = torch.tensor(args.mmd_kl if (mmd_model is not None and not warm) else 0.0, dtype=torch.float32, device=device)
             t_bel_mix = torch.tensor(0.0, dtype=torch.float32, device=device)
-            keys = ("loss", "vce", "mc", "cons", "entl", "clip", "kl", "ent", "hnorm", "ref_kl", "opp", "kt", "bel", "skipped")
+            keys = ("loss", "vce", "mc", "mc_std", "cons", "cf", "entl", "clip", "kl", "ent", "hnorm", "ref_kl", "opp", "kt", "bel", "skipped")
             sums = {k: zero for k in keys}
             ran_steps = 0
             early_stopped = False
@@ -1740,18 +2076,20 @@ def main() -> None:
                         else:
                             ref_lp = mb_lp.float()
                         (
-                            loss_p, vce_p, mc_p, cons_p, entl_p, clp_p, kl_p,
+                            loss_p, vce_p, mc_p, mcs_p, cons_p, cf_p, entl_p, clp_p, kl_p,
                             ent_p, hn_p, ref_p, opp_p, kt_p, bel_p,
                         ) = step_fn(
                             model, mb_ids, mb_fl, mb_leg, f_frc[ix], f_act[ix], mb_lp, mb_lp, f_temp[ix],
                             f_adv[ix], f_tgt_v[ix], f_keep[ix],
                             f_mc_tgt[ix], f_mc_w[ix],
                             f_cons_tgt[ix], f_cons_ok[ix],
+                            f_cf_val[ix], f_cf_ok[ix],
                             f_opp[ix], f_pid[ix], f_pfl[ix], ref_lp,
                             f_ko[ix], f_kom[ix], f_kp[ix], f_kpm[ix], f_km[ix], f_kok[ix],
                             amp, args.clip, args.kl_behavior,
                             args.entropy_floor, args.entropy_floor_w,
-                            t_pol_w, args.value_weight, args.mc_weight, args.cons_weight,
+                            t_pol_w, args.value_weight, args.mc_weight, args.mc_boot_prob,
+                            args.cons_weight, args.cf_weight,
                             args.oppact_weight, args.katago_weight, args.belief_weight,
                             t_ref_kl, t_bel_mix, False,
                         )
@@ -1759,7 +2097,9 @@ def main() -> None:
                         step_loss = step_loss + loss_p.detach() / parts
                         st["vce"] = st["vce"] + vce_p / parts
                         st["mc"] = st["mc"] + mc_p / parts
+                        st["mc_std"] = st["mc_std"] + mcs_p / parts
                         st["cons"] = st["cons"] + cons_p / parts
+                        st["cf"] = st["cf"] + cf_p / parts
                         st["entl"] = st["entl"] + entl_p / parts
                         st["clip"] = st["clip"] + clp_p / parts
                         st["kl"] = st["kl"] + kl_p / parts
@@ -1856,10 +2196,10 @@ def main() -> None:
             cd_tag = "[CD]" if in_cooldown else ""
             mult_note = f"x{lr_mult_used:.2f}" if abs(state["lr_mult"] - lr_mult_used) < 1e-6 else f"x{lr_mult_used:.2f}->{state['lr_mult']:.2f}"
             gpu_note = gpu.report([(t0, t0 + t_act, "act"), (t1, t1 + t_tr, "tr")])
-            log(out, f"iter {it}{cd_tag} dec {n_dec:,} (kept {int(f_keep.sum()):,}, mc_post {mc_post_cnt:,}, x{adv_scale:.3f}) "
+            log(out, f"iter {it}{cd_tag} dec {n_dec:,} (kept {int(f_keep.sum()):,}, mc_post {mc_post_cnt:,}, cf {cf_cnt:,}, x{adv_scale:.3f}) "
                      f"games {games_it:,} ({gps:,.0f} g/s, {dps:,.0f} dec/s) | "
-                     f"vce {sums['vce'] / steps:.4f} mc {sums['mc'] / steps:.4f}({100*mc_exact_frac:.0f}%ex) "
-                     f"cons {sums['cons'] / steps:.4f}({100*cons_cov:.0f}%) | "
+                     f"vce {sums['vce'] / steps:.4f} mc {sums['mc'] / steps:.4f}({100*mc_exact_frac:.0f}%ex,sd={sums['mc_std'] / steps:.3f}) "
+                     f"cons {sums['cons'] / steps:.4f}({100*cons_cov:.0f}%) cf {sums['cf'] / steps:.4f} | "
                      f"H {sums['ent'] / steps:.3f} Hn {sums['hnorm'] / steps:.3f} LH {sums['entl'] / steps:.4f} "
                      f"clip {sums['clip'] / steps:.3f} KL {kl_step:.4f}/{kl_iter:.4f} | "
                      f"opp {sums['opp'] / steps:.4f} kt {sums['kt'] / steps:.4f} bel {sums['bel'] / steps:.4f} | "

@@ -112,11 +112,15 @@ POOL_SIZE=${POOL_SIZE:-32}; POOL_EVERY=${POOL_EVERY:-50}; POOL_SWITCH_EVERY=${PO
 ENTROPY_FLOOR=${ENTROPY_FLOOR:-0.25}; ENTROPY_FLOOR_W=${ENTROPY_FLOOR_W:-0.5}
 # 4) Opponent dropout
 OPP_DROPOUT_FRAC=${OPP_DROPOUT_FRAC:-0.20}; OPP_LOGIT_NOISE=${OPP_LOGIT_NOISE:-0.75}
-# 5) Aux MC search critic
-MC_RAND_FRAC=${MC_RAND_FRAC:-0.20}; MC_RAND_MIN=${MC_RAND_MIN:-4}; MC_RAND_MAX=${MC_RAND_MAX:-10}
+# 5) Aux MC search critic (random T=3 burst at random turns throughout the game + K-head ensemble)
+MC_RAND_FRAC=${MC_RAND_FRAC:-0.20}
+MC_RAND_START_MIN=${MC_RAND_START_MIN:-0}; MC_RAND_START_MAX=${MC_RAND_START_MAX:-25}
+MC_RAND_MIN=${MC_RAND_MIN:-4}; MC_RAND_MAX=${MC_RAND_MAX:-10}
 MC_RAND_TEMP=${MC_RAND_TEMP:-3.0}; MC_WEIGHT=${MC_WEIGHT:-1.0}; MC_POST_WEIGHT=${MC_POST_WEIGHT:-2.0}
-# 6) Multistep EMA value consistency
+MC_HEADS=${MC_HEADS:-4}; MC_BOOT_PROB=${MC_BOOT_PROB:-0.75}
+# 6) Multistep EMA value consistency + cheap 1-ply counterfactual Nash consistency
 CONS_WEIGHT=${CONS_WEIGHT:-0.5}; CONS_KS=${CONS_KS:-1,2,4}
+CF_FRAC=${CF_FRAC:-0.015}; CF_MAX_PER_STEP=${CF_MAX_PER_STEP:-32}; CF_K=${CF_K:-4}; CF_WEIGHT=${CF_WEIGHT:-0.5}
 # 7) Persistent opponent policy-head parameter noise
 OPP_PARAM_NOISE=${OPP_PARAM_NOISE:-0.15}
 
@@ -305,7 +309,7 @@ CD_ARGS=()
 
 say "Stage 1: starting/resuming train_v9.py -> $RL_DIR"
 say "  T=[$TEMP_MIN,$TEMP_MAX] league=${UNIF_FRAC}/${PFSP_FRAC}/SP ent_floor=${ENTROPY_FLOOR}(w=${ENTROPY_FLOOR_W}) opp_drop=${OPP_DROPOUT_FRAC}(sig=${OPP_LOGIT_NOISE})"
-say "  mc_rand=${MC_RAND_FRAC}(${MC_RAND_MIN}-${MC_RAND_MAX}t@T=${MC_RAND_TEMP},w=${MC_WEIGHT}) cons(k=${CONS_KS},w=${CONS_WEIGHT}) param_noise=${OPP_PARAM_NOISE}"
+say "  mc_rand=${MC_RAND_FRAC}(start=${MC_RAND_START_MIN}-${MC_RAND_START_MAX},len=${MC_RAND_MIN}-${MC_RAND_MAX}t@T=${MC_RAND_TEMP},heads=${MC_HEADS},w=${MC_WEIGHT}) cons(k=${CONS_KS},w=${CONS_WEIGHT}) cf1p(f=${CF_FRAC},w=${CF_WEIGHT}) param_noise=${OPP_PARAM_NOISE}"
 
 "$PYTHON" selfplay/py/train_v9.py "$RL_DIR" \
   ${INIT_ARGS[@]+"${INIT_ARGS[@]}"} \
@@ -320,9 +324,11 @@ say "  mc_rand=${MC_RAND_FRAC}(${MC_RAND_MIN}-${MC_RAND_MAX}t@T=${MC_RAND_TEMP},
   --pool-size "$POOL_SIZE" --pool-every "$POOL_EVERY" --pool-switch-every "$POOL_SWITCH_EVERY" \
   --entropy-floor "$ENTROPY_FLOOR" --entropy-floor-w "$ENTROPY_FLOOR_W" \
   --opp-dropout-frac "$OPP_DROPOUT_FRAC" --opp-logit-noise "$OPP_LOGIT_NOISE" \
-  --mc-rand-frac "$MC_RAND_FRAC" --mc-rand-min "$MC_RAND_MIN" --mc-rand-max "$MC_RAND_MAX" \
-  --mc-rand-temp "$MC_RAND_TEMP" --mc-weight "$MC_WEIGHT" --mc-post-weight "$MC_POST_WEIGHT" \
+  --mc-rand-frac "$MC_RAND_FRAC" --mc-rand-start-min "$MC_RAND_START_MIN" --mc-rand-start-max "$MC_RAND_START_MAX" \
+  --mc-rand-min "$MC_RAND_MIN" --mc-rand-max "$MC_RAND_MAX" \
+  --mc-rand-temp "$MC_RAND_TEMP" --mc-weight "$MC_WEIGHT" --mc-heads "$MC_HEADS" --mc-boot-prob "$MC_BOOT_PROB" --mc-post-weight "$MC_POST_WEIGHT" \
   --cons-weight "$CONS_WEIGHT" --cons-ks "$CONS_KS" \
+  --cf-frac "$CF_FRAC" --cf-max-per-step "$CF_MAX_PER_STEP" --cf-k "$CF_K" --cf-weight "$CF_WEIGHT" \
   --opp-param-noise "$OPP_PARAM_NOISE" \
   --scenario-frac "$SCENARIO_FRAC" --eg-rescore "$EG_RESCORE" --ovo-per-step "$OVO_PER_STEP" \
   --optimizer "$OPT" --muon-lr-ratio "$MUON_LR_RATIO" \
