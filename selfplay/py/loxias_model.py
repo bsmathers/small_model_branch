@@ -54,6 +54,7 @@ class LoxiasConfig:
     softcap: float = 0.0        # (v6.5: policy logit softcap c * tanh(x / c) before legal masking; 0 = off)
     policy_experts: int = 0     # (v8.5 MoLE: >1 replaces single linear policy head with K-expert Mixture of Logistic Experts)
     policy_hidden: int = 0      # (v8.5: >0 adds global-conditioned 2-layer residual MLP per action + 2-layer gate)
+    mc_value_head: bool = False  # (v9: separate auxiliary Monte Carlo search critic head)
 
     @property
     def n_oppact(self) -> int:
@@ -193,6 +194,14 @@ class LoxiasModel(nn.Module):
             vw = cfg.value_hidden
         self.value_head = nn.Sequential(*vlayers, nn.Linear(vw, 3))
         self.value_trunk_scale = 1.0
+        if cfg.mc_value_head:
+            mclayers, mcw = [nn.LayerNorm(d)], d
+            for _ in range(cfg.value_layers):
+                mclayers += [nn.Linear(mcw, cfg.value_hidden), nn.GELU()]
+                mcw = cfg.value_hidden
+            self.mc_value_head = nn.Sequential(*mclayers, nn.Linear(mcw, 3))
+        else:
+            self.mc_value_head = None
 
         # Auxiliary heads (Loxias opponent-action head + KataGo end-state heads + optional belief heads)
         if cfg.oppact_head:
@@ -220,10 +229,28 @@ class LoxiasModel(nn.Module):
         switch_toks: torch.Tensor,
         legal: torch.Tensor,
         return_gate: bool = False,
+        policy_noise: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ):
-        """Compute policy logits [B, 9] from final trunk tokens (global [B,d], 4 moves [B,4,d], 5 switches [B,5,d])."""
-        move_logits = self.move_head(move_toks)       # [B, 4, K_out]
-        switch_logits = self.switch_head(switch_toks) # [B, 5, K_out]
+        """Compute policy logits [B, 9] from final trunk tokens (global [B,d], 4 moves [B,4,d], 5 switches [B,5,d]).
+        Optional `policy_noise = (dW_move [B,K,d], db_move [B,K], dW_switch [B,K,d], db_switch [B,K])` applies
+        exact per-example weight perturbations to the move_head/switch_head linear projections (v9 item 7)."""
+        if policy_noise is not None:
+            dW_mv, db_mv, dW_sw, db_sw = policy_noise
+            mv_h = self.move_head[0](move_toks)
+            sw_h = self.switch_head[0](switch_toks)
+            move_logits = (
+                self.move_head[1](mv_h)
+                + torch.einsum("bmd,bkd->bmk", mv_h, dW_mv.to(mv_h.dtype))
+                + db_mv.to(mv_h.dtype).unsqueeze(1)
+            )
+            switch_logits = (
+                self.switch_head[1](sw_h)
+                + torch.einsum("bsd,bkd->bsk", sw_h, dW_sw.to(sw_h.dtype))
+                + db_sw.to(sw_h.dtype).unsqueeze(1)
+            )
+        else:
+            move_logits = self.move_head(move_toks)       # [B, 4, K_out]
+            switch_logits = self.switch_head(switch_toks) # [B, 5, K_out]
         if self.move_mlp is not None:
             g_mv = g_tok.unsqueeze(1).expand(-1, 4, -1)
             g_sw = g_tok.unsqueeze(1).expand(-1, 5, -1)
@@ -252,6 +279,14 @@ class LoxiasModel(nn.Module):
             return logits, None
         return logits
 
+    def mc_value_from_global(self, g_tok: torch.Tensor) -> torch.Tensor:
+        """Compute auxiliary Monte Carlo search critic logits [B, 3] from final global token [B, d]."""
+        assert self.mc_value_head is not None, "mc_value_head is disabled in LoxiasConfig"
+        vx = g_tok
+        if self.value_trunk_scale != 1.0:
+            vx = vx * self.value_trunk_scale + vx.detach() * (1.0 - self.value_trunk_scale)
+        return self.mc_value_head(vx).float()
+
     def forward(
         self,
         ids: torch.Tensor,
@@ -262,6 +297,7 @@ class LoxiasModel(nn.Module):
         belief_true: tuple[torch.Tensor, torch.Tensor] | None = None,
         belief_mix: torch.Tensor | float = 0.0,
         policy_only: bool = False,
+        policy_noise: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ):
         """Stateless forward on a flat batch [B, ...] -> (policy logits [B, 9], value logits [B, 3][, tokens [B, 18, d]])."""
         i, f = split_ids(ids), split_floats(floats)
@@ -380,7 +416,7 @@ class LoxiasModel(nn.Module):
                 x = block(x, attn_bias)
         x = self.final_norm(x)
 
-        logits = self.policy_logits_from_tokens(x[:, 0], x[:, 2:6], x[:, 7:12], legal)
+        logits = self.policy_logits_from_tokens(x[:, 0], x[:, 2:6], x[:, 7:12], legal, policy_noise=policy_noise)
         if policy_only and not features and not return_belief:
             return logits, None
 

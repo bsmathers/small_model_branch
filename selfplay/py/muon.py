@@ -69,8 +69,8 @@ def _is_muon_param(name: str, p: torch.Tensor) -> bool:
         return False
     if name.startswith(("move_mlp.", "switch_mlp.", "policy_gate.")) and p.shape[0] <= 16:
         return False
-    # Final linear layer of value_head / cumulant / critic
-    if name.startswith("value_head.") and name.endswith(".weight"):
+    # Final linear layer of value_head / mc_value_head / cumulant / critic
+    if name.startswith(("value_head.", "mc_value_head.")) and name.endswith(".weight"):
         # e.g. value_head.{1,3,5}.weight are hidden, last Linear (3 x width) is final output
         if p.shape[0] <= 16:
             return False

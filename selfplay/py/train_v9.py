@@ -1,0 +1,1889 @@
+"""v9 PPO Trainer: Diversity-Preserving, Search-Ready Stateless Muon PPO on libpkrl.
+
+Implements the 7-part v9 training recipe on top of the Ataraxos-style stateless LoxiasModel PPO loop:
+  1. PPO Core + Random Game Temperature:
+     - Terminal win/loss/tie rewards (gamma = 1), standard GAE critic.
+     - Per-game random temperature T_g ~ Uniform(0.7, 1.8) applied consistently to sampling and the
+       temperature-matched PPO ratio so ratio = 1 at step 0 while preventing opponent-temperature overfitting.
+  2. League Matchmaking (40 / 40 / 20):
+     - 40% uniform historical opponents (pool slot 1)
+     - 40% exploitability-prioritized (PFSP) opponents (pool slot 2)
+     - 20% latest self-play
+     All three slices run simultaneously every iteration with static lane row indices for torch.compile.
+  3. Normalized Entropy Floor:
+     - Minibatch-average normalized entropy hinge excluding forced decisions (~forced & n_legal > 1):
+         L_H = lambda * max(0, 0.25 - E_s[ H(pi_s) / log(|A_s|) ])
+  4. Opponent Dropout:
+     - In 20% of games, add per-decision Gaussian noise N(0, sigma^2) to the opponent's policy logits.
+  5. Auxiliary Monte Carlo Search Critic:
+     - Separate `mc_value_head` on LoxiasModel trained with pure Monte Carlo terminal returns (lam = 1,
+       with stop-grad EMA boundary bootstrap only for unfinished chunk tails to avoid survival-length bias).
+     - In 20% of games, both sides play at temperature 3.0 for 4..10 turns, then resume ordinary play;
+       the T=3 random prefix turns are excluded from training while the post-random continuation turns
+       train both the MC value head and the PPO policy head.
+  6. Multistep EMA Value Consistency:
+     - Maintains an EMA target critic and adds on ordinary continuation segments:
+         L_cons = E_{t,k}[ (V_theta(s_t) - sg[V_EMA(s_{t+k})])^2 ],  k ~ Uniform({1, 2, 4})
+       using exact terminal outcomes whenever the game ends within k steps (zero cross-episode bleed).
+  7. Persistent Opponent Policy-Head Parameter Noise:
+     - At the start of each game, perturbs the opponent's policy-head linear weights (move_head, switch_head)
+       with small persistent per-game Gaussian noise via vectorized einsum on GPU.
+
+Usage:
+    python selfplay/py/train_v9.py OUT_DIR [--init PATH] [options]
+"""
+from __future__ import annotations
+
+import argparse
+import faulthandler
+import json
+import math
+import os
+import signal
+import sys
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import evaluate as evalmod  # noqa: E402
+from cpus import available_cpus  # noqa: E402
+from distill_v65 import parse_team_mix  # noqa: E402
+from loxias_model import (  # noqa: E402
+    LoxiasConfig,
+    LoxiasModel,
+    belief_loss_from_logits,
+    belief_targets,
+    upgrade_policy_state_dict_to_mole,
+    zero_init_policy_mlp_residual,
+)
+from model import count_parameters, katago_step_loss, katago_targets, trim_events  # noqa: E402
+from muon import MuonAdamW, set_optimizer_lr, split_muon_param_groups  # noqa: E402
+from train_selfplay import (  # noqa: E402
+    NEG,
+    GpuMonitor,
+    cap_and_filter,
+    load_optimizer,
+    log,
+    make_envs,
+    oppact_classes,
+    targets,
+)
+from train_v5 import V5OpponentPool  # noqa: E402
+from train_v65 import _LaneWorker, lr_schedule_v65  # noqa: E402
+
+
+# --------------------------------------------------------------------------- #
+# Compiled / Eager Inference Helpers
+# --------------------------------------------------------------------------- #
+
+def _act_forward(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor, amp: bool):
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        return model(ids, floats.bfloat16() if amp else floats, legal)
+
+
+def _act_policy_only(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor, amp: bool):
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        return model(ids, floats.bfloat16() if amp else floats, legal, policy_only=True)
+
+
+def _act_policy_noisy(
+    model: LoxiasModel,
+    ids: torch.Tensor,
+    floats: torch.Tensor,
+    legal: torch.Tensor,
+    dW_mv: torch.Tensor,
+    db_mv: torch.Tensor,
+    dW_sw: torch.Tensor,
+    db_sw: torch.Tensor,
+    amp: bool,
+):
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        return model(
+            ids,
+            floats.bfloat16() if amp else floats,
+            legal,
+            policy_only=True,
+            policy_noise=(dW_mv, db_mv, dW_sw, db_sw),
+        )
+
+
+def _ref_logp_forward(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor, amp: bool) -> torch.Tensor:
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        rl, _ = model(ids, floats.bfloat16() if amp else floats.float(), legal, policy_only=True)
+    return torch.log_softmax(rl.float().masked_fill(legal == 0, NEG), -1).clamp_min(NEG)
+
+
+def _ema_values_forward(
+    ema_model: LoxiasModel,
+    ids: torch.Tensor,
+    floats: torch.Tensor,
+    legal: torch.Tensor,
+    amp: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (val_scalar [B] in [-1, 1], mc_probs [B, 3]) from EMA critic."""
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        fl_in = floats.bfloat16() if amp else floats.float()
+        if ema_model.mc_value_head is not None:
+            _, val_logits, x = ema_model(ids, fl_in, legal, features=True)
+            mc_logits = ema_model.mc_value_from_global(x[:, 0])
+        else:
+            _, val_logits = ema_model(ids, fl_in, legal, features=False)
+            mc_logits = val_logits
+    v_probs = torch.softmax(val_logits.float(), -1)
+    v_scalar = v_probs[:, 0] - v_probs[:, 1]
+    mc_probs = torch.softmax(mc_logits.float(), -1)
+    return v_scalar, mc_probs
+
+
+# --------------------------------------------------------------------------- #
+# Item 2: League Opponent Pool (Uniform Historical + PFSP Exploitability)
+# --------------------------------------------------------------------------- #
+
+class LeagueOpponentPool(V5OpponentPool):
+    """Historical + external opponent pool supporting BOTH uniform and exploitability-prioritized (PFSP) sampling."""
+
+    def _load_entry_into(self, entry: dict, target_model: LoxiasModel):
+        """Load `entry` into `target_model` if compatible LoxiasModel, else return external player."""
+        if entry.get("external"):
+            pl = entry["player"]
+            mdl = getattr(pl, "model", None)
+            if mdl is not None and type(mdl) is type(target_model) and mdl.cfg == target_model.cfg:
+                with torch.no_grad():
+                    torch._foreach_copy_(list(target_model.parameters()), list(mdl.parameters()))
+                return None
+            return pl
+        p = entry["path"]
+        sd = self._cache.get(p)
+        if sd is None:
+            sd = torch.load(p, map_location="cpu", weights_only=True)
+            self._cache[p] = sd
+        target_model.load_state_dict(sd, strict=False)
+        return None
+
+    def sample_uniform(self, target_model: LoxiasModel):
+        """Sample uniformly across all historical snapshots and external anchors."""
+        all_entries = self.entries + self.externals
+        assert all_entries, "LeagueOpponentPool is empty"
+        idx = int(torch.randint(0, len(all_entries), (1,), generator=self.gen).item())
+        e = all_entries[idx]
+        ext_player = self._load_entry_into(e, target_model)
+        return e, ext_player
+
+    def sample_pfsp(self, target_model: LoxiasModel, power: float = 2.0, eps: float = 0.05):
+        """Sample prioritized by exploitability: weight = (1 - learner_wr)^power + eps."""
+        all_entries = self.entries + self.externals
+        assert all_entries, "LeagueOpponentPool is empty"
+        weights = torch.tensor([(max(0.0, 1.0 - float(e["wr"])) ** power) + eps for e in all_entries], dtype=torch.float64)
+        idx = int(torch.multinomial(weights / weights.sum(), 1, generator=self.gen).item())
+        e = all_entries[idx]
+        ext_player = self._load_entry_into(e, target_model)
+        return e, ext_player
+
+
+# --------------------------------------------------------------------------- #
+# Items 5 & 6: Pure MC Return Targets & Multistep EMA Value Consistency Targets
+# --------------------------------------------------------------------------- #
+
+@torch.no_grad()
+def compute_mc_targets(
+    b: dict,
+    boot: dict,
+    boot_mc_probs: torch.Tensor,
+    mc_only_post: bool = False,
+    mc_post_weight: float = 2.0,
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """Pure Monte Carlo (lam=1) terminal win/loss/tie targets [T, R, 3] and per-decision weights [T, R].
+
+    - Whenever an episode finishes inside the rollout chunk, every decision in that episode receives the
+      EXACT terminal outcome one-hot [win, loss, tie].
+    - For games still running at the chunk boundary t=T, bootstraps from `boot_mc_probs` (stop-grad EMA
+      mc_value_head) to avoid short-game survival bias.
+    - Never crosses `ended` or `first` boundaries, and excludes `in_mc_rand` (T=3 random prefix) turns.
+    Returns (mc_tgt [T, R, 3], mc_weight [T, R], exact_terminal_frac).
+    """
+    T, R = b["valid"].shape
+    dev = b["valid"].device
+    rows_ar = torch.arange(R, device=dev)
+    player_is_p1 = (rows_ar & 1) == 0
+    game = rows_ar // 2
+    opp = rows_ar ^ 1
+
+    ended_all = b["ended"][:, game]
+    o_all = b["outcome"][:, game]
+    mine_all = torch.where(player_is_p1[None, :], o_all, -o_all)
+    onehot_all = torch.stack([(mine_all == 1), (mine_all == -1), (mine_all == 0)], dim=-1).float()
+
+    has = boot["valid"] & ~boot["first"]
+    bp = boot_mc_probs.float()
+    opp_has = boot.get("raw_valid", boot["valid"])[opp] & ~boot["first"][opp]
+    use_opp = ~has & opp_has
+    bp_eff = torch.where(use_opp[:, None], bp[opp][:, [1, 0, 2]], bp)
+    has_eff = has | use_opp
+
+    cur_tgt = bp_eff.clone()
+    cur_ok = has_eff.clone()
+    cur_exact = torch.zeros(R, dtype=torch.bool, device=dev)
+
+    mc_tgt = torch.zeros(T, R, 3, dtype=torch.float32, device=dev)
+    mc_w = torch.zeros(T, R, dtype=torch.float32, device=dev)
+    exact_cnt = 0.0
+    total_cnt = 0.0
+
+    in_rand_all = b["in_mc_rand"]
+    mc_post_all = b["mc_post"]
+    first_all = b["first"]
+
+    for t in range(T - 1, -1, -1):
+        ended = ended_all[t]
+        ended_2d = ended[:, None]
+        cur_tgt = torch.where(ended_2d, onehot_all[t], cur_tgt)
+        cur_ok = torch.where(ended, torch.ones_like(cur_ok), cur_ok)
+        cur_exact = torch.where(ended, torch.ones_like(cur_exact), cur_exact)
+
+        valid = b["valid"][t]
+        elig = valid & (~in_rand_all[t]) & cur_ok
+        if mc_only_post:
+            elig = elig & mc_post_all[t]
+
+        w_t = torch.where(mc_post_all[t], torch.full((R,), float(mc_post_weight), device=dev), torch.ones(R, device=dev))
+        w_t = torch.where(elig, w_t, torch.zeros_like(w_t))
+        mc_tgt[t] = torch.where(elig[:, None], cur_tgt, torch.zeros_like(cur_tgt))
+        mc_w[t] = w_t
+
+        if bool(elig.any()):
+            total_cnt += float(elig.sum())
+            exact_cnt += float((elig & cur_exact).sum())
+
+        # Zero cross-episode leakage across `first` boundaries
+        fst = first_all[t]
+        cur_ok = torch.where(fst, torch.zeros_like(cur_ok), cur_ok)
+        cur_exact = torch.where(fst, torch.zeros_like(cur_exact), cur_exact)
+
+    return mc_tgt, mc_w, (exact_cnt / max(total_cnt, 1.0))
+
+
+@torch.no_grad()
+def compute_consistency_targets(
+    v_ema: torch.Tensor,
+    v_ema_boot: torch.Tensor,
+    b: dict,
+    boot: dict,
+    generator: torch.Generator | None = None,
+    ks: tuple[int, ...] = (1, 2, 4),
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Multistep EMA value consistency targets on ordinary continuation segments (Item 6).
+
+    For each ordinary learner decision s_t, samples k uniformly from `ks` (default {1, 2, 4}) and sets:
+        y_t = terminal outcome mine_f ∈ {-1, 0, +1}   if the episode terminates within k decision steps
+        y_t = sg[V_EMA(s_{t+k})]                      otherwise (if s_{t+k} is in the same ordinary segment)
+    Strictly respects episode boundaries (`ended`, `first`) and breaks continuation across `in_mc_rand` (T=3) turns.
+    Returns (cons_tgt [T, R] float32, cons_ok [T, R] bool).
+    """
+    T, R = b["valid"].shape
+    dev = b["valid"].device
+    max_k = max(ks)
+    k_slots = torch.tensor([k - 1 for k in ks], dtype=torch.long, device=dev)  # 0-based queue offsets
+
+    rows_ar = torch.arange(R, device=dev)
+    player_is_p1 = (rows_ar & 1) == 0
+    game = rows_ar // 2
+    opp = rows_ar ^ 1
+
+    ended_all = b["ended"][:, game]
+    o_all = b["outcome"][:, game]
+    mine_f_all = torch.where(player_is_p1[None, :], o_all, -o_all).float()
+
+    # Future decision queue: slot j holds target (j + 1) decision steps ahead
+    fut_v = torch.zeros(max_k, R, dtype=torch.float32, device=dev)
+    fut_ok = torch.zeros(max_k, R, dtype=torch.bool, device=dev)
+
+    has = boot["valid"] & ~boot["first"]
+    vb = v_ema_boot.float()
+    opp_has = boot.get("raw_valid", boot["valid"])[opp] & ~boot["first"][opp]
+    use_opp = ~has & opp_has
+    vb_eff = torch.where(use_opp, -vb[opp], vb)
+    has_eff = has | use_opp
+    fut_v[0] = torch.where(has_eff, vb_eff, torch.zeros_like(vb_eff))
+    fut_ok[0] = has_eff
+
+    # Pre-sample k index per (t, r) uniformly from len(ks)
+    k_choice = torch.randint(0, len(ks), (T, R), device=dev, generator=generator)
+    q_choice = k_slots[k_choice]  # [T, R] in [0, max_k - 1]
+
+    cons_tgt = torch.zeros(T, R, dtype=torch.float32, device=dev)
+    cons_ok = torch.zeros(T, R, dtype=torch.bool, device=dev)
+
+    in_rand_all = b["in_mc_rand"]
+    first_all = b["first"]
+    valid_all = b["valid"]
+
+    for t in range(T - 1, -1, -1):
+        ended = ended_all[t]
+        if bool(ended.any()):
+            end_m = ended[None, :]
+            fut_v = torch.where(end_m, mine_f_all[t][None, :].expand(max_k, R), fut_v)
+            fut_ok = torch.where(end_m, torch.ones_like(fut_ok), fut_ok)
+
+        val_t = valid_all[t]
+        rand_t = in_rand_all[t]
+        ord_t = val_t & (~rand_t)
+
+        qi = q_choice[t]  # [R]
+        picked_v = fut_v[qi, rows_ar]
+        picked_ok = fut_ok[qi, rows_ar]
+        ok_t = ord_t & picked_ok
+        cons_tgt[t] = torch.where(ok_t, picked_v, torch.zeros_like(picked_v))
+        cons_ok[t] = ok_t
+
+        # Advance queue backward in time:
+        # 1) On ordinary valid decisions, push V_EMA(s_t) into slot 0 and shift older slots up by 1
+        if max_k > 1:
+            shifted_v = torch.cat([v_ema[t].float().unsqueeze(0), fut_v[:-1]], dim=0)
+            shifted_ok = torch.cat([torch.ones((1, R), dtype=torch.bool, device=dev), fut_ok[:-1]], dim=0)
+        else:
+            shifted_v = v_ema[t].float().unsqueeze(0)
+            shifted_ok = torch.ones((1, R), dtype=torch.bool, device=dev)
+        fut_v = torch.where(ord_t[None, :], shifted_v, fut_v)
+        fut_ok = torch.where(ord_t[None, :], shifted_ok, fut_ok)
+
+        # 2) Break continuation across T=3 random turns and across `first` episode starts
+        brk = rand_t | first_all[t]
+        if bool(brk.any()):
+            fut_ok = torch.where(brk[None, :], torch.zeros_like(fut_ok), fut_ok)
+
+    return cons_tgt, cons_ok
+
+
+# --------------------------------------------------------------------------- #
+# CollectorV9: League 40/40/20 + Random Temp + Opp Dropout + MC T=3 + Param Noise
+# --------------------------------------------------------------------------- #
+
+class CollectorV9:
+    """High-throughput stateless libpkrl collector implementing v9 Items 1, 2, 4, 5, and 7."""
+
+    def __init__(
+        self,
+        envs,
+        device: torch.device,
+        turns: int,
+        cfg: LoxiasConfig,
+        *,
+        act_fn=None,
+        act_pol_fn=None,
+        act_pol_noisy_fn=None,
+        collect_priv: bool = True,
+        unif_frac: float = 0.40,
+        pfsp_frac: float = 0.40,
+        temp_min: float = 0.7,
+        temp_max: float = 1.8,
+        opp_dropout_frac: float = 0.20,
+        opp_logit_noise: float = 0.75,
+        mc_rand_frac: float = 0.20,
+        mc_rand_min: int = 4,
+        mc_rand_max: int = 10,
+        mc_rand_temp: float = 3.0,
+        opp_param_noise: float = 0.15,
+        eg_rescore: int = 10000,
+        ovo_per_step: int = 32,
+        seed: int = 0,
+    ):
+        self.envs = list(envs)
+        self.device = device
+        self.turns = int(turns)
+        self.cfg = cfg
+        self.n_moves, self.n_species = cfg.n_moves, cfg.n_species
+        self.act_fn = act_fn or _act_forward
+        self.act_pol_fn = act_pol_fn or (act_fn if act_fn is not None else _act_policy_only)
+        self.act_pol_noisy_fn = act_pol_noisy_fn or _act_policy_noisy
+        self.collect_priv = collect_priv
+
+        assert unif_frac >= 0.0 and pfsp_frac >= 0.0 and (unif_frac + pfsp_frac) <= 1.0 + 1e-6
+        self.unif_frac = float(unif_frac)
+        self.pfsp_frac = float(pfsp_frac)
+        self.temp_min = float(temp_min)
+        self.temp_max = float(temp_max)
+        self.opp_dropout_frac = float(opp_dropout_frac)
+        self.opp_logit_noise = float(opp_logit_noise)
+        self.mc_rand_frac = float(mc_rand_frac)
+        self.mc_rand_min = int(mc_rand_min)
+        self.mc_rand_max = int(mc_rand_max)
+        self.mc_rand_temp = float(mc_rand_temp)
+        self.opp_param_noise = float(opp_param_noise)
+
+        self.eg_rescore = int(eg_rescore)
+        self.ovo_per_lane = max(1, int(ovo_per_step) // max(len(self.envs), 1)) if (eg_rescore > 0 and ovo_per_step > 0) else 0
+
+        e0 = self.envs[0]
+        self.rows = [(sum(e.rows for e in self.envs[:i]), sum(e.rows for e in self.envs[:i + 1])) for i in range(len(self.envs))]
+        self.gm = [(r0 // 2, r1 // 2) for r0, r1 in self.rows]
+        R, G = self.rows[-1][1], self.rows[-1][1] // 2
+        self.R, self.G = R, G
+        self.obs = [e.reset() for e in self.envs]
+        self._workers = [_LaneWorker(e) for e in self.envs]
+        self._lane_skip = [False] * len(self.envs)
+        self.has_recurrent_pool = False
+
+        # Pool slot models & optional recurrent players (slot 1 = uniform, slot 2 = PFSP)
+        self.pool_model_unif: LoxiasModel | None = None
+        self.pool_player_unif = None
+        self.pool_h_unif: torch.Tensor | None = None
+        self.pool_model_pfsp: LoxiasModel | None = None
+        self.pool_player_pfsp = None
+        self.pool_h_pfsp: torch.Tensor | None = None
+
+        # Static per-game league mode: 0 = latest self-play (20%), 1 = uniform historical (40%), 2 = PFSP (40%)
+        self.game_mode_cpu = torch.zeros(G, dtype=torch.int8)
+        self.opp_side_cpu = torch.zeros(R, dtype=torch.bool)
+        self.unif_side_cpu = torch.zeros(R, dtype=torch.bool)
+        self.pfsp_side_cpu = torch.zeros(R, dtype=torch.bool)
+        self.sp_opp_side_cpu = torch.zeros(R, dtype=torch.bool)
+        for (r0, r1), (g0, g1) in zip(self.rows, self.gm):
+            ng = g1 - g0
+            n_unif = round(ng * self.unif_frac)
+            n_pfsp = round(ng * self.pfsp_frac)
+            if n_unif + n_pfsp > ng:
+                n_pfsp = ng - n_unif
+            n_sp = ng - n_unif - n_pfsp
+            for lg in range(ng):
+                g = g0 + lg
+                opp_p = lg % 2  # alternate P1/P2 across games so learner plays both sides 50/50
+                opp_r = r0 + 2 * lg + opp_p
+                self.opp_side_cpu[opp_r] = True
+                if lg < n_sp:
+                    self.game_mode_cpu[g] = 0
+                    self.sp_opp_side_cpu[opp_r] = True
+                elif lg < n_sp + n_unif:
+                    self.game_mode_cpu[g] = 1
+                    self.unif_side_cpu[opp_r] = True
+                else:
+                    self.game_mode_cpu[g] = 2
+                    self.pfsp_side_cpu[opp_r] = True
+
+        self.opp_side = self.opp_side_cpu.to(device)
+        self.unif_side = self.unif_side_cpu.to(device)
+        self.pfsp_side = self.pfsp_side_cpu.to(device)
+        self.sp_opp_side = self.sp_opp_side_cpu.to(device)
+        self.unif_game_cpu = self.game_mode_cpu == 1
+        self.pfsp_game_cpu = self.game_mode_cpu == 2
+        self.sp_game_cpu = self.game_mode_cpu == 0
+
+        # Static per-lane row indices for zero-recompilation torch.compile
+        self._learner_idx: list[torch.Tensor] = []
+        self._sp_opp_idx: list[torch.Tensor] = []
+        self._unif_idx: list[torch.Tensor] = []
+        self._pfsp_idx: list[torch.Tensor] = []
+        for r0, r1 in self.rows:
+            opp_l = self.opp_side[r0:r1]
+            sp_opp_l = self.sp_opp_side[r0:r1]
+            unif_l = self.unif_side[r0:r1]
+            pfsp_l = self.pfsp_side[r0:r1]
+            if self.opp_param_noise > 0.0:
+                # Learner rows = all clean non-opponent rows; sp_opp rows run with persistent param noise
+                self._learner_idx.append(torch.nonzero(~opp_l, as_tuple=False).squeeze(1))
+                self._sp_opp_idx.append(torch.nonzero(sp_opp_l, as_tuple=False).squeeze(1))
+            else:
+                # Without param noise, self-play opponent rows share the clean learner forward
+                self._learner_idx.append(torch.nonzero(~(unif_l | pfsp_l), as_tuple=False).squeeze(1))
+                self._sp_opp_idx.append(torch.empty(0, dtype=torch.long, device=device))
+            self._unif_idx.append(torch.nonzero(unif_l, as_tuple=False).squeeze(1))
+            self._pfsp_idx.append(torch.nonzero(pfsp_l, as_tuple=False).squeeze(1))
+
+        # Per-game persistent state (CPU for zero-sync reset checks + GPU mirrors)
+        self._cpu_gen = torch.Generator().manual_seed(seed * 131 + 17)
+        self.game_temp_cpu = torch.ones(G, dtype=torch.float32)
+        self.opp_drop_cpu = torch.zeros(G, dtype=torch.bool)
+        self.mc_has_rand_cpu = torch.zeros(G, dtype=torch.bool)
+        self.mc_rand_until_cpu = torch.full((G,), -1, dtype=torch.int32)
+        self._game_inited_cpu = torch.zeros(G, dtype=torch.bool)
+
+        self.game_temp = torch.ones(G, dtype=torch.float32, device=device)
+        self.opp_drop = torch.zeros(G, dtype=torch.bool, device=device)
+
+        # Item 7: Persistent per-game opponent policy-head weight perturbations [G, k_out, d]
+        k_out = int(cfg.policy_experts) if int(cfg.policy_experts) > 1 else 1
+        self._k_out = k_out
+        if self.opp_param_noise > 0.0:
+            self.dW_move = torch.zeros(G, k_out, cfg.d, dtype=torch.float32, device=device)
+            self.db_move = torch.zeros(G, k_out, dtype=torch.float32, device=device)
+            self.dW_switch = torch.zeros(G, k_out, cfg.d, dtype=torch.float32, device=device)
+            self.db_switch = torch.zeros(G, k_out, dtype=torch.float32, device=device)
+        else:
+            self.dW_move = self.db_move = self.dW_switch = self.db_switch = None
+
+        self.bad_rows = torch.zeros((), dtype=torch.long, device=device)
+        self.last_unif_stats = (0, 0.0)
+        self.last_pfsp_stats = (0, 0.0)
+        self.boot = None
+
+        self._ended = torch.zeros(self.turns, G, dtype=torch.bool)
+        self._outcome = torch.zeros(self.turns, G, dtype=torch.int8)
+        self._eg_val = torch.zeros(self.turns, R, dtype=torch.float32)
+        self._eg_ok = torch.zeros(self.turns, R, dtype=torch.bool)
+
+        self.buf = {
+            "ids": torch.zeros(self.turns, R, e0.IDS, dtype=torch.int16, device=device),
+            "floats": torch.zeros(self.turns, R, e0.FLOATS, dtype=torch.float16, device=device),
+            "legal": torch.zeros(self.turns, R, e0.SLOTS, dtype=torch.uint8, device=device),
+            "valid": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+            "raw_valid": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+            "forced": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+            "first": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+            "action": torch.zeros(self.turns, R, dtype=torch.long, device=device),
+            "logp": torch.zeros(self.turns, R, e0.SLOTS, dtype=torch.float16, device=device),
+            "temp": torch.ones(self.turns, R, dtype=torch.float16, device=device),
+            "probs": torch.zeros(self.turns, R, 3, dtype=torch.float16, device=device),
+            "oppact": torch.zeros(self.turns, R, dtype=torch.int16, device=device),
+            "in_mc_rand": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+            "mc_post": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+            "ended": torch.zeros(self.turns, G, dtype=torch.bool, device=device),
+            "outcome": torch.zeros(self.turns, G, dtype=torch.int8, device=device),
+            "eg_val": torch.zeros(self.turns, R, dtype=torch.float32, device=device),
+            "eg_ok": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+        }
+        if self.collect_priv:
+            self.buf["priv_ids"] = torch.zeros(self.turns, R, e0.PRIV_IDS, dtype=torch.int16, device=device)
+            self.buf["priv_floats"] = torch.zeros(self.turns, R, e0.PRIV_FLOATS, dtype=torch.float16, device=device)
+
+    def set_pool_models(self, unif_model: LoxiasModel | None, pfsp_model: LoxiasModel | None) -> None:
+        self.pool_model_unif = unif_model
+        self.pool_model_pfsp = pfsp_model
+
+    def set_pool_player(self, slot: str, player) -> None:
+        assert slot in ("unif", "pfsp")
+        attr_p = f"pool_player_{slot}"
+        attr_h = f"pool_h_{slot}"
+        prev = getattr(self, attr_p)
+        switched = player is not prev
+        setattr(self, attr_p, player)
+        if player is not None:
+            h = getattr(self, attr_h)
+            if h is None or h.shape != (self.R, player.d):
+                setattr(self, attr_h, torch.zeros(self.R, player.d, device=self.device))
+            elif switched:
+                h.zero_()
+
+    def stats(self) -> dict:
+        keys = ("decisions", "games", "p1_wins", "ties", "cut_off", "invalid_actions", "engine_errors")
+        ss = [e.stats() for e in self.envs]
+        return {k: sum(s[k] for s in ss) for k in keys}
+
+    def close(self) -> None:
+        for w in self._workers:
+            w.close()
+        for e in self.envs:
+            e.close()
+
+    def _prepare_obs(self, raw: dict):
+        if self.device.type == "cpu":
+            ids = raw["ids"].clone()
+            floats = raw["floats"].clone()
+            legal_u8 = raw["legal"].clone()
+            valid = raw["valid"].bool().clone()
+            forced = raw["forced"].bool().clone()
+            first = raw["first"].bool().clone() & valid
+        else:
+            ids = raw["ids"].to(self.device, non_blocking=True)
+            floats = raw["floats"].to(self.device, non_blocking=True)
+            legal_u8 = raw["legal"].to(self.device, non_blocking=True)
+            valid = raw["valid"].to(self.device, non_blocking=True).bool()
+            forced = raw["forced"].to(self.device, non_blocking=True).bool()
+            first = raw["first"].to(self.device, non_blocking=True).bool() & valid
+        legal = legal_u8.clone()
+        legal[~valid, 0] = 1
+        return ids, floats, legal_u8, legal, valid, forced, first
+
+    def _reset_games_lane(
+        self,
+        g0: int,
+        g1: int,
+        raw_i: dict,
+        w_mv_std: float,
+        w_sw_std: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reset per-game state (temp, opp_drop, MC random prefix, persistent param noise) for games starting now.
+        Runs on CPU metadata with ZERO GPU sync and returns (in_mc_rand_g [G_lane], mc_post_g [G_lane]) on device."""
+        raw_fst = raw_i["first"].bool()
+        raw_val = raw_i["valid"].bool()
+        fst_v = raw_fst & raw_val
+        first_g = fst_v[0::2] | fst_v[1::2]
+        uninit_g = ~self._game_inited_cpu[g0:g1]
+        reset_g = first_g | uninit_g
+        cur_turn = raw_i["turn"].to(torch.int32)
+
+        if bool(reset_g.any()):
+            loc_idx = torch.nonzero(reset_g, as_tuple=False).squeeze(1)
+            k = int(loc_idx.numel())
+            glob_idx = loc_idx + g0
+
+            # Item 1: Per-game random temperature Uniform(temp_min, temp_max)
+            if self.temp_max > self.temp_min:
+                t_new = self.temp_min + (self.temp_max - self.temp_min) * torch.rand(k, generator=self._cpu_gen)
+            else:
+                t_new = torch.full((k,), self.temp_min, dtype=torch.float32)
+            self.game_temp_cpu[glob_idx] = t_new
+
+            # Item 4: Opponent dropout game mask (20%)
+            if self.opp_dropout_frac > 0.0:
+                d_new = torch.rand(k, generator=self._cpu_gen) < self.opp_dropout_frac
+            else:
+                d_new = torch.zeros(k, dtype=torch.bool)
+            self.opp_drop_cpu[glob_idx] = d_new
+
+            # Item 5: MC random T=3 prefix (20% of games, 4..10 turns inclusive)
+            if self.mc_rand_frac > 0.0 and self.mc_rand_max >= self.mc_rand_min > 0:
+                mc_flag = torch.rand(k, generator=self._cpu_gen) < self.mc_rand_frac
+                mc_len = torch.randint(self.mc_rand_min, self.mc_rand_max + 1, (k,), generator=self._cpu_gen, dtype=torch.int32)
+                mc_until = torch.where(mc_flag, cur_turn[loc_idx] + mc_len, torch.full((k,), -1, dtype=torch.int32))
+            else:
+                mc_flag = torch.zeros(k, dtype=torch.bool)
+                mc_until = torch.full((k,), -1, dtype=torch.int32)
+            self.mc_has_rand_cpu[glob_idx] = mc_flag
+            self.mc_rand_until_cpu[glob_idx] = mc_until
+            self._game_inited_cpu[glob_idx] = True
+
+            # Sync tiny reset slices to device
+            g_dev = glob_idx.to(self.device, non_blocking=True)
+            self.game_temp[g_dev] = t_new.to(self.device, non_blocking=True)
+            self.opp_drop[g_dev] = d_new.to(self.device, non_blocking=True)
+
+            # Item 7: Persistent per-game opponent policy-head parameter noise
+            if self.opp_param_noise > 0.0:
+                sig_mv = self.opp_param_noise * w_mv_std
+                sig_sw = self.opp_param_noise * w_sw_std
+                sig_b = self.opp_param_noise * 0.25
+                dw_mv = torch.randn((k, self._k_out, self.cfg.d), generator=self._cpu_gen) * sig_mv
+                db_mv = torch.randn((k, self._k_out), generator=self._cpu_gen) * sig_b
+                dw_sw = torch.randn((k, self._k_out, self.cfg.d), generator=self._cpu_gen) * sig_sw
+                db_sw = torch.randn((k, self._k_out), generator=self._cpu_gen) * sig_b
+                self.dW_move[g_dev] = dw_mv.to(self.device, non_blocking=True)
+                self.db_move[g_dev] = db_mv.to(self.device, non_blocking=True)
+                self.dW_switch[g_dev] = dw_sw.to(self.device, non_blocking=True)
+                self.db_switch[g_dev] = db_sw.to(self.device, non_blocking=True)
+
+        has_rand = self.mc_has_rand_cpu[g0:g1]
+        until = self.mc_rand_until_cpu[g0:g1]
+        in_rand_g = has_rand & (cur_turn < until)
+        post_g = has_rand & (cur_turn >= until)
+        if self.device.type == "cpu":
+            return in_rand_g.clone(), post_g.clone()
+        return in_rand_g.to(self.device, non_blocking=True), post_g.to(self.device, non_blocking=True)
+
+    @torch.no_grad()
+    def _eval_opp_slot(
+        self,
+        slot_idx: torch.Tensor,
+        g0: int,
+        r0: int,
+        r1: int,
+        raw_i: dict,
+        ids: torch.Tensor,
+        floats: torch.Tensor,
+        legal: torch.Tensor,
+        legal_m: torch.Tensor,
+        first: torch.Tensor,
+        opp_model: LoxiasModel,
+        opp_player,
+        slot_side_cpu: torch.Tensor,
+        slot_side_dev: torch.Tensor,
+        pool_h: torch.Tensor | None,
+        amp: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run one opponent slot (uniform, PFSP, or noisy self-play) on its static lane rows."""
+        if opp_player is not None:
+            fs_cpu = slot_side_cpu[r0:r1]
+            fs = slot_side_dev[r0:r1]
+            reset_p = fs & first
+            pool_h[r0:r1] = torch.where(reset_p[:, None], torch.zeros_like(pool_h[r0:r1]), pool_h[r0:r1])
+            p_rows_cpu = torch.nonzero(fs_cpu & raw_i["valid"].bool()).reshape(-1)
+            if p_rows_cpu.numel() == 0:
+                return torch.empty(0, 9, dtype=torch.float32, device=self.device), torch.empty(0, dtype=torch.long, device=self.device)
+            p_rows = p_rows_cpu.to(self.device, non_blocking=True)
+            if self.device.type == "cpu":
+                ev_sub = raw_i["events"][p_rows_cpu].clone()
+                nev_sub = raw_i["n_events"][p_rows_cpu].clone()
+            else:
+                ev_sub = raw_i["events"][p_rows_cpu].to(self.device, non_blocking=True)
+                nev_sub = raw_i["n_events"][p_rows_cpu].to(self.device, non_blocking=True)
+            ev_sub, nev_sub = trim_events(ev_sub, nev_sub)
+            o_sub = {
+                "ids": ids[p_rows], "floats": floats[p_rows], "legal": legal[p_rows],
+                "events": ev_sub, "n_events": nev_sub,
+            }
+            local_idx = torch.arange(p_rows.numel(), device=self.device)
+            g_rows = p_rows + r0
+            pl_sub, hn_sub = opp_player(o_sub, local_idx, pool_h[g_rows], amp)
+            pool_h[g_rows] = hn_sub
+            pl_sub = pl_sub.float()
+            leg_sub = legal_m[p_rows]
+            bad_p = torch.isnan(pl_sub).any(-1) | ~torch.isfinite(pl_sub).any(-1)
+            pl_sub = torch.where(bad_p[:, None], torch.where(leg_sub, 0.0, float("-inf")), pl_sub)
+            return pl_sub, p_rows
+
+        # Stateless LoxiasModel opponent: apply persistent per-game policy-head noise if enabled
+        if self.opp_param_noise > 0.0:
+            g_idx = g0 + (slot_idx >> 1)
+            pl, _ = self.act_pol_noisy_fn(
+                opp_model,
+                ids[slot_idx],
+                floats[slot_idx],
+                legal[slot_idx],
+                self.dW_move[g_idx],
+                self.db_move[g_idx],
+                self.dW_switch[g_idx],
+                self.db_switch[g_idx],
+                amp,
+            )
+        else:
+            pl, _ = self.act_pol_fn(opp_model, ids[slot_idx], floats[slot_idx], legal[slot_idx], amp)
+        pl = pl.float()
+        p_leg_m = legal_m[slot_idx]
+        bad_p = torch.isnan(pl).any(-1) | ~torch.isfinite(pl).any(-1)
+        pl = torch.where(bad_p[:, None], torch.where(p_leg_m, 0.0, float("-inf")), pl)
+        return pl, slot_idx
+
+    def _process_finished(self, t_prev: int, i: int, res) -> None:
+        (r0, r1), (g0, g1) = self.rows[i], self.gm[i]
+        ended_i = self.obs[i]["ended"].bool()
+        outcome_i = self.obs[i]["outcome"]
+        self._ended[t_prev, g0:g1] = ended_i
+        self._outcome[t_prev, g0:g1] = outcome_i
+        if res is not None:
+            eg_rows, eg_vals = res
+            if eg_rows.numel() > 0:
+                self._eg_val[t_prev, r0 + eg_rows] = eg_vals
+                self._eg_ok[t_prev, r0 + eg_rows] = True
+
+    @torch.no_grad()
+    def run(self, model: LoxiasModel, amp: bool, generator: torch.Generator) -> dict:
+        model.eval()
+        b = self.buf
+        self._eg_ok.zero_()
+        self._eg_val.zero_()
+        pending = [False] * len(self.envs)
+
+        # Reference policy-head weight scale for Item 7 persistent parameter noise
+        min_std = 1.0 / math.sqrt(self.cfg.d)
+        w_mv_std = max(float(model.move_head[1].weight.detach().float().std()), min_std)
+        w_sw_std = max(float(model.switch_head[1].weight.detach().float().std()), min_std)
+
+        for t in range(self.turns):
+            for i, env in enumerate(self.envs):
+                (r0, r1), (g0, g1) = self.rows[i], self.gm[i]
+                if pending[i]:
+                    res = self._workers[i].wait()
+                    pending[i] = False
+                    self._process_finished(t - 1, i, res)
+
+                raw_i = self.obs[i]
+                R_lane = r1 - r0
+                in_rand_g, mc_post_g = self._reset_games_lane(g0, g1, raw_i, w_mv_std, w_sw_std)
+                ids, floats, legal_u8, legal, valid, forced, first = self._prepare_obs(raw_i)
+                legal_m = legal.bool()
+
+                if self.collect_priv:
+                    pid = raw_i["priv_ids"].clone() if self.device.type == "cpu" else raw_i["priv_ids"].to(self.device, non_blocking=True)
+                    pfl = raw_i["priv_floats"].clone() if self.device.type == "cpu" else raw_i["priv_floats"].to(self.device, non_blocking=True)
+
+                logits = torch.where(legal_m, 0.0, float("-inf"))
+                value = torch.zeros((R_lane, 3), dtype=torch.float32, device=self.device)
+
+                # 1) Clean learner rows (all 3 league modes)
+                l_idx = self._learner_idx[i]
+                if l_idx.numel() > 0:
+                    l_logits, l_value = self.act_fn(model, ids[l_idx], floats[l_idx], legal[l_idx], amp)
+                    l_logits, l_value = l_logits.float(), l_value.float()
+                    l_leg_m = legal_m[l_idx]
+                    l_bad = torch.isnan(l_logits).any(-1) | ~torch.isfinite(l_logits).any(-1) | ~torch.isfinite(l_value).all(-1)
+                    l_logits = torch.where(l_bad[:, None], torch.where(l_leg_m, 0.0, float("-inf")), l_logits)
+                    l_value = torch.where(l_bad[:, None], torch.zeros_like(l_value), l_value)
+                    self.bad_rows = self.bad_rows + (l_bad & valid[l_idx]).sum()
+                    logits.index_copy_(0, l_idx, l_logits)
+                    value.index_copy_(0, l_idx, l_value)
+
+                # 2) Self-play opponent rows with Item 7 persistent parameter noise (if enabled)
+                sp_idx = self._sp_opp_idx[i]
+                if sp_idx.numel() > 0:
+                    pl_sp, sp_rows = self._eval_opp_slot(
+                        sp_idx, g0, r0, r1, raw_i, ids, floats, legal, legal_m, first,
+                        model, None, self.sp_opp_side_cpu, self.sp_opp_side, None, amp,
+                    )
+                    if sp_rows is not None and sp_rows.numel() > 0:
+                        logits.index_copy_(0, sp_rows, pl_sp)
+
+                # 3) Uniform historical opponent slot (40%)
+                u_idx = self._unif_idx[i]
+                if u_idx.numel() > 0:
+                    u_mdl = self.pool_model_unif if self.pool_model_unif is not None else model
+                    pl_u, u_rows = self._eval_opp_slot(
+                        u_idx, g0, r0, r1, raw_i, ids, floats, legal, legal_m, first,
+                        u_mdl, self.pool_player_unif, self.unif_side_cpu, self.unif_side, self.pool_h_unif, amp,
+                    )
+                    if u_rows is not None and u_rows.numel() > 0:
+                        logits.index_copy_(0, u_rows, pl_u)
+
+                # 4) PFSP exploitability opponent slot (40%)
+                p_idx = self._pfsp_idx[i]
+                if p_idx.numel() > 0:
+                    p_mdl = self.pool_model_pfsp if self.pool_model_pfsp is not None else model
+                    pl_p, p_rows = self._eval_opp_slot(
+                        p_idx, g0, r0, r1, raw_i, ids, floats, legal, legal_m, first,
+                        p_mdl, self.pool_player_pfsp, self.pfsp_side_cpu, self.pfsp_side, self.pool_h_pfsp, amp,
+                    )
+                    if p_rows is not None and p_rows.numel() > 0:
+                        logits.index_copy_(0, p_rows, pl_p)
+
+                # Expand per-game flags to per-row [R_lane]
+                in_rand_r = in_rand_g.repeat_interleave(2)
+                mc_post_r = mc_post_g.repeat_interleave(2)
+                opp_side_l = self.opp_side[r0:r1]
+
+                # Item 4: Opponent logit dropout (20% of games, per-decision Gaussian noise on opponent logits)
+                opp_drop_r = self.opp_drop[g0:g1].repeat_interleave(2) & opp_side_l & (~in_rand_r)
+                if self.opp_logit_noise > 0.0 and self.opp_dropout_frac > 0.0:
+                    g_noise = torch.randn(logits.shape, device=self.device, generator=generator) * self.opp_logit_noise
+                    logits = torch.where(opp_drop_r[:, None] & legal_m, logits + g_noise, logits)
+
+                # Item 1 (T_g in [0.7, 1.8]) + Item 5 (T=3.0 during 4..10 turn MC random prefix for BOTH sides)
+                base_temp_r = self.game_temp[g0:g1].repeat_interleave(2)
+                eff_temp_r = torch.where(in_rand_r, torch.full_like(base_temp_r, self.mc_rand_temp), base_temp_r)
+                scaled_logits = (logits / eff_temp_r[:, None]).masked_fill(~legal_m, float("-inf"))
+                logp = torch.log_softmax(scaled_logits, -1)
+                action = torch.multinomial(logp.exp(), 1, generator=generator).squeeze(-1)
+                act_host = action.to(torch.uint8).cpu()
+
+                # Dynamic skip_events when no recurrent pool player needs events
+                stateless_u = (self.pool_player_unif is None) or bool(getattr(self.pool_player_unif, "stateless", False))
+                stateless_p = (self.pool_player_pfsp is None) or bool(getattr(self.pool_player_pfsp, "stateless", False))
+                want_skip = stateless_u and stateless_p and (not self.has_recurrent_pool or t + 1 < self.turns)
+                if want_skip != self._lane_skip[i]:
+                    env.set_skip_events(want_skip)
+                    self._lane_skip[i] = want_skip
+
+                pre_fn = (lambda e=env, m=self.ovo_per_lane, nb=self.eg_rescore: e.rescore_1v1(m, nb)) if self.ovo_per_lane > 0 else None
+                self._workers[i].submit(act_host, resign=None, pre=pre_fn)
+                pending[i] = True
+
+                opp_cls = oppact_classes(ids, valid, action, self.n_moves, self.n_species)
+                probs = torch.softmax(value, -1).half()
+
+                # Learner training validity mask:
+                # - Never train on pool opponent rows (unif or pfsp)
+                # - Never train on perturbed self-play opponent rows (param noise or logit dropout)
+                if self.opp_param_noise > 0.0:
+                    train_valid = valid & (~opp_side_l)
+                else:
+                    train_valid = valid & (~self.unif_side[r0:r1]) & (~self.pfsp_side[r0:r1]) & (~opp_drop_r)
+
+                b["oppact"][t, r0:r1] = opp_cls.to(torch.int16)
+                b["ids"][t, r0:r1] = ids
+                b["floats"][t, r0:r1] = floats.half()
+                b["legal"][t, r0:r1] = legal_u8
+                b["valid"][t, r0:r1] = train_valid
+                b["raw_valid"][t, r0:r1] = valid
+                b["forced"][t, r0:r1] = forced
+                b["first"][t, r0:r1] = first
+                b["action"][t, r0:r1] = action
+                b["logp"][t, r0:r1] = logp.clamp_min(NEG).half()
+                b["temp"][t, r0:r1] = eff_temp_r.half()
+                b["probs"][t, r0:r1] = probs
+                b["in_mc_rand"][t, r0:r1] = in_rand_r
+                b["mc_post"][t, r0:r1] = mc_post_r
+                if self.collect_priv:
+                    b["priv_ids"][t, r0:r1] = pid
+                    b["priv_floats"][t, r0:r1] = pfl.half()
+
+        for i in range(len(self.envs)):
+            if pending[i]:
+                res = self._workers[i].wait()
+                pending[i] = False
+                self._process_finished(self.turns - 1, i, res)
+
+        b["ended"].copy_(self._ended)
+        b["outcome"].copy_(self._outcome)
+        b["eg_val"].copy_(self._eg_val)
+        b["eg_ok"].copy_(self._eg_ok)
+
+        # Compute per-slot league winrates for uniform & PFSP pool updates
+        learner_p1 = ~self.opp_side_cpu[0::2]
+        out_f = self._outcome.float()
+        score = (torch.where(learner_p1[None, :], out_f, -out_f) + 1.0) / 2.0
+        ended_u = self._ended & self.unif_game_cpu[None, :]
+        ended_p = self._ended & self.pfsp_game_cpu[None, :]
+        self.last_unif_stats = (int(ended_u.sum()), float((score * ended_u).sum()))
+        self.last_pfsp_stats = (int(ended_p.sum()), float((score * ended_p).sum()))
+
+        # Bootstrap value & raw observations for running games (also needed for EMA consistency & MC head)
+        vs, fs_list, ps, b_ids, b_fl, b_leg = [], [], [], [], [], []
+        for i in range(len(self.envs)):
+            raw_i = self.obs[i]
+            ids, floats, _, legal, valid, _, first = self._prepare_obs(raw_i)
+            _, value = self.act_fn(model, ids, floats, legal, amp)
+            value = value.float()
+            value = torch.where(torch.isfinite(value).all(-1, keepdim=True), value, torch.zeros_like(value))
+            vs.append(valid)
+            fs_list.append(first)
+            ps.append(torch.softmax(value, -1))
+            b_ids.append(ids)
+            b_fl.append(floats.half())
+            b_leg.append(legal)
+        raw_valid = torch.cat(vs)
+        if self.opp_param_noise > 0.0:
+            boot_valid = raw_valid & (~self.opp_side)
+        else:
+            boot_valid = raw_valid & (~self.unif_side) & (~self.pfsp_side)
+        self.boot = {
+            "valid": boot_valid,
+            "raw_valid": raw_valid,
+            "first": torch.cat(fs_list),
+            "probs": torch.cat(ps),
+            "ids": torch.cat(b_ids),
+            "floats": torch.cat(b_fl),
+            "legal": torch.cat(b_leg),
+        }
+        return b
+
+
+# --------------------------------------------------------------------------- #
+# Compiled Flat Training Step (Items 1, 3, 5, 6 + Aux Heads)
+# --------------------------------------------------------------------------- #
+
+def flat_ppo_step_v9(
+    model: LoxiasModel,
+    ids, floats, legal_u8, forced, action, lp_old, lp_cur, temp,
+    adv, tgt_v, keep,
+    mc_tgt, mc_w,
+    cons_tgt, cons_ok,
+    oppact, priv_ids, priv_floats, ref_logp,
+    kt_own, kt_own_m, kt_opp, kt_opp_m, kt_margin, kt_ok,
+    amp: bool,
+    clip: float,
+    kl_coef: float,
+    ent_floor: float,
+    ent_floor_w: float,
+    policy_weight: torch.Tensor,
+    value_weight: float,
+    mc_weight: float,
+    cons_weight: float,
+    oppact_weight: float,
+    katago_weight: float,
+    belief_weight: float,
+    ref_kl_weight: torch.Tensor,
+    belief_mix: torch.Tensor,
+    use_bel_mix: bool = False,
+):
+    """Single compiled flat-batch v9 PPO step with zero Dynamo graph breaks.
+
+    Computes:
+      - Temperature-matched PPO surrogate (using per-decision `temp` from [0.7, 1.8])
+      - Normalized entropy floor hinge L_H = ent_floor_w * max(0, ent_floor - E[H(pi)/log|A|]) (excl. forced)
+      - Main GAE value head CE loss
+      - Multistep EMA consistency MSE loss on V_theta(s_t) vs sg[V_EMA(s_{t+k})] (or terminal)
+      - Separate MC search critic CE loss on mc_value_head
+      - Optional Loxias auxiliary heads (oppact, katago, belief/belin) & optional MMD KL
+    """
+    use_opp = oppact_weight > 0 and hasattr(model, "oppact")
+    use_kt = katago_weight > 0 and hasattr(model, "katago_own")
+    use_bel = belief_weight > 0 and hasattr(model, "belief_species")
+    use_mc = mc_weight > 0 and (model.mc_value_head is not None)
+    use_belin = model.cfg.belief_input
+    need_feat = use_opp or use_kt or use_bel or use_mc
+
+    bel_sp = bel_mv = bel_slot = None
+    if use_bel or (use_belin and use_bel_mix):
+        bel_sp, bel_mv, bel_slot = belief_targets(ids, priv_ids, priv_floats, model.cfg.n_species, model.cfg.n_moves)
+
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        fl_in = floats.bfloat16() if amp else floats.float()
+        if use_belin:
+            out = model(
+                ids, fl_in, legal_u8,
+                features=need_feat, return_belief=True,
+                belief_true=(bel_sp, bel_mv) if use_bel_mix else None,
+                belief_mix=belief_mix,
+            )
+        else:
+            out = model(ids, fl_in, legal_u8, features=need_feat)
+        opp_logits = bel_sp_logits = bel_mv_logits = mc_logits = None
+        kt_out = None
+        if need_feat:
+            x = out[2]
+            if use_mc:
+                mc_logits = model.mc_value_from_global(x[:, 0])
+            if use_opp:
+                opp_logits = model.oppact(x[:, 0])
+            if use_kt:
+                kt_out = katago_step_loss(model, x, {
+                    "kt_own": kt_own, "kt_own_m": kt_own_m,
+                    "kt_opp": kt_opp, "kt_opp_m": kt_opp_m,
+                    "kt_margin": kt_margin, "kt_ok": kt_ok,
+                })
+            if use_bel:
+                bel_sp_logits = model.belief_species(x[:, model.VAL_IDX])
+                bel_mv_logits = model.belief_moves(x[:, model.OPP_SLICE])
+
+    logits, value = out[0].float(), out[1].float()
+    legal = legal_u8 > 0
+    inv_t = (1.0 / temp.float().clamp_min(0.1))[:, None]
+
+    # Temperature-matched behavior policy for strictly on-policy PPO ratio (ratio = 1 at step 0)
+    beh_logp = torch.log_softmax((logits * inv_t).masked_fill(~legal, NEG), -1)
+    beh_p = beh_logp.exp().masked_fill(~legal, 0.0)
+    lp_a = beh_logp.gather(-1, action[:, None]).squeeze(-1)
+    lp_old_a = lp_old.float().gather(-1, action[:, None]).squeeze(-1)
+    adv_f = adv.float()
+    ratio = torch.exp((lp_a - lp_old_a).clamp(-20.0, 20.0))
+    surr = -torch.minimum(ratio * adv_f, ratio.clamp(1.0 - clip, 1.0 + clip) * adv_f)
+
+    sel = keep.float()
+    n_pol = sel.sum().clamp_min(1.0)
+    kl_b = (beh_p * (beh_logp - lp_cur.float())).masked_fill(~legal, 0.0).sum(-1)
+    pol_term = ((surr + kl_coef * kl_b) * sel).sum() / n_pol
+
+    # Canonical T=1.0 policy for Item 3 normalized entropy floor & optional MMD KL
+    logp_t1 = torch.log_softmax(logits.masked_fill(~legal, NEG), -1)
+    p_t1 = logp_t1.exp().masked_fill(~legal, 0.0)
+    ent_vec = -(p_t1 * logp_t1).masked_fill(~legal, 0.0).sum(-1)  # [B] in nats
+    n_legal_i = legal.sum(-1)
+    non_forced = (~forced) & (n_legal_i > 1)
+    nf_f = non_forced.float()
+    nf_cnt = nf_f.sum()
+    log_a = torch.log(n_legal_i.clamp_min(2).float())
+    h_norm_vec = ent_vec / log_a
+    # Zero-graph-break minibatch average over non-forced decisions
+    h_norm_mean = torch.where(
+        nf_cnt > 0.0,
+        (h_norm_vec * nf_f).sum() / nf_cnt.clamp_min(1.0),
+        torch.full_like(nf_cnt, ent_floor),
+    )
+    ent_loss = ent_floor_w * F.relu(ent_floor - h_norm_mean)
+
+    # Main GAE critic CE loss
+    val_loss = -(tgt_v.float() * torch.log_softmax(value, -1)).sum(-1).mean()
+
+    # Item 6: Multistep EMA value consistency loss
+    v_probs = torch.softmax(value, -1)
+    v_pred = v_probs[:, 0] - v_probs[:, 1]
+    c_m = cons_ok.float()
+    cons_loss = ((v_pred - cons_tgt.float()).pow(2) * c_m).sum() / c_m.sum().clamp_min(1.0)
+
+    # Item 5: Separate Monte Carlo search critic loss
+    mc_loss = torch.zeros((), device=ids.device)
+    if use_mc and mc_logits is not None:
+        mc_ce = -(mc_tgt.float() * torch.log_softmax(mc_logits.float(), -1)).sum(-1)
+        mw = mc_w.float()
+        mc_loss = (mc_ce * mw).sum() / mw.sum().clamp_min(1.0)
+
+    # Optional reference / MMD KL
+    kl_r = (p_t1 * (logp_t1 - ref_logp.float())).masked_fill(~legal, 0.0).sum(-1)
+    ref_kl_val = (kl_r * sel).sum() / n_pol
+
+    loss = (
+        policy_weight * (pol_term + ent_loss + ref_kl_weight * ref_kl_val)
+        + value_weight * val_loss
+        + cons_weight * cons_loss
+        + mc_weight * mc_loss
+    )
+
+    opp_val = torch.zeros((), device=ids.device)
+    kt_val = torch.zeros((), device=ids.device)
+    bel_val = torch.zeros((), device=ids.device)
+    if need_feat:
+        mid_belief = out[3] if use_belin else None
+        if use_opp and opp_logits is not None:
+            none_cls = model.cfg.n_oppact - 1
+            lab = oppact.long()
+            ok = (lab < none_cls).float()
+            ce = F.cross_entropy(opp_logits.float(), lab, reduction="none")
+            opp_val = (ce * ok).sum() / ok.sum().clamp_min(1.0)
+            loss = loss + oppact_weight * opp_val
+        if use_kt and kt_out is not None:
+            ks, kn = kt_out
+            kt_val = ks / kn.clamp_min(1.0)
+            loss = loss + katago_weight * kt_val
+        if use_bel and bel_sp_logits is not None:
+            fin_bel = belief_loss_from_logits(bel_sp_logits.float(), bel_mv_logits.float(), bel_sp, bel_mv, bel_slot)
+            if mid_belief is not None:
+                mid_bel = belief_loss_from_logits(mid_belief[0], mid_belief[1], bel_sp, bel_mv, bel_slot)
+                bel_val = 0.5 * mid_bel + 0.5 * fin_bel
+            else:
+                bel_val = fin_bel
+            loss = loss + belief_weight * bel_val
+
+    clip_frac = (((ratio.detach() - 1.0).abs() > clip).float() * sel).sum() / n_pol
+    kl_step = (kl_b.detach() * sel).sum() / n_pol
+    ent_nats = torch.where(
+        nf_cnt > 0.0,
+        (ent_vec.detach() * nf_f).sum() / nf_cnt.clamp_min(1.0),
+        ent_vec.detach().mean(),
+    )
+    return (
+        loss,
+        val_loss.detach(),
+        mc_loss.detach(),
+        cons_loss.detach(),
+        ent_loss.detach(),
+        clip_frac,
+        kl_step,
+        ent_nats,
+        h_norm_mean.detach(),
+        ref_kl_val.detach(),
+        opp_val.detach(),
+        kt_val.detach(),
+        bel_val.detach(),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Main Training Loop
+# --------------------------------------------------------------------------- #
+
+def main() -> None:
+    faulthandler.enable()
+    if hasattr(signal, "SIGUSR1"):
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("out")
+    root = Path(__file__).resolve().parents[2]
+    ap.add_argument("--init", default=None, help="optional initial LoxiasModel checkpoint")
+    ap.add_argument("--tables", default=str(root / "selfplay" / "data" / "tables"))
+    ap.add_argument("--teams-a", default=str(root / "selfplay" / "teams" / "superpool" / "gen1ou"))
+    ap.add_argument("--teams-b", default=str(root / "selfplay" / "data" / "teams" / "hl_05_26" / "gen1ou"))
+    ap.add_argument("--teams-c", default=str(root / "selfplay" / "teams" / "strong_teams2" / "gen1ou"))
+    ap.add_argument("--shares", default="1,1,1", help="team pool sampling weights (default 1,1,1)")
+
+    # Collector & batching
+    ap.add_argument("--games", type=int, default=4096)
+    ap.add_argument("--turns", type=int, default=32)
+    ap.add_argument("--batch-size", type=int, default=4096)
+    ap.add_argument("--accum", type=int, default=4)
+    ap.add_argument("--epochs", type=int, default=1)
+    ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--lanes", type=int, default=2)
+    ap.add_argument("--iterations", type=int, default=1_000_000)
+
+    # Architecture
+    ap.add_argument("--width", type=int, default=320)
+    ap.add_argument("--layers", type=int, default=8)
+    ap.add_argument("--ff", type=int, default=896)
+    ap.add_argument("--emb", type=int, default=32)
+    ap.add_argument("--no-pair-bias", action="store_true")
+    ap.add_argument("--no-last-token", action="store_true")
+    ap.add_argument("--no-qk-norm", action="store_true")
+    ap.add_argument("--no-belief-input", action="store_true")
+    ap.add_argument("--belief-layer", type=int, default=3)
+    ap.add_argument("--softcap", type=float, default=30.0)
+    ap.add_argument("--policy-experts", type=int, default=0)
+    ap.add_argument("--policy-hidden", type=int, default=0)
+    ap.add_argument("--policy-lr-mult", type=float, default=1.0)
+
+    # Item 1: Random game temperature
+    ap.add_argument("--temp-min", type=float, default=0.7, help="min per-game sampling temperature")
+    ap.add_argument("--temp-max", type=float, default=1.8, help="max per-game sampling temperature")
+
+    # Item 2: League matchmaking (40% uniform / 40% PFSP / 20% latest self-play)
+    ap.add_argument("--unif-frac", type=float, default=0.40, help="fraction of games vs uniform historical opponent")
+    ap.add_argument("--pfsp-frac", type=float, default=0.40, help="fraction of games vs exploitability-prioritized (PFSP) opponent")
+    ap.add_argument("--pfsp-power", type=float, default=2.0, help="PFSP exploitability exponent on (1 - wr)")
+    ap.add_argument("--pool-size", type=int, default=32, help="max historical snapshots retained")
+    ap.add_argument("--pool-every", type=int, default=50, help="iterations between adding EMA snapshot to league")
+    ap.add_argument("--pool-switch-every", type=int, default=2, help="iterations before resampling league opponents")
+    ap.add_argument("--pool-anchor", action="append", default=[], help="optional fixed league anchor name=spec")
+
+    # Item 3: Normalized entropy floor
+    ap.add_argument("--entropy-floor", type=float, default=0.25, help="normalized entropy floor H(pi)/log|A|")
+    ap.add_argument("--entropy-floor-w", type=float, default=0.5, help="hinge weight lambda for entropy floor")
+
+    # Item 4: Opponent dropout (Gaussian logit noise)
+    ap.add_argument("--opp-dropout-frac", type=float, default=0.20, help="fraction of games with opponent logit dropout")
+    ap.add_argument("--opp-logit-noise", type=float, default=0.75, help="std of Gaussian noise added to opponent logits")
+
+    # Item 5: Auxiliary Monte Carlo search critic + T=3 random prefix
+    ap.add_argument("--mc-rand-frac", type=float, default=0.20, help="fraction of games starting with T=3 random turns")
+    ap.add_argument("--mc-rand-min", type=int, default=4, help="min turns of T=3 random play")
+    ap.add_argument("--mc-rand-max", type=int, default=10, help="max turns of T=3 random play (inclusive)")
+    ap.add_argument("--mc-rand-temp", type=float, default=3.0, help="temperature during random prefix turns")
+    ap.add_argument("--mc-weight", type=float, default=1.0, help="loss weight for auxiliary MC search critic head")
+    ap.add_argument("--mc-post-weight", type=float, default=2.0, help="relative weight on post-random continuation states")
+    ap.add_argument("--mc-only-post", action="store_true", help="train MC head exclusively on post-random states")
+
+    # Item 6: Multistep EMA value consistency
+    ap.add_argument("--cons-weight", type=float, default=0.5, help="loss weight for multistep EMA consistency loss")
+    ap.add_argument("--cons-ks", default="1,2,4", help="comma-separated consistency step horizons k")
+
+    # Item 7: Persistent per-game opponent policy-head parameter noise
+    ap.add_argument("--opp-param-noise", type=float, default=0.15, help="relative std of per-game opponent policy-head weight noise")
+
+    # Scenarios & optional exact 1v1 rescoring
+    ap.add_argument("--scenario-frac", type=float, default=0.10)
+    ap.add_argument("--eg-rescore", type=int, default=10000)
+    ap.add_argument("--ovo-per-step", type=int, default=32)
+
+    # Optimization & PPO hyperparameters
+    ap.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
+    ap.add_argument("--muon-lr-ratio", type=float, default=0.5)
+    ap.add_argument("--muon-momentum", type=float, default=0.95)
+    ap.add_argument("--fused-adam", choices=("auto", "on", "off"), default="auto")
+    ap.add_argument("--weight-decay", type=float, default=1e-4)
+    ap.add_argument("--lr-schedule", choices=("wsd", "cosine", "ataraxos"), default="wsd")
+    ap.add_argument("--lr-max", type=float, default=3.5e-5)
+    ap.add_argument("--lr-min", type=float, default=3e-6)
+    ap.add_argument("--lr-warmup-iters", type=int, default=50)
+    ap.add_argument("--lr-total-decisions", type=float, default=10e9)
+    ap.add_argument("--cooldown-from", type=int, default=0)
+    ap.add_argument("--cooldown-iters", type=int, default=400)
+    ap.add_argument("--cooldown-shape", choices=("sqrt", "cosine"), default="sqrt")
+    ap.add_argument("--cooldown-save-every", type=int, default=50)
+    ap.add_argument("--stop-after-cooldown", action="store_true")
+    ap.add_argument("--lr-scale", type=float, default=1.0)
+    ap.add_argument("--lr-mult-max", type=float, default=1.0)
+    ap.add_argument("--target-kl", type=float, default=0.012)
+    ap.add_argument("--kl-early-stop", type=float, default=2.0)
+
+    ap.add_argument("--lambda-adv", type=float, default=0.5)
+    ap.add_argument("--lambda-value", type=float, default=0.8)
+    ap.add_argument("--clip", type=float, default=0.2)
+    ap.add_argument("--grad-clip", type=float, default=0.35)
+    ap.add_argument("--kl-behavior", type=float, default=0.05)
+    ap.add_argument("--value-weight", type=float, default=2.0)
+    ap.add_argument("--value-trunk-scale", type=float, default=0.5)
+    ap.add_argument("--value-warmup", type=int, default=5)
+    ap.add_argument("--oppact-weight", type=float, default=0.10)
+    ap.add_argument("--katago-weight", type=float, default=0.12)
+    ap.add_argument("--belief-weight", type=float, default=0.08)
+    ap.add_argument("--mmd-kl", type=float, default=0.0, help="optional extra slow-EMA MMD KL weight (default 0 = off)")
+    ap.add_argument("--mmd-ema", type=float, default=0.9999)
+    ap.add_argument("--filter-quantile", type=float, default=0.25)
+    ap.add_argument("--filter-min", type=float, default=0.01)
+    ap.add_argument("--adv-cap-quantile", type=float, default=0.95)
+    ap.add_argument("--adv-norm", action="store_true", default=True)
+    ap.add_argument("--adv-z-clip", type=float, default=4.0)
+    ap.add_argument("--adv-target-rms", type=float, default=0.15)
+
+    # EMA, eval, infra
+    ap.add_argument("--ema", type=float, default=0.999)
+    ap.add_argument("--ema-extra", default="0.9995")
+    ap.add_argument("--eval-opponent", action="append", default=[])
+    ap.add_argument("--eval-every", type=int, default=200)
+    ap.add_argument("--eval-games", type=int, default=2000)
+    ap.add_argument("--eval-seed", type=int, default=12345)
+    ap.add_argument("--save-every", type=int, default=100)
+    ap.add_argument("--compile", choices=("auto", "on", "off"), default="auto")
+    ap.add_argument("--max-turns", type=int, default=1000)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    args = ap.parse_args()
+
+    cons_ks = tuple(sorted({int(x.strip()) for x in args.cons_ks.split(",") if x.strip()}))
+    assert cons_ks and all(k >= 1 for k in cons_ks), f"invalid --cons-ks {args.cons_ks}"
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    device = torch.device(args.device)
+    amp = device.type == "cuda"
+    torch.manual_seed(args.seed)
+    threads = args.threads or available_cpus()
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    team_dirs, team_shares = parse_team_mix(args.teams_a, args.teams_b, args.teams_c, args.shares)
+
+    latest = out / "latest.pt"
+    ck = torch.load(latest, map_location=device, weights_only=False) if latest.exists() else None
+    init_ck = torch.load(os.path.expanduser(args.init), map_location="cpu", weights_only=False) if (args.init and ck is None) else None
+    if ck is not None:
+        cfg = LoxiasConfig(**ck["cfg"])
+    elif init_ck is not None:
+        want_belin = init_ck["cfg"].get("belief_input", False) or (not args.no_belief_input)
+        want_softcap = init_ck["cfg"].get("softcap", 0.0) or args.softcap
+        want_experts = args.policy_experts if args.policy_experts > 1 else int(init_ck["cfg"].get("policy_experts", 0))
+        want_p_hid = args.policy_hidden if args.policy_hidden > 0 else int(init_ck["cfg"].get("policy_hidden", 0))
+        cfg = LoxiasConfig(**{
+            **init_ck["cfg"],
+            "oppact_head": init_ck["cfg"].get("oppact_head", False) or args.oppact_weight > 0,
+            "katago_heads": init_ck["cfg"].get("katago_heads", False) or args.katago_weight > 0,
+            "belief_heads": init_ck["cfg"].get("belief_heads", False) or args.belief_weight > 0 or want_belin,
+            "belief_input": want_belin,
+            "belief_layer": init_ck["cfg"].get("belief_layer", args.belief_layer),
+            "softcap": want_softcap,
+            "policy_experts": want_experts,
+            "policy_hidden": want_p_hid,
+            "mc_value_head": True,
+        })
+    else:
+        use_belin = not args.no_belief_input
+        cfg = LoxiasConfig(
+            d=args.width, layers=args.layers, ff=args.ff, emb=args.emb,
+            pair_bias=not args.no_pair_bias,
+            oppact_head=args.oppact_weight > 0,
+            katago_heads=args.katago_weight > 0,
+            belief_heads=(args.belief_weight > 0) or use_belin,
+            last_token=not args.no_last_token,
+            qk_norm=not args.no_qk_norm,
+            belief_input=use_belin,
+            belief_layer=args.belief_layer,
+            softcap=args.softcap,
+            policy_experts=args.policy_experts if args.policy_experts > 1 else 0,
+            policy_hidden=args.policy_hidden if args.policy_hidden > 0 else 0,
+            mc_value_head=True,
+        )
+
+    model = LoxiasModel(cfg).to(device)
+    model.value_trunk_scale = args.value_trunk_scale
+    if init_ck is not None:
+        init_sd = init_ck.get("ema") or init_ck["model"]
+        src_exp = int(init_ck["cfg"].get("policy_experts", 0))
+        src_phid = int(init_ck["cfg"].get("policy_hidden", 0))
+        if cfg.policy_experts > 1 and src_exp <= 1:
+            init_sd = upgrade_policy_state_dict_to_mole(init_sd, cfg.policy_experts, seed=args.seed)
+        missing, unexpected = model.load_state_dict(init_sd, strict=False)
+        if cfg.policy_hidden > 0 and src_phid == 0:
+            zero_init_policy_mlp_residual(model)
+        # Warm-start mc_value_head from value_head when upgrading a pre-v9 checkpoint
+        if model.mc_value_head is not None and any(k.startswith("mc_value_head.") for k in missing):
+            model.mc_value_head.load_state_dict(model.value_head.state_dict())
+        if missing or unexpected:
+            log(out, f"loaded --init {args.init} (new keys: {len(missing)}, ignored: {len(unexpected)})")
+
+    ema = LoxiasModel(cfg).to(device).eval().requires_grad_(False)
+    ema.load_state_dict(model.state_dict())
+    ema_decays = sorted({float(x) for x in args.ema_extra.split(",") if x.strip()} | ({args.mmd_ema} if args.mmd_kl > 0 else set()))
+    ema_extra = {}
+    for d_ in ema_decays:
+        m_ = LoxiasModel(cfg).to(device).eval().requires_grad_(False)
+        m_.load_state_dict(model.state_dict())
+        ema_extra[d_] = m_
+
+    fused = (args.optimizer != "muon") and (args.fused_adam == "on" or (args.fused_adam == "auto" and device.type == "cuda"))
+    if args.optimizer == "muon":
+        opt = MuonAdamW(split_muon_param_groups(
+            model, lr=1e-4, weight_decay=args.weight_decay,
+            muon_lr_ratio=args.muon_lr_ratio, muon_momentum=args.muon_momentum,
+            policy_lr_mult=args.policy_lr_mult,
+        ))
+        opt_params = [p for g in opt.param_groups for p in g["params"]]
+    else:
+        decay_p = [p for p in model.parameters() if p.ndim >= 2]
+        nodecay_p = [p for p in model.parameters() if p.ndim < 2]
+        opt = torch.optim.AdamW([
+            {"params": decay_p, "weight_decay": args.weight_decay},
+            {"params": nodecay_p, "weight_decay": 0.0},
+        ], lr=1e-4, fused=fused)
+        opt_params = decay_p + nodecay_p
+    found_inf = torch.zeros((), device=device)
+    if fused:
+        opt.found_inf = found_inf
+
+    state = {
+        "iteration": 0, "seen": 0, "games": 0,
+        "lr_mult": 1.0, "ema_extra_steps": 0, "eg_rescored_total": 0,
+    }
+    if ck is not None:
+        model.load_state_dict(ck["model"], strict=False)
+        ema.load_state_dict(ck["ema"], strict=False)
+        for d_, m_ in ema_extra.items():
+            if str(d_) in ck.get("ema_extra", {}):
+                m_.load_state_dict(ck["ema_extra"][str(d_)], strict=False)
+        opt_loaded = load_optimizer(opt, ck["opt"], opt_params)
+        state = ck["state"]
+        for k_, v_ in (("games", 0), ("ema_extra_steps", 0), ("eg_rescored_total", 0)):
+            state.setdefault(k_, v_)
+        state["lr_mult"] = min(float(state.get("lr_mult", 1.0)), args.lr_mult_max)
+        log(out, f"resumed train_v9 at iter {state['iteration']} ({state['seen']:,} dec, {state['games']:,} games)"
+                 + ("" if opt_loaded else "; fresh optimizer moments"))
+
+    use_compile = args.compile == "on" or (args.compile == "auto" and device.type == "cuda")
+    step_fn = flat_ppo_step_v9
+    act_fn = _act_forward
+    act_pol_fn = _act_policy_only
+    act_pol_noisy_fn = _act_policy_noisy
+    ref_logp_fn = _ref_logp_forward
+    ema_val_fn = _ema_values_forward
+    if use_compile:
+        try:
+            step_fn = torch.compile(flat_ppo_step_v9, dynamic=False)
+            act_fn = torch.compile(_act_forward, dynamic=False)
+            act_pol_fn = torch.compile(_act_policy_only, dynamic=False)
+            act_pol_noisy_fn = torch.compile(_act_policy_noisy, dynamic=False)
+            ref_logp_fn = torch.compile(_ref_logp_forward, dynamic=False)
+            ema_val_fn = torch.compile(_ema_values_forward, dynamic=False)
+        except Exception as e:  # noqa: BLE001
+            log(out, f"torch.compile unavailable ({type(e).__name__}): eager")
+
+    envs = make_envs(
+        args.games, threads, args.seed, args.tables, team_dirs,
+        lanes=args.lanes, shares=team_shares, max_turns=args.max_turns,
+        scenario_frac=args.scenario_frac,
+    )
+    pool_sz = envs[0].pool_sizes_multi()
+    collector = CollectorV9(
+        envs, device, args.turns, cfg,
+        act_fn=act_fn, act_pol_fn=act_pol_fn, act_pol_noisy_fn=act_pol_noisy_fn,
+        collect_priv=(cfg.belief_heads or cfg.belief_input),
+        unif_frac=args.unif_frac, pfsp_frac=args.pfsp_frac,
+        temp_min=args.temp_min, temp_max=args.temp_max,
+        opp_dropout_frac=args.opp_dropout_frac, opp_logit_noise=args.opp_logit_noise,
+        mc_rand_frac=args.mc_rand_frac, mc_rand_min=args.mc_rand_min,
+        mc_rand_max=args.mc_rand_max, mc_rand_temp=args.mc_rand_temp,
+        opp_param_noise=args.opp_param_noise,
+        eg_rescore=args.eg_rescore, ovo_per_step=args.ovo_per_step,
+        seed=args.seed,
+    )
+
+    pool = None
+    pool_model_unif = pool_model_pfsp = None
+    unif_entry = pfsp_entry = None
+    pool_iters_left = 0
+    has_recurrent_pool = False
+    if args.unif_frac > 0 or args.pfsp_frac > 0:
+        pool = LeagueOpponentPool(out, max_size=args.pool_size, seed=args.seed)
+        if ck is not None and "pool" in ck:
+            pool.load_state_dict(ck["pool"])
+        if not pool.entries:
+            pool.add(state["iteration"], ema)
+        for spec in args.pool_anchor:
+            if not spec or spec == "none":
+                continue
+            name, _, player_spec = spec.partition("=")
+            if not player_spec:
+                name, player_spec = os.path.basename(spec.split(":", 1)[-1]), spec
+            pl_ext = evalmod.make_player(player_spec, device)
+            if not isinstance(getattr(pl_ext, "model", None), LoxiasModel):
+                has_recurrent_pool = True
+            pool.add_external(name, player_spec, pl_ext)
+        if ck is not None and "pool_ext" in ck:
+            pool.load_ext_state_dict(ck["pool_ext"])
+        pool_model_unif = LoxiasModel(cfg).to(device).eval().requires_grad_(False)
+        pool_model_pfsp = LoxiasModel(cfg).to(device).eval().requires_grad_(False)
+        collector.set_pool_models(pool_model_unif, pool_model_pfsp)
+    collector.has_recurrent_pool = has_recurrent_pool
+
+    opponents = []
+    chosen = [] if args.eval_opponent == ["none"] else (args.eval_opponent or [f"w10000=pv:{evalmod.REFERENCE}"])
+    for spec in chosen:
+        name, _, player = spec.partition("=")
+        if not player:
+            name, player = os.path.basename(spec.split(":", 1)[-1]), spec
+        opponents.append((name, evalmod.make_player(player, device)))
+
+    def run_eval(it: int) -> None:
+        if not opponents:
+            return
+        ema.eval()
+        cand = evalmod.SelfPlayPlayer(ema)
+        for name, opp in opponents:
+            for temp_eval in (1.0, 0.0):
+                r = evalmod.play(
+                    cand, opp, games=args.eval_games, tables=args.tables,
+                    teams=team_dirs, shares=team_shares, threads=threads,
+                    seed=args.eval_seed, temperature=temp_eval, device=device, max_turns=args.max_turns,
+                )
+                log(out, f"eval iter {it} T={temp_eval:g} vs {name}: {100 * r['score']:.1f}% ± {100 * r['se']:.1f} "
+                         f"({r['wins']}-{r['losses']}-{r['ties']} of {r['games']}, {r['seconds']} s)")
+                with open(out / "eval.jsonl", "a") as f:
+                    f.write(json.dumps({
+                        "iteration": it, "seen": state["seen"], "games": state["games"],
+                        "opponent": name, "temperature": temp_eval, **r,
+                    }) + "\n")
+
+    def save_latest() -> None:
+        if not all(bool(torch.isfinite(p).all()) for p in model.parameters()):
+            return
+        payload = {
+            "cfg": asdict(cfg), "model": model.state_dict(), "ema": ema.state_dict(),
+            "ema_extra": {str(d_): m_.state_dict() for d_, m_ in ema_extra.items()},
+            "opt": opt.state_dict(), "state": state, "args": vars(args),
+        }
+        if pool is not None:
+            payload["pool"] = pool.state_dict()
+            if pool.externals:
+                payload["pool_ext"] = pool.ext_state_dict()
+        torch.save(payload, latest.with_suffix(".tmp"))
+        os.replace(latest.with_suffix(".tmp"), latest)
+
+    m_params, e_params = list(model.parameters()), list(ema.parameters())
+    ema_extra_params = {d_: list(m_.parameters()) for d_, m_ in ema_extra.items()}
+    val_head_ids = {id(p) for p in model.value_head.parameters()}
+    if model.mc_value_head is not None:
+        val_head_ids |= {id(p) for p in model.mc_value_head.parameters()}
+    for nm in ("oppact", "katago_own", "katago_opp", "katago_margin", "belief_species", "belief_moves"):
+        if hasattr(model, nm):
+            val_head_ids |= {id(p) for p in getattr(model, nm).parameters()}
+
+    gen = torch.Generator(device=device).manual_seed(args.seed)
+    cons_gen = torch.Generator(device=device).manual_seed(args.seed + 41)
+    gpu = GpuMonitor(device)
+
+    ext_names = [e["name"] for e in pool.externals] if pool is not None else []
+    share_fmt = "/".join(f"{100 * s:.1f}%" for s in team_shares)
+    sp_frac = max(0.0, 1.0 - args.unif_frac - args.pfsp_frac)
+    cd_str = f"cd={args.cooldown_from}+{args.cooldown_iters}({args.cooldown_shape})" if args.cooldown_from > 0 else "plateau"
+    log(out, f"train_v9: LoxiasModel {count_parameters(model):,} params (d={cfg.d} L={cfg.layers} ff={cfg.ff} "
+             f"belin={cfg.belief_input}@{cfg.belief_layer} softcap={cfg.softcap:g} mc_head={cfg.mc_value_head}) | "
+             f"T=[{args.temp_min:g},{args.temp_max:g}] league={int(round(100*args.unif_frac))}/{int(round(100*args.pfsp_frac))}/{int(round(100*sp_frac))} "
+             f"(n={args.pool_size},ext={ext_names}) ent_floor={args.entropy_floor:g}(w={args.entropy_floor_w:g}) "
+             f"opp_drop={args.opp_dropout_frac:g}(sig={args.opp_logit_noise:g}) "
+             f"mc_rand={args.mc_rand_frac:g}({args.mc_rand_min}-{args.mc_rand_max}t@T={args.mc_rand_temp:g},w={args.mc_weight:g}) "
+             f"cons(k={cons_ks},w={args.cons_weight:g}) param_noise={args.opp_param_noise:g} | "
+             f"opt={args.optimizer}(r={args.muon_lr_ratio:g}) sched={args.lr_schedule}({cd_str}) "
+             f"bs={args.batch_size}x{args.accum}x{args.epochs}ep teams={pool_sz}({share_fmt}); "
+             f"{args.games}x{args.turns} on {device} ({threads}t)")
+
+    if state["iteration"] == 0 and args.eval_every > 0:
+        run_eval(0)
+
+    def _stop(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _stop)
+    mmd_model = ema_extra.get(args.mmd_ema) if args.mmd_kl > 0 else None
+
+    try:
+        while state["iteration"] < args.iterations:
+            it = state["iteration"] + 1
+            t0 = time.time()
+
+            # Resample uniform & PFSP league opponents on schedule
+            if pool is not None and (pool_iters_left <= 0 or unif_entry is None or pfsp_entry is None):
+                if args.unif_frac > 0:
+                    unif_entry, u_pl = pool.sample_uniform(pool_model_unif)
+                    collector.set_pool_player("unif", u_pl)
+                if args.pfsp_frac > 0:
+                    pfsp_entry, p_pl = pool.sample_pfsp(pool_model_pfsp, power=args.pfsp_power)
+                    collector.set_pool_player("pfsp", p_pl)
+                pool_iters_left = max(1, int(args.pool_switch_every))
+            if pool is not None:
+                pool_iters_left -= 1
+
+            b = collector.run(model, amp, gen)
+            if pool is not None:
+                ug, us = collector.last_unif_stats
+                pg, ps = collector.last_pfsp_stats
+                pool.update_entry(unif_entry, ug, us)
+                pool.update_entry(pfsp_entry, pg, ps)
+            t_act = time.time() - t0
+
+            # GAE advantages & value targets (gamma = 1, standard GAE critic)
+            adv_v, tgt_v = targets(b, collector.boot, args.lambda_adv, args.lambda_value, probs_key="probs")
+            eg_mask = b["eg_ok"] & b["valid"] & (~b["in_mc_rand"])
+            eg_count = int(eg_mask.sum())
+            if eg_count > 0:
+                ev = b["eg_val"][eg_mask].float().clamp(0.0, 1.0)
+                tgt_v = tgt_v.clone()
+                tgt_v[eg_mask] = torch.stack([ev, 1.0 - ev, torch.zeros_like(ev)], dim=-1)
+                state["eg_rescored_total"] += eg_count
+
+            # EMA forward for Item 6 (multistep consistency V_EMA) & Item 5 (MC boundary bootstrap)
+            t_ema0 = time.time()
+            T_len, R_tot = b["valid"].shape
+            v_ema = torch.zeros(T_len, R_tot, dtype=torch.float32, device=device)
+            ema.eval()
+            ema_bs = max(args.batch_size, 4096)
+
+            def _run_ema_padded(ids_in: torch.Tensor, fl_in: torch.Tensor, leg_in: torch.Tensor):
+                n_in = ids_in.shape[0]
+                if n_in == ema_bs:
+                    return ema_val_fn(ema, ids_in, fl_in, leg_in, amp)
+                pad = ema_bs - n_in
+                ids_p = torch.cat([ids_in, ids_in[:1].expand(pad, -1)], dim=0)
+                fl_p = torch.cat([fl_in, fl_in[:1].expand(pad, -1)], dim=0)
+                leg_p = torch.cat([leg_in, leg_in[:1].expand(pad, -1)], dim=0)
+                ve_p, mcb_p = ema_val_fn(ema, ids_p, fl_p, leg_p, amp)
+                return ve_p[:n_in], mcb_p[:n_in]
+
+            with torch.no_grad():
+                # Only run EMA on ordinary learner rows (where v_ema is needed for consistency targets)
+                ord_mask = b["valid"] & (~b["in_mc_rand"])
+                ord_idx = torch.nonzero(ord_mask.reshape(-1), as_tuple=False).squeeze(1)
+                n_ord = int(ord_idx.numel())
+                if n_ord > 0:
+                    flat_ids = b["ids"].reshape(-1, b["ids"].shape[-1])
+                    flat_fl = b["floats"].reshape(-1, b["floats"].shape[-1])
+                    flat_leg = b["legal"].reshape(-1, b["legal"].shape[-1])
+                    v_ema_flat = v_ema.reshape(-1)
+                    for j in range(0, n_ord, ema_bs):
+                        ix = ord_idx[j:j + ema_bs]
+                        ve_j, _ = _run_ema_padded(flat_ids[ix], flat_fl[ix], flat_leg[ix])
+                        v_ema_flat[ix] = ve_j
+                # Boot states for EMA consistency & MC head bootstrap
+                boot = collector.boot
+                v_ema_boot = torch.zeros(R_tot, dtype=torch.float32, device=device)
+                mc_boot_probs = boot["probs"].clone()
+                for j in range(0, R_tot, ema_bs):
+                    sl = slice(j, min(j + ema_bs, R_tot))
+                    vb_j, mcb_j = _run_ema_padded(boot["ids"][sl], boot["floats"][sl], boot["legal"][sl])
+                    v_ema_boot[sl] = vb_j
+                    mc_boot_probs[sl] = mcb_j
+
+            # Item 5: Pure MC targets for mc_value_head
+            mc_tgt, mc_w, mc_exact_frac = compute_mc_targets(
+                b, boot, mc_boot_probs,
+                mc_only_post=args.mc_only_post, mc_post_weight=args.mc_post_weight,
+            )
+            # Item 6: Multistep EMA consistency targets (k in {1, 2, 4}, terminal when reached)
+            cons_tgt, cons_ok = compute_consistency_targets(v_ema, v_ema_boot, b, boot, generator=cons_gen, ks=cons_ks)
+            t_ema = time.time() - t_ema0
+
+            # Exclude T=3 random prefix turns from PPO policy & value training; keep post-random turns!
+            train_mask = b["valid"] & (~b["in_mc_rand"])
+            eligible = train_mask & (~b["forced"])
+            adv, keep, _, _, adv_scale = cap_and_filter(
+                adv_v, eligible, args.adv_cap_quantile, args.filter_quantile, args.filter_min,
+                "rms", adv_norm=args.adv_norm, adv_z_clip=args.adv_z_clip, adv_target_rms=args.adv_target_rms,
+            )
+            kt = (
+                katago_targets(b["ids"], b["floats"], train_mask, b["first"], b["ended"], b["outcome"])
+                if (args.katago_weight > 0 and cfg.katago_heads)
+                else None
+            )
+
+            v_idx = torch.nonzero(train_mask.reshape(-1), as_tuple=False).squeeze(1)
+            n_dec = int(v_idx.numel())
+            if n_dec == 0:
+                continue
+            perm0 = torch.randperm(n_dec, device=device)
+            v_idx = v_idx.index_select(0, perm0)
+
+            def _sel(t_in: torch.Tensor) -> torch.Tensor:
+                return t_in.reshape(-1, *t_in.shape[2:]).index_select(0, v_idx)
+
+            f_ids = _sel(b["ids"])
+            f_fl = _sel(b["floats"])
+            f_leg = _sel(b["legal"])
+            f_frc = _sel(b["forced"])
+            f_act = _sel(b["action"])
+            f_lp = _sel(b["logp"])
+            f_temp = _sel(b["temp"])
+            f_adv = _sel(adv)
+            f_tgt_v = _sel(tgt_v)
+            f_keep = _sel(keep)
+            f_mc_tgt = _sel(mc_tgt)
+            f_mc_w = _sel(mc_w)
+            f_cons_tgt = _sel(cons_tgt)
+            f_cons_ok = _sel(cons_ok)
+            f_opp = _sel(b["oppact"])
+            mc_post_cnt = int((train_mask & b["mc_post"]).sum())
+            cons_cov = float(f_cons_ok.float().mean())
+
+            if collector.collect_priv:
+                f_pid = _sel(b["priv_ids"])
+                f_pfl = _sel(b["priv_floats"])
+            else:
+                f_pid = torch.zeros(n_dec, 36, dtype=torch.int16, device=device)
+                f_pfl = torch.zeros(n_dec, 18, dtype=torch.float16, device=device)
+            if kt is not None:
+                f_ko, f_kom = _sel(kt["kt_own"]), _sel(kt["kt_own_m"])
+                f_kp, f_kpm = _sel(kt["kt_opp"]), _sel(kt["kt_opp_m"])
+                f_km, f_kok = _sel(kt["kt_margin"]), _sel(kt["kt_ok"])
+            else:
+                z = torch.zeros(n_dec, device=device)
+                f_ko = f_kom = f_kp = f_kpm = f_km = f_kok = z
+
+            bs = min(args.batch_size, n_dec)
+            n_micro = n_dec // bs
+            n_steps_ep = max(1, n_micro // args.accum)
+            n_micro_used = min(n_micro, n_steps_ep * args.accum)
+            used = n_micro_used * bs
+            dec_per_step = bs * args.accum
+
+            lr, _, in_cooldown = lr_schedule_v65(
+                state["seen"], dec_per_step, 50.0 if args.init else 1.0,
+                schedule=args.lr_schedule, lr_max=args.lr_max, lr_min=args.lr_min,
+                lr_warmup_iters=args.lr_warmup_iters, lr_total_decisions=args.lr_total_decisions,
+                iteration=it, cooldown_from=args.cooldown_from,
+                cooldown_iters=args.cooldown_iters, cooldown_shape=args.cooldown_shape,
+            )
+            warm = it <= args.value_warmup
+            lr_mult_used = state["lr_mult"]
+            lr *= lr_mult_used * args.lr_scale
+            set_optimizer_lr(opt, lr)
+
+            t1 = time.time()
+            model.train()
+            zero = torch.zeros((), device=device)
+            t_pol_w = torch.tensor(0.0 if warm else 1.0, dtype=torch.float32, device=device)
+            t_ref_kl = torch.tensor(args.mmd_kl if (mmd_model is not None and not warm) else 0.0, dtype=torch.float32, device=device)
+            t_bel_mix = torch.tensor(0.0, dtype=torch.float32, device=device)
+            keys = ("loss", "vce", "mc", "cons", "entl", "clip", "kl", "ent", "hnorm", "ref_kl", "opp", "kt", "bel", "skipped")
+            sums = {k: zero for k in keys}
+            ran_steps = 0
+            early_stopped = False
+            n_epochs = max(1, int(args.epochs))
+
+            for ep in range(n_epochs):
+                perm = None if ep == 0 else torch.randperm(n_dec, device=device)
+                for s in range(n_steps_ep):
+                    ran_steps += 1
+                    opt.zero_grad(set_to_none=True)
+                    parts = min(args.accum, n_micro - s * args.accum)
+                    if parts <= 0:
+                        ran_steps -= 1
+                        break
+                    step_loss = zero
+                    st = {k: zero for k in keys if k not in ("loss", "skipped")}
+                    for j in range(parts):
+                        m_idx = s * args.accum + j
+                        sl = slice(m_idx * bs, (m_idx + 1) * bs)
+                        ix = sl if perm is None else perm[sl]
+                        mb_ids = f_ids[ix]
+                        mb_fl = f_fl[ix]
+                        mb_leg = f_leg[ix]
+                        mb_lp = f_lp[ix]
+                        if mmd_model is not None and not warm:
+                            with torch.no_grad():
+                                ref_lp = ref_logp_fn(mmd_model, mb_ids, mb_fl, mb_leg, amp)
+                        else:
+                            ref_lp = mb_lp.float()
+                        (
+                            loss_p, vce_p, mc_p, cons_p, entl_p, clp_p, kl_p,
+                            ent_p, hn_p, ref_p, opp_p, kt_p, bel_p,
+                        ) = step_fn(
+                            model, mb_ids, mb_fl, mb_leg, f_frc[ix], f_act[ix], mb_lp, mb_lp, f_temp[ix],
+                            f_adv[ix], f_tgt_v[ix], f_keep[ix],
+                            f_mc_tgt[ix], f_mc_w[ix],
+                            f_cons_tgt[ix], f_cons_ok[ix],
+                            f_opp[ix], f_pid[ix], f_pfl[ix], ref_lp,
+                            f_ko[ix], f_kom[ix], f_kp[ix], f_kpm[ix], f_km[ix], f_kok[ix],
+                            amp, args.clip, args.kl_behavior,
+                            args.entropy_floor, args.entropy_floor_w,
+                            t_pol_w, args.value_weight, args.mc_weight, args.cons_weight,
+                            args.oppact_weight, args.katago_weight, args.belief_weight,
+                            t_ref_kl, t_bel_mix, False,
+                        )
+                        (loss_p / parts).backward()
+                        step_loss = step_loss + loss_p.detach() / parts
+                        st["vce"] = st["vce"] + vce_p / parts
+                        st["mc"] = st["mc"] + mc_p / parts
+                        st["cons"] = st["cons"] + cons_p / parts
+                        st["entl"] = st["entl"] + entl_p / parts
+                        st["clip"] = st["clip"] + clp_p / parts
+                        st["kl"] = st["kl"] + kl_p / parts
+                        st["ent"] = st["ent"] + ent_p / parts
+                        st["hnorm"] = st["hnorm"] + hn_p / parts
+                        st["ref_kl"] = st["ref_kl"] + ref_p / parts
+                        st["opp"] = st["opp"] + opp_p / parts
+                        st["kt"] = st["kt"] + kt_p / parts
+                        st["bel"] = st["bel"] + bel_p / parts
+
+                    if warm:
+                        for p in m_params:
+                            if id(p) not in val_head_ids:
+                                p.grad = None
+                    gn = torch.nn.utils.clip_grad_norm_(m_params, args.grad_clip, foreach=True if device.type == "cuda" else None)
+                    bad = ~torch.isfinite(gn) | ~torch.isfinite(step_loss)
+                    check_es = (not warm) and args.kl_early_stop > 0 and (s + 1 < n_steps_ep or ep + 1 < n_epochs)
+                    if fused:
+                        found_inf.copy_(bad.float())
+                        opt.step()
+                        st_kl_val = float(st["kl"]) if check_es else 0.0
+                    else:
+                        if check_es:
+                            bad_f, st_kl_val = torch.stack([bad.float(), st["kl"]]).tolist()
+                            is_bad = bad_f > 0.5
+                        else:
+                            is_bad = bool(bad)
+                            st_kl_val = 0.0
+                        if not is_bad:
+                            opt.step()
+                    with torch.no_grad():
+                        torch._foreach_lerp_(e_params, m_params, 1.0 - args.ema)
+                        n_e = state["ema_extra_steps"]
+                        for d_, ps_ in ema_extra_params.items():
+                            torch._foreach_lerp_(ps_, m_params, max(1.0 - d_, 1.0 / (n_e + 1)))
+                        state["ema_extra_steps"] = n_e + 1
+                    ok = ~bad
+                    sums["loss"] = sums["loss"] + torch.where(ok, step_loss, zero)
+                    for k in st:
+                        sums[k] = sums[k] + torch.where(ok, st[k], zero)
+                    sums["skipped"] = sums["skipped"] + bad.float()
+                    if check_es and st_kl_val > args.kl_early_stop * args.target_kl:
+                        early_stopped = True
+                        break
+                if early_stopped:
+                    break
+
+            # Post-update KL at behavior temperature for adaptive lr_mult
+            with torch.no_grad():
+                ns = min(bs, used)
+                si = slice(0, ns)
+                model.eval()
+                with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                    fl_s = f_fl[si].bfloat16() if amp else f_fl[si].float()
+                    lg_s, _ = model(f_ids[si], fl_s, f_leg[si], policy_only=True)
+                leg_s = f_leg[si] > 0
+                inv_ts = (1.0 / f_temp[si].float().clamp_min(0.1))[:, None]
+                lp_a = torch.log_softmax((lg_s.float() * inv_ts).masked_fill(~leg_s, NEG), -1)
+                p_a = lp_a.exp().masked_fill(~leg_s, 0.0)
+                nf_s = (~f_frc[si]).float()
+                kl_iter = float(((p_a * (lp_a - f_lp[si].float())).masked_fill(~leg_s, 0.0).sum(-1) * nf_s).sum() / nf_s.sum().clamp_min(1.0))
+
+            t_tr = time.time() - t1
+            sums = {k: float(v_) for k, v_ in sums.items()}
+            steps = max(ran_steps - int(sums["skipped"]), 1)
+
+            kl_step = sums["kl"] / steps
+            kl_ctrl = max(kl_iter, 0.5 * kl_step)
+            if not warm:
+                if kl_ctrl > 2.0 * args.target_kl or early_stopped:
+                    state["lr_mult"] = max(0.05, state["lr_mult"] / 1.5)
+                elif (not in_cooldown) and kl_ctrl < 0.5 * args.target_kl:
+                    state["lr_mult"] = min(args.lr_mult_max, state["lr_mult"] * 1.5)
+
+            if pool is not None and args.pool_every > 0 and it % args.pool_every == 0:
+                pool.add(it, ema)
+
+            state["iteration"] = it
+            state["seen"] += n_dec
+            games_it = int(b["ended"].sum())
+            state["games"] += games_it
+            t_tot = time.time() - t0
+            dps = n_dec / max(t_tot, 1e-6)
+            gps = games_it / max(t_tot, 1e-6)
+            mem = torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0.0
+
+            def _lbl(ent_dict):
+                if ent_dict is None:
+                    return "-"
+                nm = ent_dict["name"] if ent_dict.get("external") else f"s{ent_dict['iter']}"
+                return f"{nm}:{100 * ent_dict['wr']:.0f}%/{ent_dict['games']}g"
+
+            league_note = f" | lg(n={len(pool)} U={_lbl(unif_entry)} P={_lbl(pfsp_entry)})" if pool is not None else ""
+            cd_tag = "[CD]" if in_cooldown else ""
+            mult_note = f"x{lr_mult_used:.2f}" if abs(state["lr_mult"] - lr_mult_used) < 1e-6 else f"x{lr_mult_used:.2f}->{state['lr_mult']:.2f}"
+            gpu_note = gpu.report([(t0, t0 + t_act, "act"), (t1, t1 + t_tr, "tr")])
+            log(out, f"iter {it}{cd_tag} dec {n_dec:,} (kept {int(f_keep.sum()):,}, mc_post {mc_post_cnt:,}, x{adv_scale:.3f}) "
+                     f"games {games_it:,} ({gps:,.0f} g/s, {dps:,.0f} dec/s) | "
+                     f"vce {sums['vce'] / steps:.4f} mc {sums['mc'] / steps:.4f}({100*mc_exact_frac:.0f}%ex) "
+                     f"cons {sums['cons'] / steps:.4f}({100*cons_cov:.0f}%) | "
+                     f"H {sums['ent'] / steps:.3f} Hn {sums['hnorm'] / steps:.3f} LH {sums['entl'] / steps:.4f} "
+                     f"clip {sums['clip'] / steps:.3f} KL {kl_step:.4f}/{kl_iter:.4f} | "
+                     f"opp {sums['opp'] / steps:.4f} kt {sums['kt'] / steps:.4f} bel {sums['bel'] / steps:.4f} | "
+                     f"lr {lr:.2e}({mult_note}) steps {steps}{'!' if early_stopped else ''} | "
+                     f"act {t_act:.1f}s ema {t_ema:.1f}s tr {t_tr:.1f}s mem {mem:.1f}GiB{gpu_note}{league_note}")
+
+            cd_end_it = (args.cooldown_from + args.cooldown_iters - 1) if args.cooldown_from > 0 else -1
+            save_now = (args.save_every > 0 and it % args.save_every == 0)
+            if in_cooldown and args.cooldown_save_every > 0 and ((it - args.cooldown_from + 1) % args.cooldown_save_every == 0 or it == cd_end_it):
+                save_now = True
+            if save_now:
+                save_latest()
+                torch.save({"cfg": asdict(cfg), "model": ema.state_dict()}, out / f"ema_{it}.pt")
+            if args.eval_every > 0 and (it % args.eval_every == 0 or it == cd_end_it):
+                run_eval(it)
+            if args.stop_after_cooldown and cd_end_it > 0 and it >= cd_end_it:
+                log(out, f"cooldown completed at iter {it}; stopping cleanly (ready for swa_ckpts.py)")
+                break
+    except KeyboardInterrupt:
+        log(out, f"stopped at iter {state['iteration']}: saving latest.pt")
+    finally:
+        save_latest()
+        collector.close()
+
+
+if __name__ == "__main__":
+    main()

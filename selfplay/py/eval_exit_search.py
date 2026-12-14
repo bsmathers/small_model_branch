@@ -424,6 +424,7 @@ def main() -> None:
     ap.add_argument("--teams-c", default=str(REPO / "selfplay" / "teams" / "strong_teams2" / "gen1ou"))
     ap.add_argument("--shares", default="1,1,1")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
+    ap.add_argument("--use-mc-value", action="store_true", help="swap value_head with v9 mc_value_head for search leaf evaluation")
     args = ap.parse_args()
 
     device = torch.device(args.device)
@@ -435,6 +436,10 @@ def main() -> None:
     team_dirs, team_shares = parse_team_mix(args.teams_a, args.teams_b, teams_c, shares_s)
 
     model = evalmod.load_selfplay(args.ckpt, device).eval().requires_grad_(False)
+    if args.use_mc_value:
+        if getattr(model, "mc_value_head", None) is None:
+            raise SystemExit("--use-mc-value requested, but checkpoint has no mc_value_head")
+        model.value_head = model.mc_value_head
     runner = es.ModelRunner(model, device, dtype=dt, max_batch=args.max_batch, compile_model=(device.type == "cuda"))
 
     raw_opps = args.opponent or [f"base=sp:{REPO / 'selfplay' / 'models' / 'soup_second_half.pt'}"]
