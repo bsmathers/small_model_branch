@@ -109,8 +109,8 @@ TEMP_MIN=${TEMP_MIN:-0.4}; TEMP_MAX=${TEMP_MAX:-1.6}
 UNIF_FRAC=${UNIF_FRAC:-0.40}; PFSP_FRAC=${PFSP_FRAC:-0.40}; PFSP_POWER=${PFSP_POWER:-2.0}
 POOL_SIZE=${POOL_SIZE:-32}; POOL_EVERY=${POOL_EVERY:-50}; POOL_SWITCH_EVERY=${POOL_SWITCH_EVERY:-2}
 POOL_WR_CAP=${POOL_WR_CAP:-0.62}
-# Comma-separated external league anchors (keeps base strictly held out for unbiased eval!)
-POOL_ANCHORS=${POOL_ANCHORS:-v1=sp:selfplay/models/v1_ema_5500.pt}
+# Optional comma-separated strong external league anchors (avoid weak anchors like v1; keep base held out for eval!)
+POOL_ANCHORS=${POOL_ANCHORS:-none}
 # 3) Normalized entropy floor
 ENTROPY_FLOOR=${ENTROPY_FLOOR:-0.25}; ENTROPY_FLOOR_W=${ENTROPY_FLOOR_W:-0.5}
 # 4) Opponent dropout
@@ -124,16 +124,17 @@ MC_HEADS=${MC_HEADS:-4}; MC_PRIOR_SCALE=${MC_PRIOR_SCALE:-0.35}; MC_BOOT_PROB=${
 # 6) Multistep EMA value consistency + Active 1-ply QRE searched games (Option 2B) + PPO counterfactuals
 CONS_WEIGHT=${CONS_WEIGHT:-0.5}; CONS_KS=${CONS_KS:-1,2,4}
 CF_FRAC=${CF_FRAC:-0.015}; CF_MAX_PER_STEP=${CF_MAX_PER_STEP:-32}; CF_K=${CF_K:-4}; CF_WEIGHT=${CF_WEIGHT:-0.5}
-EXIT_GAME_FRAC=${EXIT_GAME_FRAC:-0.12}; EXIT_WORLDS=${EXIT_WORLDS:-2}; EXIT_SKIP_PRIOR=${EXIT_SKIP_PRIOR:-0.96}
-EXIT_ACT_TEMP=${EXIT_ACT_TEMP:-0.75}; EXIT_QRE_ALPHA=${EXIT_QRE_ALPHA:-0.40}; EXIT_VALUE_SCALE=${EXIT_VALUE_SCALE:-50.0}
-EXIT_PI_WEIGHT=${EXIT_PI_WEIGHT:-0.5}
+EXIT_GAME_FRAC=${EXIT_GAME_FRAC:-0.12}; EXIT_WORLDS=${EXIT_WORLDS:-4}; EXIT_SKIP_PRIOR=${EXIT_SKIP_PRIOR:-0.96}
+EXIT_ACT_TEMP=${EXIT_ACT_TEMP:-0.75}; EXIT_QRE_ALPHA=${EXIT_QRE_ALPHA:-0.40}; EXIT_VALUE_SCALE=${EXIT_VALUE_SCALE:-12.0}
+EXIT_PI_WEIGHT=${EXIT_PI_WEIGHT:-0.25}
 # 7) Persistent opponent policy-head parameter noise
 OPP_PARAM_NOISE=${OPP_PARAM_NOISE:-0.15}
 
-# Optimizer, schedule, aux heads
+# Optimizer, schedule, aux heads (oak-main: filter_quantile=0 avoids hax/accuracy bias; max_turns=300 prevents stall loops)
 OPT=${OPT:-muon}; MUON_LR_RATIO=${MUON_LR_RATIO:-0.5}
 LR_SCHEDULE=${LR_SCHEDULE:-wsd}; LR_MAX=${LR_MAX:-1e-4}; LR_MIN=${LR_MIN:-3e-6}; LR_WARMUP=${LR_WARMUP:-50}
-VALUE_WARMUP=${VALUE_WARMUP:-5}; VALUE_WEIGHT=${VALUE_WEIGHT:-2.0}; VALUE_TRUNK_SCALE=${VALUE_TRUNK_SCALE:-0.5}
+VALUE_WARMUP=${VALUE_WARMUP:-20}; VALUE_WEIGHT=${VALUE_WEIGHT:-2.0}; VALUE_TRUNK_SCALE=${VALUE_TRUNK_SCALE:-0.5}
+FILTER_QUANTILE=${FILTER_QUANTILE:-0.0}; FILTER_MIN=${FILTER_MIN:-0.0}; MAX_TURNS=${MAX_TURNS:-300}
 OPPACT_W=${OPPACT_W:-0.10}; KATAGO_W=${KATAGO_W:-0.12}; BELIEF_W=${BELIEF_W:-0.08}
 SCENARIO_FRAC=${SCENARIO_FRAC:-0.10}; EG_RESCORE=${EG_RESCORE:-10000}; OVO_PER_STEP=${OVO_PER_STEP:-32}
 MMD_KL=${MMD_KL:-0.0}; EMA=${EMA:-0.999}
@@ -355,6 +356,7 @@ say "  mc_rand=${MC_RAND_FRAC}(start=${MC_RAND_START_MIN}-${MC_RAND_START_MAX},l
   --cooldown-from "$COOLDOWN_FROM" --cooldown-iters "$COOLDOWN_ITERS" --cooldown-shape "$COOLDOWN_SHAPE" \
   --cooldown-save-every "$COOLDOWN_SAVE_EVERY" ${CD_ARGS[@]+"${CD_ARGS[@]}"} \
   --value-warmup "$VALUE_WARMUP" --value-weight "$VALUE_WEIGHT" --value-trunk-scale "$VALUE_TRUNK_SCALE" \
+  --filter-quantile "$FILTER_QUANTILE" --filter-min "$FILTER_MIN" --max-turns "$MAX_TURNS" \
   --oppact-weight "$OPPACT_W" --katago-weight "$KATAGO_W" --belief-weight "$BELIEF_W" \
   --mmd-kl "$MMD_KL" --ema "$EMA" \
   --iterations "$ITERATIONS" --save-every "$SAVE_EVERY" \

@@ -1072,9 +1072,9 @@ class CollectorV9:
                 cf = fl_c[sl].to(self.device, non_blocking=True)
                 cl = leg_c[sl].to(self.device, non_blocking=True)
                 cl[cl.sum(-1) == 0, 0] = 1
-                v_gae, mc_p = _ema_values_forward(ema_model, ci, cf, cl, amp)
-                v_mc = mc_p[:, 0] - mc_p[:, 1]
-                out_v[sl] = 0.5 * (v_gae + v_mc)
+                # Use calibrated EMA value_head (never pollute 1-ply teacher with noisy randomized-prior MC heads)
+                v_gae, _ = _ema_values_forward(ema_model, ci, cf, cl, amp)
+                out_v[sl] = v_gae
             return out_v
 
         need_v = (~ended_cpu) & valid_cpu
@@ -1497,15 +1497,19 @@ def flat_ppo_step_v9(
     p_t1 = logp_t1.exp().masked_fill(~legal, 0.0)
     ent_vec = -(p_t1 * logp_t1).masked_fill(~legal, 0.0).sum(-1)  # [B] in nats
 
-    # v9.5 Option 2B: 1-ply QRE policy distillation KL(exit_pi || pi_t1) on searched games + PPO counterfactuals
+    # v9.5 Option 2B: 1-ply QRE policy distillation KL(exit_pi || pi_t1) scaled proportionally by fraction
+    # of searched decisions in the minibatch (prevents ~8% searched slice from overpowering 92% PPO gradients!)
     exit_pi_loss = torch.zeros((), device=ids.device)
+    exit_pi_scaled = torch.zeros((), device=ids.device)
     if exit_pi_weight > 0.0:
         ep = exit_pi.float().masked_fill(~legal, 0.0)
         ep_ce = -(ep * logp_t1).masked_fill(~legal, 0.0).sum(-1)
         ep_ent = -(ep * ep.clamp_min(1e-8).log()).masked_fill(~legal, 0.0).sum(-1)
         ep_kl = (ep_ce - ep_ent).clamp_min(0.0)
         ep_m = exit_pi_ok.float()
-        exit_pi_loss = (ep_kl * ep_m).sum() / ep_m.sum().clamp_min(1.0)
+        ep_cnt = ep_m.sum()
+        exit_pi_loss = (ep_kl * ep_m).sum() / ep_cnt.clamp_min(1.0)
+        exit_pi_scaled = (ep_kl * ep_m).sum() / float(ids.shape[0])
     n_legal_i = legal.sum(-1)
     non_forced = (~forced) & (n_legal_i > 1)
     nf_f = non_forced.float()
@@ -1564,7 +1568,7 @@ def flat_ppo_step_v9(
     ref_kl_val = (kl_r * sel).sum() / n_pol
 
     loss = (
-        policy_weight * (pol_term + exit_pi_weight * exit_pi_loss + ent_loss + ref_kl_weight * ref_kl_val)
+        policy_weight * (pol_term + exit_pi_weight * exit_pi_scaled + ent_loss + ref_kl_weight * ref_kl_val)
         + value_weight * val_loss
         + cons_weight * cons_loss
         + mc_weight * mc_loss
@@ -1713,12 +1717,12 @@ def main() -> None:
     ap.add_argument("--cf-k", type=int, default=4, help="top-K own/opp actions in 1-ply QRE matrix")
     ap.add_argument("--cf-weight", type=float, default=0.5, help="loss weight for 1-ply QRE value consistency (value + MC heads)")
     ap.add_argument("--exit-game-frac", type=float, default=0.12, help="fraction of games actively played with 1-ply 4x4 QRE search")
-    ap.add_argument("--exit-worlds", type=int, default=2, help="determinized worlds averaged per 1-ply QRE backup")
+    ap.add_argument("--exit-worlds", type=int, default=4, help="determinized worlds averaged per 1-ply QRE backup")
     ap.add_argument("--exit-skip-prior", type=float, default=0.96, help="skip 1-ply search in ExIt games when max_a p0(a) >= this")
     ap.add_argument("--exit-act-temp", type=float, default=0.75, help="sampling temperature on x_qre when acting in searched games")
     ap.add_argument("--exit-qre-alpha", type=float, default=0.40, help="Nash opponent blend alpha in qre_blend")
-    ap.add_argument("--exit-value-scale", type=float, default=50.0, help="advantage temperature scale in qre_blend")
-    ap.add_argument("--exit-pi-weight", type=float, default=0.5, help="loss weight for ExIt KL(x_qre || pi) policy distillation")
+    ap.add_argument("--exit-value-scale", type=float, default=12.0, help="advantage temperature scale in qre_blend (softer for KL targets)")
+    ap.add_argument("--exit-pi-weight", type=float, default=0.25, help="loss weight on batch-proportional ExIt KL(x_qre || pi)")
 
     # Item 7: Persistent per-game opponent policy-head parameter noise
     ap.add_argument("--opp-param-noise", type=float, default=0.15, help="relative std of per-game opponent policy-head weight noise")
@@ -1762,8 +1766,8 @@ def main() -> None:
     ap.add_argument("--belief-weight", type=float, default=0.08)
     ap.add_argument("--mmd-kl", type=float, default=0.0, help="optional extra slow-EMA MMD KL weight (default 0 = off)")
     ap.add_argument("--mmd-ema", type=float, default=0.9999)
-    ap.add_argument("--filter-quantile", type=float, default=0.25)
-    ap.add_argument("--filter-min", type=float, default=0.01)
+    ap.add_argument("--filter-quantile", type=float, default=0.0, help="post-transition |adv| filter quantile (0=off: avoids hax/accuracy bias)")
+    ap.add_argument("--filter-min", type=float, default=0.0)
     ap.add_argument("--adv-cap-quantile", type=float, default=0.95)
     ap.add_argument("--adv-norm", action="store_true", default=True)
     ap.add_argument("--adv-z-clip", type=float, default=4.0)
@@ -1778,7 +1782,8 @@ def main() -> None:
     ap.add_argument("--eval-seed", type=int, default=12345)
     ap.add_argument("--save-every", type=int, default=100)
     ap.add_argument("--compile", choices=("auto", "on", "off"), default="auto")
-    ap.add_argument("--max-turns", type=int, default=1000)
+    ap.add_argument("--max-turns", type=int, default=300, help="training turn cap (shorter than eval 1000 to discourage stall loops)")
+    ap.add_argument("--eval-max-turns", type=int, default=1000, help="evaluation turn cap")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
@@ -2010,7 +2015,7 @@ def main() -> None:
                 r = evalmod.play(
                     cand, opp, games=args.eval_games, tables=args.tables,
                     teams=team_dirs, shares=team_shares, threads=threads,
-                    seed=args.eval_seed, temperature=temp_eval, device=device, max_turns=args.max_turns,
+                    seed=args.eval_seed, temperature=temp_eval, device=device, max_turns=args.eval_max_turns,
                 )
                 log(out, f"eval iter {it} T={temp_eval:g} vs {name}: {100 * r['score']:.1f}% ± {100 * r['se']:.1f} "
                          f"({r['wins']}-{r['losses']}-{r['ties']} of {r['games']}, {r['seconds']} s)")
