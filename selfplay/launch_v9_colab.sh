@@ -98,35 +98,41 @@ DISTILL_TARGET_TEMP=${DISTILL_TARGET_TEMP:-2.0}
 DISTILL_EVAL_TEMP=${DISTILL_EVAL_TEMP:-0.0}
 DISTILL_GATE=${DISTILL_GATE:-0.475}; DISTILL_GATE_CONFIRM=${DISTILL_GATE_CONFIRM:-2}
 
-# Stage 1: v9 7-Part PPO Recipe
-GAMES=${GAMES:-4096}; TURNS=${TURNS:-32}
+# Stage 1: v9.5 Hybrid PPO + Active 1-Ply QRE Searched Games (Option 2B)
+GAMES=${GAMES:-2048}; TURNS=${TURNS:-64}
 BS_SET_BY_USER=0; [ -n "${BS:-}" ] && BS_SET_BY_USER=1
 BS=${BS:-4096}; ACCUM=${ACCUM:-4}; EPOCHS=${EPOCHS:-1}; LANES=${LANES:-2}
 
 # 1) Random game temperature
-TEMP_MIN=${TEMP_MIN:-0.7}; TEMP_MAX=${TEMP_MAX:-1.8}
-# 2) League matchmaking (40% uniform / 40% PFSP / 20% latest self-play)
+TEMP_MIN=${TEMP_MIN:-0.4}; TEMP_MAX=${TEMP_MAX:-1.6}
+# 2) Elo-gated league matchmaking (40% uniform / 40% PFSP / 20% latest self-play + cross-lineage anchors)
 UNIF_FRAC=${UNIF_FRAC:-0.40}; PFSP_FRAC=${PFSP_FRAC:-0.40}; PFSP_POWER=${PFSP_POWER:-2.0}
 POOL_SIZE=${POOL_SIZE:-32}; POOL_EVERY=${POOL_EVERY:-50}; POOL_SWITCH_EVERY=${POOL_SWITCH_EVERY:-2}
+POOL_WR_CAP=${POOL_WR_CAP:-0.62}
+# Comma-separated external league anchors (keeps base strictly held out for unbiased eval!)
+POOL_ANCHORS=${POOL_ANCHORS:-v1=sp:selfplay/models/v1_ema_5500.pt}
 # 3) Normalized entropy floor
 ENTROPY_FLOOR=${ENTROPY_FLOOR:-0.25}; ENTROPY_FLOOR_W=${ENTROPY_FLOOR_W:-0.5}
 # 4) Opponent dropout
 OPP_DROPOUT_FRAC=${OPP_DROPOUT_FRAC:-0.20}; OPP_LOGIT_NOISE=${OPP_LOGIT_NOISE:-0.75}
-# 5) Aux MC search critic (random T=3 burst at random turns throughout the game + K-head ensemble)
+# 5) Aux MC search critic (random T=3 burst throughout game + K=4 Randomized Prior ensemble)
 MC_RAND_FRAC=${MC_RAND_FRAC:-0.20}
 MC_RAND_START_MIN=${MC_RAND_START_MIN:-0}; MC_RAND_START_MAX=${MC_RAND_START_MAX:-25}
 MC_RAND_MIN=${MC_RAND_MIN:-4}; MC_RAND_MAX=${MC_RAND_MAX:-10}
 MC_RAND_TEMP=${MC_RAND_TEMP:-3.0}; MC_WEIGHT=${MC_WEIGHT:-1.0}; MC_POST_WEIGHT=${MC_POST_WEIGHT:-2.0}
-MC_HEADS=${MC_HEADS:-4}; MC_BOOT_PROB=${MC_BOOT_PROB:-0.75}
-# 6) Multistep EMA value consistency + cheap 1-ply counterfactual Nash consistency
+MC_HEADS=${MC_HEADS:-4}; MC_PRIOR_SCALE=${MC_PRIOR_SCALE:-0.35}; MC_BOOT_PROB=${MC_BOOT_PROB:-0.50}
+# 6) Multistep EMA value consistency + Active 1-ply QRE searched games (Option 2B) + PPO counterfactuals
 CONS_WEIGHT=${CONS_WEIGHT:-0.5}; CONS_KS=${CONS_KS:-1,2,4}
 CF_FRAC=${CF_FRAC:-0.015}; CF_MAX_PER_STEP=${CF_MAX_PER_STEP:-32}; CF_K=${CF_K:-4}; CF_WEIGHT=${CF_WEIGHT:-0.5}
+EXIT_GAME_FRAC=${EXIT_GAME_FRAC:-0.12}; EXIT_WORLDS=${EXIT_WORLDS:-2}; EXIT_SKIP_PRIOR=${EXIT_SKIP_PRIOR:-0.96}
+EXIT_ACT_TEMP=${EXIT_ACT_TEMP:-0.75}; EXIT_QRE_ALPHA=${EXIT_QRE_ALPHA:-0.40}; EXIT_VALUE_SCALE=${EXIT_VALUE_SCALE:-50.0}
+EXIT_PI_WEIGHT=${EXIT_PI_WEIGHT:-0.5}
 # 7) Persistent opponent policy-head parameter noise
 OPP_PARAM_NOISE=${OPP_PARAM_NOISE:-0.15}
 
 # Optimizer, schedule, aux heads
 OPT=${OPT:-muon}; MUON_LR_RATIO=${MUON_LR_RATIO:-0.5}
-LR_SCHEDULE=${LR_SCHEDULE:-wsd}; LR_MAX=${LR_MAX:-3.5e-5}; LR_MIN=${LR_MIN:-3e-6}; LR_WARMUP=${LR_WARMUP:-50}
+LR_SCHEDULE=${LR_SCHEDULE:-wsd}; LR_MAX=${LR_MAX:-1e-4}; LR_MIN=${LR_MIN:-3e-6}; LR_WARMUP=${LR_WARMUP:-50}
 VALUE_WARMUP=${VALUE_WARMUP:-5}; VALUE_WEIGHT=${VALUE_WEIGHT:-2.0}; VALUE_TRUNK_SCALE=${VALUE_TRUNK_SCALE:-0.5}
 OPPACT_W=${OPPACT_W:-0.10}; KATAGO_W=${KATAGO_W:-0.12}; BELIEF_W=${BELIEF_W:-0.08}
 SCENARIO_FRAC=${SCENARIO_FRAC:-0.10}; EG_RESCORE=${EG_RESCORE:-10000}; OVO_PER_STEP=${OVO_PER_STEP:-32}
@@ -304,12 +310,22 @@ EVAL_ARGS=()
 [ -f "$V1" ] && EVAL_ARGS+=(--eval-opponent "v1=sp:$V1")
 [ -f "$W10000" ] && EVAL_ARGS+=(--eval-opponent "w10000=pv:$W10000")
 
+ANCHOR_ARGS=()
+if [ -n "$POOL_ANCHORS" ] && [ "$POOL_ANCHORS" != "none" ]; then
+  IFS=',' read -ra _ANCHORS <<< "$POOL_ANCHORS"
+  for _a in "${_ANCHORS[@]}"; do
+    [ -z "$_a" ] && continue
+    _ap="${_a#*=}"; _ap="${_ap#*:}"; _ap="${_ap%@*}"
+    [ -f "$_ap" ] && ANCHOR_ARGS+=(--pool-anchor "$_a")
+  done
+fi
+
 CD_ARGS=()
 [ "$STOP_AFTER_COOLDOWN" = "1" ] && CD_ARGS+=(--stop-after-cooldown)
 
-say "Stage 1: starting/resuming train_v9.py -> $RL_DIR"
-say "  T=[$TEMP_MIN,$TEMP_MAX] league=${UNIF_FRAC}/${PFSP_FRAC}/SP ent_floor=${ENTROPY_FLOOR}(w=${ENTROPY_FLOOR_W}) opp_drop=${OPP_DROPOUT_FRAC}(sig=${OPP_LOGIT_NOISE})"
-say "  mc_rand=${MC_RAND_FRAC}(start=${MC_RAND_START_MIN}-${MC_RAND_START_MAX},len=${MC_RAND_MIN}-${MC_RAND_MAX}t@T=${MC_RAND_TEMP},heads=${MC_HEADS},w=${MC_WEIGHT}) cons(k=${CONS_KS},w=${CONS_WEIGHT}) cf1p(f=${CF_FRAC},w=${CF_WEIGHT}) param_noise=${OPP_PARAM_NOISE}"
+say "Stage 1: starting/resuming train_v9.py (v9.5 Option 2B) -> $RL_DIR"
+say "  T=[$TEMP_MIN,$TEMP_MAX] league=${UNIF_FRAC}/${PFSP_FRAC}/SP(cap=${POOL_WR_CAP}) ent_floor=${ENTROPY_FLOOR}(w=${ENTROPY_FLOOR_W}) opp_drop=${OPP_DROPOUT_FRAC}(sig=${OPP_LOGIT_NOISE})"
+say "  mc_rand=${MC_RAND_FRAC}(start=${MC_RAND_START_MIN}-${MC_RAND_START_MAX},len=${MC_RAND_MIN}-${MC_RAND_MAX}t@T=${MC_RAND_TEMP},heads=${MC_HEADS},prior=${MC_PRIOR_SCALE}) cons(k=${CONS_KS},w=${CONS_WEIGHT}) exit1p(g=${EXIT_GAME_FRAC},w=${EXIT_WORLDS},pi=${EXIT_PI_WEIGHT},cf=${CF_WEIGHT}) param_noise=${OPP_PARAM_NOISE}"
 
 "$PYTHON" selfplay/py/train_v9.py "$RL_DIR" \
   ${INIT_ARGS[@]+"${INIT_ARGS[@]}"} \
@@ -322,13 +338,16 @@ say "  mc_rand=${MC_RAND_FRAC}(start=${MC_RAND_START_MIN}-${MC_RAND_START_MAX},l
   --temp-min "$TEMP_MIN" --temp-max "$TEMP_MAX" \
   --unif-frac "$UNIF_FRAC" --pfsp-frac "$PFSP_FRAC" --pfsp-power "$PFSP_POWER" \
   --pool-size "$POOL_SIZE" --pool-every "$POOL_EVERY" --pool-switch-every "$POOL_SWITCH_EVERY" \
+  --pool-wr-cap "$POOL_WR_CAP" ${ANCHOR_ARGS[@]+"${ANCHOR_ARGS[@]}"} \
   --entropy-floor "$ENTROPY_FLOOR" --entropy-floor-w "$ENTROPY_FLOOR_W" \
   --opp-dropout-frac "$OPP_DROPOUT_FRAC" --opp-logit-noise "$OPP_LOGIT_NOISE" \
   --mc-rand-frac "$MC_RAND_FRAC" --mc-rand-start-min "$MC_RAND_START_MIN" --mc-rand-start-max "$MC_RAND_START_MAX" \
   --mc-rand-min "$MC_RAND_MIN" --mc-rand-max "$MC_RAND_MAX" \
-  --mc-rand-temp "$MC_RAND_TEMP" --mc-weight "$MC_WEIGHT" --mc-heads "$MC_HEADS" --mc-boot-prob "$MC_BOOT_PROB" --mc-post-weight "$MC_POST_WEIGHT" \
+  --mc-rand-temp "$MC_RAND_TEMP" --mc-weight "$MC_WEIGHT" --mc-heads "$MC_HEADS" --mc-prior-scale "$MC_PRIOR_SCALE" --mc-boot-prob "$MC_BOOT_PROB" --mc-post-weight "$MC_POST_WEIGHT" \
   --cons-weight "$CONS_WEIGHT" --cons-ks "$CONS_KS" \
   --cf-frac "$CF_FRAC" --cf-max-per-step "$CF_MAX_PER_STEP" --cf-k "$CF_K" --cf-weight "$CF_WEIGHT" \
+  --exit-game-frac "$EXIT_GAME_FRAC" --exit-worlds "$EXIT_WORLDS" --exit-skip-prior "$EXIT_SKIP_PRIOR" \
+  --exit-act-temp "$EXIT_ACT_TEMP" --exit-qre-alpha "$EXIT_QRE_ALPHA" --exit-value-scale "$EXIT_VALUE_SCALE" --exit-pi-weight "$EXIT_PI_WEIGHT" \
   --opp-param-noise "$OPP_PARAM_NOISE" \
   --scenario-frac "$SCENARIO_FRAC" --eg-rescore "$EG_RESCORE" --ovo-per-step "$OVO_PER_STEP" \
   --optimizer "$OPT" --muon-lr-ratio "$MUON_LR_RATIO" \

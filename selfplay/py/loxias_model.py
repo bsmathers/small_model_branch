@@ -56,6 +56,7 @@ class LoxiasConfig:
     policy_hidden: int = 0      # (v8.5: >0 adds global-conditioned 2-layer residual MLP per action + 2-layer gate)
     mc_value_head: bool = False  # (v9: separate auxiliary Monte Carlo search critic head)
     mc_heads: int = 1            # (v9: number of ensemble MC critic heads; >1 enables LCB uncertainty leaf eval)
+    mc_prior_scale: float = 0.0  # (v9.5: frozen randomized prior MLP scale beta per MC head for OOD epistemic std)
 
     @property
     def n_oppact(self) -> int:
@@ -208,12 +209,24 @@ class LoxiasModel(nn.Module):
             if k_mc > 1:
                 self.mc_value_head = None
                 self.mc_value_heads = nn.ModuleList([_make_mc_mlp() for _ in range(k_mc)])
+                if float(cfg.mc_prior_scale) > 0.0:
+                    p_hid = min(128, cfg.value_hidden)
+                    self.mc_prior_heads = nn.ModuleList([
+                        nn.Sequential(nn.LayerNorm(d), nn.Linear(d, p_hid), nn.GELU(), nn.Linear(p_hid, 3))
+                        for _ in range(k_mc)
+                    ])
+                    for p in self.mc_prior_heads.parameters():
+                        p.requires_grad_(False)
+                else:
+                    self.mc_prior_heads = None
             else:
                 self.mc_value_head = _make_mc_mlp()
                 self.mc_value_heads = None
+                self.mc_prior_heads = None
         else:
             self.mc_value_head = None
             self.mc_value_heads = None
+            self.mc_prior_heads = None
 
         # Auxiliary heads (Loxias opponent-action head + KataGo end-state heads + optional belief heads)
         if cfg.oppact_head:
@@ -300,6 +313,13 @@ class LoxiasModel(nn.Module):
         if self.value_trunk_scale != 1.0:
             vx = vx * self.value_trunk_scale + vx.detach() * (1.0 - self.value_trunk_scale)
         if self.mc_value_heads is not None:
+            if self.mc_prior_heads is not None and float(self.cfg.mc_prior_scale) > 0.0:
+                beta = float(self.cfg.mc_prior_scale)
+                vx_det = vx.detach()
+                return torch.stack(
+                    [h(vx).float() + beta * p(vx_det).float() for h, p in zip(self.mc_value_heads, self.mc_prior_heads)],
+                    dim=1,
+                )
             return torch.stack([h(vx).float() for h in self.mc_value_heads], dim=1)
         assert self.mc_value_head is not None, "mc_value_head is disabled in LoxiasConfig"
         return self.mc_value_head(vx).float().unsqueeze(1)

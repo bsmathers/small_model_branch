@@ -26,6 +26,7 @@ from train_v9 import (  # noqa: E402
     compute_mc_targets,
     flat_ppo_step_v9,
     solve_matrix_nash_value,
+    solve_matrix_qre_blend,
     targets_v9,
 )
 
@@ -38,7 +39,7 @@ def _tiny_cfg(**kw) -> LoxiasConfig:
         d=64, layers=2, ff=128, emb=8, value_hidden=64, value_layers=1,
         pair_bias=True, oppact_head=True, katago_heads=True, belief_heads=True,
         last_token=True, qk_norm=True, belief_input=True, belief_layer=1,
-        softcap=30.0, mc_value_head=True, mc_heads=4,
+        softcap=30.0, mc_value_head=True, mc_heads=4, mc_prior_scale=0.35,
     )
     base.update(kw)
     return LoxiasConfig(**base)
@@ -87,23 +88,30 @@ def test_policy_param_noise_exact():
 
 
 def test_mc_value_head_and_muon_routing():
-    """Item 5 + #3: Multi-head MC critic ensemble builds cleanly, returns [B,K,3], and routes properly in Muon."""
-    cfg = _tiny_cfg(mc_value_head=True, mc_heads=4)
+    """Item 5 + #3 + v9.5 Randomized Priors: K=4 MC heads + frozen priors produce non-trivial std and route properly."""
+    cfg = _tiny_cfg(mc_value_head=True, mc_heads=4, mc_prior_scale=0.35)
     model = LoxiasModel(cfg)
     assert model.mc_value_heads is not None and len(model.mc_value_heads) == 4
+    assert model.mc_prior_heads is not None and len(model.mc_prior_heads) == 4
+    assert all(not p.requires_grad for p in model.mc_prior_heads.parameters()), "mc_prior_heads must be frozen"
     ids, floats, legal, _, _ = _dummy_batch(B=4, seed=2)
     _, val, x = model(ids, floats, legal, features=True)
     mc_v = model.mc_value_from_global(x[:, 0])
     assert val.shape == (4, 3) and mc_v.shape == (4, 4, 3)
+    mc_p = torch.softmax(mc_v, dim=-1)
+    mc_sd = float((mc_p[..., 0] - mc_p[..., 1]).std(dim=1, unbiased=False).mean())
+    assert mc_sd > 0.01, f"expected non-trivial randomized prior spread >0.01, got {mc_sd}"
 
-    # Verify Muon splits all mc_value_heads final 3-class Linear layers to AdamW
+    # Verify Muon skips frozen priors and splits mc_value_heads final 3-class Linear layers to AdamW
     groups = split_muon_param_groups(model, lr=1e-4)
     opt = MuonAdamW(groups)
+    prior_ids = {id(p) for p in model.mc_prior_heads.parameters()}
     mc_final_ids = {id(h[-1].weight) for h in model.mc_value_heads}
     for g in opt.param_groups:
+        assert not any(id(p) in prior_ids for p in g["params"]), "frozen mc_prior_heads must not be in optimizer"
         if any(id(p) in mc_final_ids for p in g["params"]):
             assert not g.get("use_muon", False), "mc_value_heads final linear layers must use AdamW, not Muon"
-    print("PASS test_mc_value_head_and_muon_routing")
+    print(f"PASS test_mc_value_head_and_muon_routing (init prior sd={mc_sd:.3f})")
 
 
 def test_normalized_entropy_floor_and_temp_ratio():
@@ -145,28 +153,34 @@ def test_normalized_entropy_floor_and_temp_ratio():
     # Case A: Floor below current entropy -> ent_loss == 0, kl_step == 0, clip_frac == 0
     cf_val = torch.zeros(B)
     cf_ok = torch.ones(B, dtype=torch.bool)
+    exit_pi = torch.softmax(torch.where(legal > 0, 0.0, NEG), -1).half()
+    exit_pi_ok = torch.ones(B, dtype=torch.bool)
+    is_exit = torch.zeros(B, dtype=torch.bool)
     out_a = flat_ppo_step_v9(
         model, ids, floats, legal, forced, action, beh_lp0, beh_lp0, temp,
-        adv, tgt_v, keep, mc_tgt, mc_w, cons_tgt, cons_ok, cf_val, cf_ok, oppact, pid, pfl, beh_lp0,
+        adv, tgt_v, keep, mc_tgt, mc_w, cons_tgt, cons_ok, cf_val, cf_ok,
+        exit_pi, exit_pi_ok, is_exit, oppact, pid, pfl, beh_lp0,
         z, z, z, z, z, z,
         False, 0.2, 0.05, 0.10, 0.5,
-        torch.tensor(1.0), 2.0, 1.0, 0.75, 0.5, 0.5, 0.0, 0.0, 0.0, torch.tensor(0.0), torch.tensor(0.0), False,
+        torch.tensor(1.0), 2.0, 1.0, 0.50, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, torch.tensor(0.0), torch.tensor(0.0), False,
     )
-    loss_a, _, _, _, _, _, entl_a, clip_a, kl_a, _, hnorm_a, *_ = out_a
+    loss_a, _, _, _, _, _, expi_a, entl_a, clip_a, kl_a, _, hnorm_a, *_ = out_a
     assert abs(float(hnorm_a) - expected_hnorm) < 1e-4, f"hnorm mismatch: {float(hnorm_a)} vs {expected_hnorm}"
     assert float(entl_a) == 0.0, f"expected 0 ent_loss above floor, got {float(entl_a)}"
     assert float(clip_a) == 0.0, f"expected 0 clip_frac at step 0 across T in [0.7,1.8], got {float(clip_a)}"
     assert float(kl_a) < 1e-5, f"expected ~0 kl_step at step 0 across T in [0.7,1.8], got {float(kl_a)}"
+    assert float(expi_a) >= 0.0
 
     # Case B: Floor above current entropy (0.99) -> ent_loss == 0.5 * (0.99 - expected_hnorm)
     out_b = flat_ppo_step_v9(
         model, ids, floats, legal, forced, action, beh_lp0, beh_lp0, temp,
-        adv, tgt_v, keep, mc_tgt, mc_w, cons_tgt, cons_ok, cf_val, cf_ok, oppact, pid, pfl, beh_lp0,
+        adv, tgt_v, keep, mc_tgt, mc_w, cons_tgt, cons_ok, cf_val, cf_ok,
+        exit_pi, exit_pi_ok, is_exit, oppact, pid, pfl, beh_lp0,
         z, z, z, z, z, z,
         False, 0.2, 0.05, 0.99, 0.5,
-        torch.tensor(1.0), 2.0, 1.0, 0.75, 0.5, 0.5, 0.0, 0.0, 0.0, torch.tensor(0.0), torch.tensor(0.0), False,
+        torch.tensor(1.0), 2.0, 1.0, 0.50, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, torch.tensor(0.0), torch.tensor(0.0), False,
     )
-    entl_b = float(out_b[6])
+    entl_b = float(out_b[7])
     exp_entl = 0.5 * max(0.0, 0.99 - expected_hnorm)
     assert abs(entl_b - exp_entl) < 1e-4, f"ent_loss mismatch: {entl_b} vs {exp_entl}"
     print("PASS test_normalized_entropy_floor_and_temp_ratio")
@@ -197,7 +211,17 @@ def test_league_pool_uniform_and_pfsp():
             assert 65 <= c <= 135, f"uniform count out of bounds: {u_counts}"
         # PFSP must heavily favor iter=2 (wr=0.10, weight=0.86) over iter=0 (wr=0.90, weight=0.06)
         assert p_counts[2] > 3 * p_counts[0], f"PFSP did not prioritize low-wr opponent: {p_counts}"
-        print(f"PASS test_league_pool_uniform_and_pfsp (U={u_counts}, P={p_counts})")
+
+        # Elo-gated uniform: mark iter=0 as trivial (wr=0.90, games=2000) -> must NEVER be sampled with wr_cap=0.62
+        pool.entries[0]["games"] = 2000
+        pool.entries[1]["games"] = 2000
+        pool.entries[2]["games"] = 2000
+        gated_counts = {0: 0, 1: 0, 2: 0}
+        for _ in range(100):
+            eg, _ = pool.sample_uniform(target, wr_cap=0.62, min_games=1000)
+            gated_counts[eg["iter"]] += 1
+        assert gated_counts[0] == 0 and gated_counts[1] > 20 and gated_counts[2] > 20, f"Elo gate failed: {gated_counts}"
+        print(f"PASS test_league_pool_uniform_and_pfsp (U={u_counts}, P={p_counts}, gated={gated_counts})")
 
 
 def test_mc_and_consistency_targets():
@@ -322,7 +346,14 @@ def test_matrix_nash_and_1ply_cf():
     v_eq = solve_matrix_nash_value(Q, m, m, iters=32)
     assert abs(v_eq[0].item() - 0.0) < 0.02, f"Matching pennies Nash != 0: {v_eq[0].item()}"
     assert abs(v_eq[1].item() - 0.5) < 0.02, f"Dominated game Nash != 0.5: {v_eq[1].item()}"
-    print(f"PASS test_matrix_nash_and_1ply_cf (v_eq={v_eq.tolist()})")
+
+    # Verify qre_blend puts >95% mass on dominant action 0 in game 1 and respects uniform simplex in game 0
+    p0 = torch.full((2, 2), 0.5)
+    x_qre, v_qre = solve_matrix_qre_blend(Q, p0, p0, m, m, alpha=0.40, value_scale=50.0, iters=32)
+    assert torch.allclose(x_qre.sum(-1), torch.ones(2), atol=1e-5)
+    assert x_qre[1, 0].item() > 0.99, f"qre_blend failed to pick strictly dominant action: {x_qre[1].tolist()}"
+    assert v_qre[1].item() > 0.48, f"qre_blend value too low on dominant game: {v_qre[1].item()}"
+    print(f"PASS test_matrix_nash_and_1ply_cf (v_eq={v_eq.tolist()}, x_qre1={x_qre[1].tolist()})")
 
 
 def test_collector_v9_all_mechanisms():
@@ -340,20 +371,27 @@ def test_collector_v9_all_mechanisms():
         mc_rand_frac=0.40, mc_rand_start_min=0, mc_rand_start_max=8,
         mc_rand_min=4, mc_rand_max=6, mc_rand_temp=3.0,
         opp_param_noise=0.15, cf_frac=0.05, cf_max_per_step=8, cf_k=4,
+        exit_game_frac=0.20, exit_worlds=2, exit_skip_prior=0.99, exit_act_temp=0.75,
         eg_rescore=0, ovo_per_step=0, seed=123,
     )
     col.set_pool_models(pool_u, pool_p)
 
-    # Check exact 40/40/20 game fractions
+    # Check exact 40/40/20 game fractions and Active ExIt searched-game slice
     assert int(col.unif_game_cpu.sum()) == 16, f"expected 16/40 unif games, got {int(col.unif_game_cpu.sum())}"
     assert int(col.pfsp_game_cpu.sum()) == 16, f"expected 16/40 pfsp games, got {int(col.pfsp_game_cpu.sum())}"
     assert int(col.sp_game_cpu.sum()) == 8, f"expected 8/40 sp games, got {int(col.sp_game_cpu.sum())}"
+    assert int(col.exit_game_cpu.sum()) >= 6, f"expected ~20% active exit games, got {int(col.exit_game_cpu.sum())}"
 
     gen = torch.Generator().manual_seed(0)
     b = col.run(model, amp=False, generator=gen, ema_model=model)
 
-    # Check Item #4: 1-ply counterfactual Nash values populated cleanly in [-1, 1]
-    assert bool(b["cf_ok"].any()), "expected 1-ply counterfactual backups to populate cf_ok"
+    # Check Item #4 + Option 2B: 1-ply QRE searched games & PPO counterfactuals populate cf_val + exit_pi cleanly
+    assert bool(b["cf_ok"].any()), "expected 1-ply QRE backups to populate cf_ok"
+    assert bool(b["exit_pi_ok"].any()), "expected 1-ply QRE backups to populate exit_pi_ok"
+    assert bool(b["is_exit_game"].any()), "expected active searched games flagged in is_exit_game"
+    assert not bool((b["is_exit_game"] & b["in_mc_rand"]).any()), "T=3 random bursts must not fire inside ExIt searched games"
+    ep_sums = b["exit_pi"][b["exit_pi_ok"]].float().sum(-1)
+    assert torch.allclose(ep_sums, torch.ones_like(ep_sums), atol=1e-2), "exit_pi targets must sum to 1"
     cf_vals = b["cf_val"][b["cf_ok"]]
     assert torch.isfinite(cf_vals).all() and float(cf_vals.abs().max()) <= 1.001
 
@@ -408,15 +446,19 @@ def test_dynamo_zero_graph_breaks():
     cons_ok = torch.ones(B, dtype=torch.bool)
     cf_val = torch.zeros(B)
     cf_ok = torch.ones(B, dtype=torch.bool)
+    exit_pi = torch.softmax(torch.where(legal > 0, 0.0, NEG), -1).half()
+    exit_pi_ok = torch.ones(B, dtype=torch.bool)
+    is_exit = torch.zeros(B, dtype=torch.bool)
     oppact = torch.full((B,), cfg.n_oppact - 1, dtype=torch.int16)
     z = torch.zeros(B)
 
     exp = torch._dynamo.explain(flat_ppo_step_v9)(
         model, ids, floats, legal, forced, action, lp, lp, temp,
-        adv, tgt_v, keep, mc_tgt, mc_w, cons_tgt, cons_ok, cf_val, cf_ok, oppact, pid, pfl, lp.float(),
+        adv, tgt_v, keep, mc_tgt, mc_w, cons_tgt, cons_ok, cf_val, cf_ok,
+        exit_pi, exit_pi_ok, is_exit, oppact, pid, pfl, lp.float(),
         z, z, z, z, z, z,
         False, 0.2, 0.05, 0.25, 0.5,
-        torch.tensor(1.0), 2.0, 1.0, 0.75, 0.5, 0.5, 0.10, 0.0, 0.08, torch.tensor(0.0), torch.tensor(0.0), False,
+        torch.tensor(1.0), 2.0, 1.0, 0.50, 0.5, 0.5, 0.5, 0.10, 0.0, 0.08, torch.tensor(0.0), torch.tensor(0.0), False,
     )
     assert exp.graph_break_count == 0, f"expected 0 graph breaks, got {exp.graph_break_count}: {exp.break_reasons}"
     print("PASS test_dynamo_zero_graph_breaks")
@@ -451,7 +493,7 @@ def test_train_v9_e2e_and_resume():
         assert (out_dir / "ema_4.pt").exists(), "missing ema_4.pt after resume"
         log_txt = (out_dir / "log.txt").read_text()
         assert "resumed train_v9 at iter 3" in log_txt
-        assert "Hn " in log_txt and "cons " in log_txt and "mc " in log_txt and "cf " in log_txt and "lg(" in log_txt
+        assert "Hn " in log_txt and "cons " in log_txt and "mc " in log_txt and "cf " in log_txt and "expi " in log_txt and "lg(" in log_txt
     print("PASS test_train_v9_e2e_and_resume")
 
 
@@ -480,9 +522,10 @@ def test_pre_v9_init_upgrade_and_eval_compat():
         subprocess.run(cmd, capture_output=True, text=True, check=True)
         ema_p = out_dir / "ema_2.pt"
         ck = torch.load(ema_p, map_location="cpu", weights_only=False)
-        assert ck["cfg"]["mc_value_head"] is True and ck["cfg"]["mc_heads"] == 4
+        assert ck["cfg"]["mc_value_head"] is True and ck["cfg"]["mc_heads"] == 4 and ck["cfg"]["mc_prior_scale"] > 0.0
         pl = evalmod.make_player(f"sp:{ema_p}", torch.device("cpu"))
         assert isinstance(pl.model, LoxiasModel) and pl.model.mc_value_heads is not None and len(pl.model.mc_value_heads) == 4
+        assert pl.model.mc_prior_heads is not None and len(pl.model.mc_prior_heads) == 4
     print("PASS test_pre_v9_init_upgrade_and_eval_compat")
 
 

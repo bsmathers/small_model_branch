@@ -439,16 +439,27 @@ def main() -> None:
     model = evalmod.load_selfplay(args.ckpt, device).eval().requires_grad_(False)
     if args.use_mc_value:
         mc_heads = getattr(model, "mc_value_heads", None)
+        mc_priors = getattr(model, "mc_prior_heads", None)
+        mc_prior_scale = float(getattr(model.cfg, "mc_prior_scale", 0.0))
         mc_single = getattr(model, "mc_value_head", None)
         if mc_heads is not None:
             class _ConservativeMCValueHead(torch.nn.Module):
-                def __init__(self, heads, lcb_c: float):
+                def __init__(self, heads, priors, prior_scale: float, lcb_c: float):
                     super().__init__()
                     self.heads = heads
+                    self.priors = priors
+                    self.prior_scale = float(prior_scale)
                     self.lcb_c = float(lcb_c)
 
                 def forward(self, vx: torch.Tensor) -> torch.Tensor:
-                    probs = torch.stack([torch.softmax(h(vx).float(), dim=-1) for h in self.heads], dim=1)  # [B, K, 3]
+                    if self.priors is not None and self.prior_scale > 0.0:
+                        logits = torch.stack(
+                            [h(vx).float() + self.prior_scale * p(vx).float() for h, p in zip(self.heads, self.priors)],
+                            dim=1,
+                        )
+                    else:
+                        logits = torch.stack([h(vx).float() for h in self.heads], dim=1)
+                    probs = torch.softmax(logits, dim=-1)  # [B, K, 3]
                     v = probs[..., 0] - probs[..., 1]  # [B, K] in [-1, 1]
                     mu = v.mean(dim=1)
                     if self.lcb_c > 0.0 and v.shape[1] > 1:
@@ -460,7 +471,7 @@ def main() -> None:
                     pl = 1.0 - pw
                     return torch.stack([pw.log(), pl.log(), torch.full_like(pw, -20.0)], dim=-1)
 
-            model.value_head = _ConservativeMCValueHead(mc_heads, args.mc_lcb_c)
+            model.value_head = _ConservativeMCValueHead(mc_heads, mc_priors, mc_prior_scale, args.mc_lcb_c)
         elif mc_single is not None:
             model.value_head = mc_single
         else:
