@@ -310,6 +310,11 @@ def main() -> None:
     ap.add_argument("--no-belief-input", action="store_true")
     ap.add_argument("--belief-layer", type=int, default=3)
     ap.add_argument("--softcap", type=float, default=30.0)
+    ap.add_argument("--swiglu", action="store_true", help="v10: Pre-RMSNorm + bias-free SwiGLU blocks")
+    ap.add_argument("--equivariant-roles", action="store_true", help="v10: exact S_4 x S_5 x S_5 slot equivariance")
+    ap.add_argument("--gen1-features", action="store_true", help="v10: zero-ABI Gen 1 PP=0 / 0-PP damage / OHKO / 50pct / Counter features")
+    ap.add_argument("--qk-policy", action="store_true", help="v10: matchup-query Q.K policy head")
+    ap.add_argument("--sarsa-q", action="store_true", help="v10: attach Expected SARSA Q(s,a) head")
     ap.add_argument("--belief-mix-start", type=float, default=0.30, help="initial teacher-forcing blend for belin (anneals to end)")
     ap.add_argument("--belief-mix-end", type=float, default=0.0)
     ap.add_argument("--belief-mix-iters", type=int, default=100)
@@ -378,6 +383,11 @@ def main() -> None:
             belief_input=use_belin,
             belief_layer=args.belief_layer,
             softcap=args.softcap,
+            swiglu=bool(args.swiglu),
+            equivariant_roles=bool(args.equivariant_roles),
+            gen1_features=bool(args.gen1_features),
+            qk_policy=bool(args.qk_policy),
+            sarsa_q_head=bool(args.sarsa_q),
         )
     student = LoxiasModel(cfg).to(device)
     student.value_trunk_scale = args.value_trunk_scale

@@ -85,6 +85,13 @@ def _load(path: Path) -> ctypes.CDLL:
     lib.pkrl_tree_root.restype = ctypes.c_int32
     lib.pkrl_tree_step.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 5 + [ctypes.POINTER(_Buffers)]
     lib.pkrl_tree_step.restype = ctypes.c_int32
+    if hasattr(lib, "pkrl_total_teams"):
+        lib.pkrl_total_teams.argtypes = [ctypes.c_void_p]
+        lib.pkrl_total_teams.restype = ctypes.c_uint32
+        lib.pkrl_set_team_weights.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+        lib.pkrl_set_team_weights.restype = ctypes.c_int32
+        lib.pkrl_read_ended_teams.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        lib.pkrl_read_ended_teams.restype = None
     return lib
 
 
@@ -127,6 +134,8 @@ class Env:
         self._resign = torch.zeros((self.n_games,), dtype=torch.int8)
         self._rescore_rows = torch.zeros((128,), dtype=torch.int32)
         self._rescore_vals = torch.zeros((128,), dtype=torch.float32)
+        self._ended_teams = torch.full((self.n_games, 2), -1, dtype=torch.int32)
+        self._ended_probs = torch.zeros((self.n_games, 2), dtype=torch.float32)
         self._branch = None  # (scratch buffers for branch(), grown on demand)
         if scenario_frac > 0.0:
             self.set_scenario_frac(scenario_frac)
@@ -329,6 +338,33 @@ class Env:
         out = (ctypes.c_uint32 * 4)()
         self.lib.pkrl_pool_sizes_multi(self.handle, ctypes.byref(out))
         return tuple(int(x) for x in out if x > 0)
+
+    def total_teams(self) -> int:
+        if hasattr(self.lib, "pkrl_total_teams"):
+            return int(self.lib.pkrl_total_teams(self.handle))
+        return sum(self.pool_sizes_multi())
+
+    def set_team_weights(self, weights: torch.Tensor | None) -> None:
+        """Set per-team Exp3 sampling weights [total_teams] float32 (or None to revert to pool_cdf + uniform)."""
+        if not hasattr(self.lib, "pkrl_set_team_weights"):
+            return
+        if weights is None:
+            code = self.lib.pkrl_set_team_weights(self.handle, ctypes.c_void_p(0), 0)
+        else:
+            w = weights.detach().to("cpu", torch.float32).contiguous()
+            code = self.lib.pkrl_set_team_weights(self.handle, ctypes.c_void_p(w.data_ptr()), int(w.numel()))
+        if code != 0:
+            raise RuntimeError(self.lib.pkrl_error().decode())
+
+    def read_ended_teams(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return (ended_teams [n_games, 2] int32 CPU, ended_probs [n_games, 2] float32 CPU) from last step."""
+        if hasattr(self.lib, "pkrl_read_ended_teams"):
+            self.lib.pkrl_read_ended_teams(
+                self.handle,
+                ctypes.c_void_p(self._ended_teams.data_ptr()),
+                ctypes.c_void_p(self._ended_probs.data_ptr()),
+            )
+        return self._ended_teams, self._ended_probs
 
     def stats(self) -> dict:
         s = _Stats()

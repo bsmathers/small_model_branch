@@ -415,6 +415,8 @@ const Game = struct {
     elapsed: Elapsed = .{},
     public_damage: [2]u16 = .{ 0, 0 },
     start_turn: u16 = 0,
+    team_ids: [2]i32 = .{ -1, -1 },
+    team_probs: [2]f32 = .{ 0.0, 0.0 },
     rng: std.Random.DefaultPrng = undefined,
     players: [2]Player = .{ .{}, .{} },
     log: [LOG_BYTES]u8 = undefined,
@@ -517,6 +519,15 @@ pub const Env = struct {
     pools: [MAX_POOLS][]teamsmod.Team,
     n_pools: usize,
     pool_cdf: [MAX_POOLS]f32,
+    pool_shares: [MAX_POOLS]f32 = @splat(0),
+    pool_offsets: [MAX_POOLS]u32 = @splat(0),
+    total_teams: u32 = 0,
+    /// Optional per-team Exp3 sampling CDF/probs across all pools (empty => uniform within pool_cdf)
+    team_cdf: []f64 = &.{},
+    team_probs: []f32 = &.{},
+    /// Per-game ended team metadata written by finish() before startGame() replaces game.team_ids
+    ended_teams: [][2]i32 = &.{},
+    ended_probs: [][2]f32 = &.{},
     games: []Game,
     threads: usize,
     max_turns: u32,
@@ -622,19 +633,35 @@ fn createMulti(n_games: u32, threads: u32, seed: u64, tables_dir: []const u8, di
     }
     if (n_loaded == 0) return error.NoTeams;
     var cdf: [MAX_POOLS]f32 = @splat(1.0);
+    var shares_norm: [MAX_POOLS]f32 = @splat(0);
+    var offsets: [MAX_POOLS]u32 = @splat(0);
     var acc: f32 = 0;
+    var off: u32 = 0;
     for (0..n_loaded) |k| {
-        acc += if (w_sum > 0) w_clean[k] / w_sum else 1.0 / @as(f32, @floatFromInt(n_loaded));
+        const sh = if (w_sum > 0) w_clean[k] / w_sum else 1.0 / @as(f32, @floatFromInt(n_loaded));
+        shares_norm[k] = sh;
+        acc += sh;
         cdf[k] = if (k + 1 == n_loaded) 1.0 else acc;
+        offsets[k] = off;
+        off += @intCast(pools[k].len);
     }
     const used_threads = @max(1, @min(threads, n_games));
     const wpool = try WorkerPool.create(allocator, @min(used_threads, 64));
+    const ended_teams = try allocator.alloc([2]i32, n_games);
+    const ended_probs = try allocator.alloc([2]f32, n_games);
+    @memset(ended_teams, .{ -1, -1 });
+    @memset(ended_probs, .{ 0.0, 0.0 });
     env.* = .{
         .allocator = allocator,
         .tables = try rnative.Tables.load(allocator, io, tables_dir),
         .pools = pools,
         .n_pools = n_loaded,
         .pool_cdf = cdf,
+        .pool_shares = shares_norm,
+        .pool_offsets = offsets,
+        .total_teams = off,
+        .ended_teams = ended_teams,
+        .ended_probs = ended_probs,
         .games = try allocator.alloc(Game, n_games),
         .threads = used_threads,
         .max_turns = max_turns,
@@ -713,9 +740,83 @@ pub export fn pkrl_destroy(env: *Env) void {
     }
     if (env.snap_shards.len > 0) env.allocator.free(env.snap_shards);
     if (env.tree.len > 0) env.allocator.free(env.tree);
+    if (env.team_cdf.len > 0) env.allocator.free(env.team_cdf);
+    if (env.team_probs.len > 0) env.allocator.free(env.team_probs);
+    if (env.ended_teams.len > 0) env.allocator.free(env.ended_teams);
+    if (env.ended_probs.len > 0) env.allocator.free(env.ended_probs);
     env.allocator.free(env.starts);
     env.allocator.free(env.games);
     env.allocator.destroy(env);
+}
+
+/// Total number of teams across all loaded pools.
+pub export fn pkrl_total_teams(env: *Env) u32 {
+    return env.total_teams;
+}
+
+/// Set per-team sampling weights (Exp3) across all `total_teams` teams (ordered by pool 0..n_pools-1).
+/// Pass `n == 0` to clear custom weights and revert to pool_cdf + uniform.
+pub export fn pkrl_set_team_weights(env: *Env, weights: [*]const f32, n: u32) i32 {
+    if (n == 0) {
+        if (env.team_cdf.len > 0) {
+            env.allocator.free(env.team_cdf);
+            env.team_cdf = &.{};
+        }
+        if (env.team_probs.len > 0) {
+            env.allocator.free(env.team_probs);
+            env.team_probs = &.{};
+        }
+        return 0;
+    }
+    if (n != env.total_teams) {
+        fail("pkrl_set_team_weights: n={d} != total_teams={d}", .{ n, env.total_teams });
+        return -1;
+    }
+    const count: usize = @intCast(n);
+    if (env.team_cdf.len != count) {
+        if (env.team_cdf.len > 0) env.allocator.free(env.team_cdf);
+        if (env.team_probs.len > 0) env.allocator.free(env.team_probs);
+        env.team_cdf = env.allocator.alloc(f64, count) catch {
+            env.team_cdf = &.{};
+            env.team_probs = &.{};
+            fail("pkrl_set_team_weights: OutOfMemory", .{});
+            return -1;
+        };
+        env.team_probs = env.allocator.alloc(f32, count) catch {
+            env.allocator.free(env.team_cdf);
+            env.team_cdf = &.{};
+            env.team_probs = &.{};
+            fail("pkrl_set_team_weights: OutOfMemory", .{});
+            return -1;
+        };
+    }
+    var sum: f64 = 0.0;
+    for (0..count) |i| {
+        const w: f64 = @max(0.0, @as(f64, weights[i]));
+        sum += w;
+    }
+    if (!(sum > 0.0) or !std.math.isFinite(sum)) {
+        fail("pkrl_set_team_weights: non-positive weight sum", .{});
+        return -1;
+    }
+    var acc: f64 = 0.0;
+    for (0..count) |i| {
+        const p: f64 = @max(0.0, @as(f64, weights[i])) / sum;
+        acc += p;
+        env.team_probs[i] = @floatCast(p);
+        env.team_cdf[i] = if (i + 1 == count) 1.0 else acc;
+    }
+    return 0;
+}
+
+/// Copy per-game ended team IDs [n_games, 2] and draw probabilities [n_games, 2] from the most recent step.
+pub export fn pkrl_read_ended_teams(env: *Env, out_teams: [*]i32, out_probs: [*]f32) void {
+    for (0..env.games.len) |g| {
+        out_teams[2 * g] = env.ended_teams[g][0];
+        out_teams[2 * g + 1] = env.ended_teams[g][1];
+        out_probs[2 * g] = env.ended_probs[g][0];
+        out_probs[2 * g + 1] = env.ended_probs[g][1];
+    }
 }
 
 /// The number of teams loaded into each pool (A, B).
@@ -1083,6 +1184,8 @@ fn finish(job: *Job, game: *Game, g: usize, outcome: i8, cut: bool) !void {
     bufs.ended[g] = 1;
     bufs.outcome[g] = outcome;
     bufs.turn[g] = @intCast(@min(game.battle.turn, 65535));
+    job.env.ended_teams[g] = game.team_ids;
+    job.env.ended_probs[g] = game.team_probs;
     job.stats.games += 1;
     if (outcome == 1) job.stats.p1_wins += 1;
     if (outcome == 0) job.stats.ties += 1;
@@ -1090,7 +1193,41 @@ fn finish(job: *Job, game: *Game, g: usize, outcome: i8, cut: bool) !void {
     try startGame(job, game, g);
 }
 
-fn pickTeam(env: *const Env, r: std.Random) []const pkmn.gen1.helpers.Pokemon {
+const TeamPick = struct {
+    mons: []const pkmn.gen1.helpers.Pokemon,
+    id: i32,
+    prob: f32,
+};
+
+fn pickTeam(env: *const Env, r: std.Random) TeamPick {
+    if (env.team_cdf.len == env.total_teams and env.total_teams > 0) {
+        const u = r.float(f64);
+        var lo: usize = 0;
+        var hi: usize = env.team_cdf.len - 1;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (u < env.team_cdf[mid]) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        const idx = lo;
+        var k: usize = env.n_pools - 1;
+        for (0..env.n_pools) |i| {
+            const start: usize = @intCast(env.pool_offsets[i]);
+            if (idx >= start and idx < start + env.pools[i].len) {
+                k = i;
+                break;
+            }
+        }
+        const local = idx - @as(usize, @intCast(env.pool_offsets[k]));
+        return .{
+            .mons = env.pools[k][local].mons,
+            .id = @intCast(idx),
+            .prob = env.team_probs[idx],
+        };
+    }
     const u = r.float(f32);
     var k: usize = env.n_pools - 1;
     for (0..env.n_pools) |i| {
@@ -1100,7 +1237,12 @@ fn pickTeam(env: *const Env, r: std.Random) []const pkmn.gen1.helpers.Pokemon {
         }
     }
     const pool = env.pools[k];
-    return pool[r.uintLessThan(usize, pool.len)].mons;
+    const local = r.uintLessThan(usize, pool.len);
+    return .{
+        .mons = pool[local].mons,
+        .id = @intCast(env.pool_offsets[k] + @as(u32, @intCast(local))),
+        .prob = env.pool_shares[k] / @as(f32, @floatFromInt(pool.len)),
+    };
 }
 
 fn startGame(job: *Job, game: *Game, g: usize) !void {
@@ -1118,6 +1260,8 @@ fn startGame(job: *Job, game: *Game, g: usize) !void {
             game.elapsed = snap.elapsed;
             game.public_damage = snap.public_damage;
             game.start_turn = game.battle.turn;
+            game.team_ids = .{ -1, -1 };
+            game.team_probs = .{ 0.0, 0.0 };
             game.players = .{ .{}, .{} };
             try observeBoth(job, game, g, .{ .{}, .{} }, .{ .{}, .{} });
             return;
@@ -1130,10 +1274,12 @@ fn startGame(job: *Job, game: *Game, g: usize) !void {
         var pr = std.Random.DefaultPrng.init(env.pair_seed +% @as(u64, g / 2) *% 0x100000001B3 +% @as(u64, env.starts[g]) *% 0xD6E8FEB86659FD93);
         a = pickTeam(env, pr.random());
         b = pickTeam(env, pr.random());
-        if (g % 2 == 1) std.mem.swap([]const pkmn.gen1.helpers.Pokemon, &a, &b);
+        if (g % 2 == 1) std.mem.swap(TeamPick, &a, &b);
     }
     env.starts[g] +%= 1;
-    game.battle = pkmn.gen1.helpers.Battle.init(r.int(u64), a, b);
+    game.team_ids = .{ a.id, b.id };
+    game.team_probs = .{ a.prob, b.prob };
+    game.battle = pkmn.gen1.helpers.Battle.init(r.int(u64), a.mons, b.mons);
     game.players = .{ .{}, .{} };
     if (env.skip_events) {
         var options = pkmn.battle.options(pkmn.protocol.NULL, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
@@ -1385,7 +1531,7 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
     var team_pick: ?[]const pkmn.gen1.helpers.Pokemon = null;
     var probes: usize = 0;
     while (env.team_det and probes < TEAM_PROBES) : (probes += 1) {
-        const team = pickTeam(env, r);
+        const team = pickTeam(env, r).mons;
         if (teamFits(team, side, k, q)) {
             team_pick = team;
             break;
@@ -1415,7 +1561,7 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
         if (!k.seen[q][s]) {
             var tries: usize = 0;
             while (tries < 64) : (tries += 1) {
-                const team = pickTeam(env, rs);
+                const team = pickTeam(env, rs).mons;
                 const cand = team[rs.uintLessThan(usize, team.len)];
                 if (std.mem.indexOfScalar(pkmn.gen1.Species, used[0..nu], cand.species) != null) continue;
                 mon.* = pkmn.gen1.helpers.Pokemon.init(cand);

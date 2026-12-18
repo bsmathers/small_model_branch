@@ -60,14 +60,14 @@ def _is_muon_param(name: str, p: torch.Tensor) -> bool:
     if not p.requires_grad or p.ndim != 2:
         return False
     # Exclude embeddings & learned token/position tables
-    if any(tok in name for tok in ("species.", "moves.", "status.", "log.tables.", ".act.")) or name in ("role", "log.pos") or name.endswith((".role", ".pos")):
+    if any(tok in name for tok in ("species.", "moves.", "status.", "log.tables.", ".act.")) or name in ("role", "role_types", "log.pos") or name.endswith((".role", ".role_types", ".pos")):
         return False
     # Exclude final output projections (keep AdamW for calibrated logits / pointer / aux heads)
     if name in ("query.weight", "switch_key.weight", "move_key.2.weight"):
         return False
-    if name.startswith(("belief_", "oppact.", "katago_", "move_head.", "switch_head.", "pair_bias.")):
+    if name.startswith(("belief_", "oppact.", "katago_", "move_head.", "switch_head.", "pair_bias.", "pol_q.", "pol_km.", "pol_ks.")):
         return False
-    if name.startswith(("move_mlp.", "switch_mlp.", "policy_gate.")) and p.shape[0] <= 16:
+    if name.startswith(("move_mlp.", "switch_mlp.", "policy_gate.", "q_move.", "q_switch.")) and p.shape[0] <= 16:
         return False
     # Final linear layer of value_head / mc_value_head(s) / cumulant / critic
     if name.startswith(("value_head.", "mc_value_head.", "mc_value_heads.")) and name.endswith(".weight"):
@@ -88,6 +88,10 @@ def _is_qkv_weight(name: str, p: torch.Tensor) -> bool:
     return name.endswith(".qkv.weight") and p.ndim == 2 and p.shape[0] == 3 * p.shape[1]
 
 
+def _is_w12_weight(name: str, p: torch.Tensor) -> bool:
+    return name.endswith(".w12.weight") and p.ndim == 2 and p.shape[0] % 2 == 0
+
+
 def split_muon_param_groups(
     model: torch.nn.Module,
     lr: float,
@@ -99,10 +103,10 @@ def split_muon_param_groups(
     eps: float = 1e-8,
     policy_lr_mult: float = 1.0,
 ) -> list[dict]:
-    """Build parameter groups for MuonAdamW from a SelfPlayModel."""
-    pol_pfx = ("move_head.", "switch_head.", "move_mlp.", "switch_mlp.", "policy_gate.")
+    """Build parameter groups for MuonAdamW from a SelfPlayModel / LoxiasModel."""
+    pol_pfx = ("move_head.", "switch_head.", "move_mlp.", "switch_mlp.", "policy_gate.", "pol_q.", "pol_km.", "pol_ks.", "pol_bm", "pol_bs")
     use_pol_mult = abs(policy_lr_mult - 1.0) > 1e-6
-    muon_std, muon_qkv, adam_decay, adam_nodecay = [], [], [], []
+    muon_std, muon_qkv, muon_w12, adam_decay, adam_nodecay = [], [], [], [], []
     pol_muon, pol_adam_d, pol_adam_nd = [], [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -113,9 +117,11 @@ def split_muon_param_groups(
                 pol_muon.append(p)
             elif _is_qkv_weight(name, p):
                 muon_qkv.append(p)
+            elif _is_w12_weight(name, p):
+                muon_w12.append(p)
             else:
                 muon_std.append(p)
-        elif p.ndim >= 2 and not (any(tok in name for tok in ("species.", "moves.", "status.", "log.tables.", ".act.")) or name in ("role", "log.pos") or name.endswith((".role", ".pos"))):
+        elif p.ndim >= 2 and not (any(tok in name for tok in ("species.", "moves.", "status.", "log.tables.", ".act.")) or name in ("role", "role_types", "log.pos") or name.endswith((".role", ".role_types", ".pos"))):
             (pol_adam_d if is_pol else adam_decay).append(p)
         else:
             (pol_adam_nd if is_pol else adam_nodecay).append(p)
@@ -123,14 +129,21 @@ def split_muon_param_groups(
     groups = []
     if muon_std:
         groups.append({
-            "params": muon_std, "use_muon": True, "split_qkv": False,
+            "params": muon_std, "use_muon": True, "split_qkv": False, "split_chunks": 1,
             "lr": lr * muon_lr_ratio, "lr_ratio": muon_lr_ratio,
             "momentum": muon_momentum, "ns_steps": muon_ns_steps,
             "weight_decay": weight_decay,
         })
     if muon_qkv:
         groups.append({
-            "params": muon_qkv, "use_muon": True, "split_qkv": True,
+            "params": muon_qkv, "use_muon": True, "split_qkv": True, "split_chunks": 3,
+            "lr": lr * muon_lr_ratio, "lr_ratio": muon_lr_ratio,
+            "momentum": muon_momentum, "ns_steps": muon_ns_steps,
+            "weight_decay": weight_decay,
+        })
+    if muon_w12:
+        groups.append({
+            "params": muon_w12, "use_muon": True, "split_qkv": False, "split_chunks": 2,
             "lr": lr * muon_lr_ratio, "lr_ratio": muon_lr_ratio,
             "momentum": muon_momentum, "ns_steps": muon_ns_steps,
             "weight_decay": weight_decay,
@@ -195,6 +208,7 @@ class MuonAdamW(Optimizer):
                 ns_steps = group["ns_steps"]
                 nesterov = group.get("nesterov", True)
                 split_qkv = group.get("split_qkv", False)
+                split_chunks = int(group.get("split_chunks", 3 if split_qkv else 1))
                 ps, grads, bufs = [], [], []
                 for p in group["params"]:
                     g = p.grad
@@ -213,12 +227,15 @@ class MuonAdamW(Optimizer):
                 torch._foreach_add_(bufs, grads)
                 us = torch._foreach_add(grads, bufs, alpha=beta) if nesterov else bufs
 
-                # Extract 2D matrices (splitting QKV) and batch Newton-Schulz by matrix shape
+                # Extract 2D matrices (splitting QKV by 3 or SwiGLU W12 by 2) and batch Newton-Schulz by matrix shape
                 items: list[tuple[int, int, torch.Tensor]] = []  # (p_idx, chunk_slot, matrix)
-                qkv_flags = [split_qkv and u.ndim == 2 and u.shape[0] % 3 == 0 for u in us]
-                for p_idx, (u, is_qkv) in enumerate(zip(us, qkv_flags)):
-                    if is_qkv:
-                        for c_idx, ch in enumerate(u.chunk(3, dim=0)):
+                chunk_counts = [
+                    split_chunks if (split_chunks > 1 and u.ndim == 2 and u.shape[0] % split_chunks == 0) else 1
+                    for u in us
+                ]
+                for p_idx, (u, nc) in enumerate(zip(us, chunk_counts)):
+                    if nc > 1:
+                        for c_idx, ch in enumerate(u.chunk(nc, dim=0)):
                             items.append((p_idx, c_idx, ch))
                     else:
                         items.append((p_idx, -1, u))
@@ -227,7 +244,7 @@ class MuonAdamW(Optimizer):
                 for it in items:
                     buckets.setdefault(tuple(it[2].shape), []).append(it)
 
-                orth_slots: list[list[torch.Tensor | None]] = [[None, None, None] if f else [None] for f in qkv_flags]
+                orth_slots: list[list[torch.Tensor | None]] = [[None] * nc for nc in chunk_counts]
                 for shape, bucket in buckets.items():
                     if len(bucket) >= 2:
                         res = _zeropower_ns5_batched(torch.stack([it[2] for it in bucket]), steps=ns_steps).unbind(0)
@@ -239,8 +256,8 @@ class MuonAdamW(Optimizer):
                 if wd != 0.0:
                     torch._foreach_mul_(ps, 1.0 - lr * wd)
                 scale_groups: dict[float, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
-                for p, u, is_qkv, slots in zip(ps, us, qkv_flags, orth_slots):
-                    if is_qkv:
+                for p, u, nc, slots in zip(ps, us, chunk_counts, orth_slots):
+                    if nc > 1:
                         m, n = slots[0].shape
                         orth = torch.cat(slots, dim=0)
                     else:

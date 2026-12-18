@@ -314,16 +314,16 @@ else
   [ -f "$TEACHER" ] || { say "ERROR: TEACHER='$TEACHER' not found"; exit 1; }
   say "Stage 0: distilling $TEACHER (target_T=$DISTILL_TARGET_TEMP) -> $DISTILL_DIR"
   "$PYTHON" selfplay/py/distill_v65.py "$DISTILL_DIR" \
-    --teacher "$TEACHER" --teacher-name "$TEACHER_NAME" \
+    --teacher "$TEACHER" \
     --tables selfplay/data/tables \
     --teams-a "$TEAMS_A" --teams-b "$TEAMS_B" --teams-c "$TEAMS_C" --shares "$SHARES" \
     --width "$WIDTH" --layers "$LAYERS" --ff "$FF" --emb "$EMB" \
     --belief-layer "$BELIEF_LAYER" --softcap "$SOFTCAP" \
     --games "$DISTILL_GAMES" --turns "$DISTILL_TURNS" --batch-size "$DISTILL_BS" \
-    --optimizer muon --muon-lr-ratio 1.5 --lr 3e-4 --min-lr 3e-5 \
+    --optimizer muon --muon-lr-ratio 1.5 --lr 3e-4 --lr-min 3e-5 \
     --teacher-temp "$DISTILL_TEACHER_TEMP" --target-temp "$DISTILL_TARGET_TEMP" --eval-temp "$DISTILL_EVAL_TEMP" \
     --iterations "$DISTILL_ITERS" --eval-every 25 --eval-games 2000 \
-    --gate "$DISTILL_GATE" --gate-confirm "$DISTILL_GATE_CONFIRM" \
+    --stop-score "$DISTILL_GATE" --stop-confirm "$DISTILL_GATE_CONFIRM" \
     --compile "$COMPILE" --seed "$SEED"
   RL_INIT="$DISTILL_DIR/best.pt"
   [ -f "$RL_INIT" ] || RL_INIT="$DISTILL_DIR/latest.pt"

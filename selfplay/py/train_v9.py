@@ -85,6 +85,13 @@ def _act_forward(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, le
         return model(ids, floats.bfloat16() if amp else floats, legal)
 
 
+def _act_forward_q(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor, amp: bool):
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        logits, value, x = model(ids, floats.bfloat16() if amp else floats, legal, features=True)
+        q_logits = model.sarsa_q_all(x)
+        return logits, value, q_logits
+
+
 def _act_policy_only(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor, amp: bool):
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
         return model(ids, floats.bfloat16() if amp else floats, legal, policy_only=True)
@@ -124,15 +131,14 @@ def _ema_values_forward(
     legal: torch.Tensor,
     amp: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return (val_scalar [B] in [-1, 1], mc_probs [B, 3] averaged over MC ensemble heads) from EMA critic."""
+    """Return (val_scalar [B] in [-1, 1], mc_probs [B, 3] averaged over MC ensemble heads) from EMA critic (CLS-only last layer)."""
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
         fl_in = floats.bfloat16() if amp else floats.float()
         if ema_model.has_mc_value():
-            _, val_logits, x = ema_model(ids, fl_in, legal, features=True)
-            mc_logits = ema_model.mc_value_from_global(x[:, 0])  # [B, K, 3]
+            val_logits, mc_logits = ema_model.forward_value(ids, fl_in, legal, include_mc=True)
             mc_probs = torch.softmax(mc_logits.float(), dim=-1).mean(dim=1)  # [B, 3]
         else:
-            _, val_logits = ema_model(ids, fl_in, legal, features=False)
+            val_logits = ema_model.forward_value(ids, fl_in, legal, include_mc=False)
             mc_probs = torch.softmax(val_logits.float(), dim=-1)
     v_probs = torch.softmax(val_logits.float(), -1)
     v_scalar = v_probs[:, 0] - v_probs[:, 1]
@@ -527,6 +533,147 @@ def compute_consistency_targets(
     return cons_tgt, cons_ok
 
 
+@torch.no_grad()
+def compute_sarsa_targets(b: dict, boot: dict) -> tuple[torch.Tensor, torch.Tensor]:
+    """1-step Expected SARSA targets q_tgt [T, R] in [0, 1] and validity mask q_ok [T, R].
+
+    For each ordinary learner decision s_t:
+      - If the game ends before the next decision: exact terminal outcome 0.5 * (mine + 1) in {0, 0.5, 1}.
+      - Else if the game enters a T=3 random burst (`in_mc_rand`) or continues normally: next decision's
+        Expected SARSA value Q_bar(s_{t+1}) = sum_a pi(a|s_{t+1}) Q(s_{t+1}, a).
+      - Strictly respects `ended` and `first` boundaries (zero cross-episode leakage).
+    """
+    T, R = b["valid"].shape
+    dev = b["valid"].device
+    q_exp = b["q_exp"].float()
+    rows_ar = torch.arange(R, device=dev)
+    player_is_p1 = (rows_ar & 1) == 0
+    game = rows_ar // 2
+    opp = rows_ar ^ 1
+
+    ended_all = b["ended"][:, game]
+    o_all = b["outcome"][:, game]
+    mine_s_all = 0.5 * (torch.where(player_is_p1[None, :], o_all, -o_all).float() + 1.0)
+    in_rand_all = b["in_mc_rand"]
+    first_all = b["first"]
+
+    has = boot["valid"] & ~boot["first"]
+    bq = boot["q_exp"].float()
+    opp_has = boot.get("raw_valid", boot["valid"])[opp] & ~boot["first"][opp]
+    use_opp = ~has & opp_has
+    next_q = torch.where(use_opp, 1.0 - bq[opp], bq)
+    has_next = has | use_opp
+
+    q_tgt = torch.zeros(T, R, dtype=torch.float32, device=dev)
+    q_ok = torch.zeros(T, R, dtype=torch.bool, device=dev)
+    for t in range(T - 1, -1, -1):
+        ended = ended_all[t]
+        next_q = torch.where(ended, mine_s_all[t], next_q)
+        has_next = torch.where(ended, torch.ones_like(has_next), has_next)
+
+        valid = b["valid"][t]
+        ord_valid = valid & (~in_rand_all[t])
+        ok_t = ord_valid & has_next
+        q_tgt[t] = torch.where(ok_t, next_q, torch.zeros_like(next_q))
+        q_ok[t] = ok_t
+
+        # Bootstrap preceding turns from q_exp[t] (even at T=3 burst entry so pre-burst turns stay clean)
+        next_q = torch.where(valid, q_exp[t], next_q)
+        has_next = torch.where(valid, torch.ones_like(has_next), has_next)
+        # Never carry across episode start
+        has_next = torch.where(first_all[t], torch.zeros_like(has_next), has_next)
+    return q_tgt, q_ok
+
+
+class TeamExp3:
+    """Pool-prior-balanced Exp3 bandit over the union of all team pools (oak-main / Ataraxos team-selection).
+
+    Initializes to the exact configured pool mixture (`pool_shares` across `pool_sizes`) and mixes annealed
+    exploration with that prior `u_prior`: p_t = (1 - gamma_t) * softmax(log_w) + gamma_t * u_prior.
+    Uses Auer's coupled learning rate eta_t = gamma_t * min(u_prior) so every importance-weighted update
+    eta_t * reward / prob <= 1.0 (immune to rare-team spikes) while shifting mass toward stronger teams.
+    """
+
+    def __init__(
+        self,
+        pool_sizes: tuple[int, ...],
+        pool_shares: tuple[float, ...],
+        gamma: float = 0.20,
+        gamma_floor: float = 0.08,
+        gamma_tau: float = 200_000.0,
+        gamma_decay: float = 0.5,
+    ):
+        self.pool_sizes = tuple(int(n) for n in pool_sizes)
+        self.k = sum(self.pool_sizes)
+        assert self.k > 0, "TeamExp3 requires at least 1 team"
+        u = torch.empty(self.k, dtype=torch.float64)
+        off = 0
+        sh_sum = sum(float(s) for s in pool_shares[:len(self.pool_sizes)])
+        for n, s in zip(self.pool_sizes, pool_shares):
+            p_pool = (float(s) / sh_sum) if sh_sum > 0 else (1.0 / len(self.pool_sizes))
+            u[off:off + n] = p_pool / max(n, 1)
+            off += n
+        u = u / u.sum()
+        self.u_prior = u
+        self.u_min = float(u.min())
+        self.gamma0 = float(gamma)
+        self.gamma_floor = float(gamma_floor)
+        self.gamma_tau = float(gamma_tau)
+        self.gamma_decay = float(gamma_decay)
+        self.log_w = u.clamp_min(1e-12).log()
+        self.log_w -= self.log_w.max()
+        self.rounds = 0
+
+    @property
+    def gamma(self) -> float:
+        if self.gamma_tau <= 0.0:
+            return self.gamma0
+        return max(self.gamma_floor, self.gamma0 * ((1.0 + self.rounds / self.gamma_tau) ** (-self.gamma_decay)))
+
+    @property
+    def eta(self) -> float:
+        return self.gamma * self.u_min
+
+    def probs(self) -> torch.Tensor:
+        q = torch.softmax(self.log_w, dim=0)
+        g = self.gamma
+        p = (1.0 - g) * q + g * self.u_prior
+        return (p / p.sum()).to(torch.float32)
+
+    def effective_n(self) -> float:
+        p = self.probs().double().clamp_min(1e-12)
+        return float(torch.exp(-(p * p.log()).sum()))
+
+    def update(self, team_ids: torch.Tensor, team_probs: torch.Tensor, outcomes: torch.Tensor) -> int:
+        """Update from finished games: team_ids [E, 2] i32, team_probs [E, 2] f32, outcomes [E] i8 in {-1, 0, 1}."""
+        if outcomes.numel() == 0:
+            return 0
+        valid = (team_ids[:, 0] >= 0) & (team_ids[:, 1] >= 0) & (team_ids[:, 0] < self.k) & (team_ids[:, 1] < self.k)
+        valid = valid & (team_probs[:, 0] > 0.0) & (team_probs[:, 1] > 0.0)
+        if not bool(valid.any()):
+            return 0
+        tid = team_ids[valid].long()
+        tp = team_probs[valid].double().clamp_min(1e-12)
+        s = 0.5 * (outcomes[valid].double() + 1.0)
+        rew = torch.stack([s, 1.0 - s], dim=1)
+        eta = self.eta
+        inc = (eta * (rew / tp)).clamp_max(1.0)
+        self.log_w.scatter_add_(0, tid.reshape(-1), inc.reshape(-1))
+        self.log_w -= self.log_w.max()
+        n_rounds = int(tid.numel())
+        self.rounds += n_rounds
+        return n_rounds
+
+    def state_dict(self) -> dict:
+        return {"log_w": self.log_w.cpu(), "rounds": self.rounds, "k": self.k}
+
+    def load_state_dict(self, sd: dict) -> None:
+        if int(sd.get("k", -1)) == self.k and "log_w" in sd:
+            self.log_w = sd["log_w"].to(torch.float64).clone()
+            self.log_w -= self.log_w.max()
+            self.rounds = int(sd.get("rounds", 0))
+
+
 # --------------------------------------------------------------------------- #
 # CollectorV9: League 40/40/20 + Random Temp + Opp Dropout + MC T=3 + Param Noise
 # --------------------------------------------------------------------------- #
@@ -542,9 +689,11 @@ class CollectorV9:
         cfg: LoxiasConfig,
         *,
         act_fn=None,
+        act_q_fn=None,
         act_pol_fn=None,
         act_pol_noisy_fn=None,
         collect_priv: bool = True,
+        track_teams: bool = False,
         unif_frac: float = 0.40,
         pfsp_frac: float = 0.40,
         temp_min: float = 0.7,
@@ -577,9 +726,12 @@ class CollectorV9:
         self.cfg = cfg
         self.n_moves, self.n_species = cfg.n_moves, cfg.n_species
         self.act_fn = act_fn or _act_forward
+        self.act_q_fn = act_q_fn or _act_forward_q
         self.act_pol_fn = act_pol_fn or (act_fn if act_fn is not None else _act_policy_only)
         self.act_pol_noisy_fn = act_pol_noisy_fn or _act_policy_noisy
         self.collect_priv = collect_priv
+        self.track_teams = bool(track_teams)
+        self.use_sarsa_q = bool(cfg.sarsa_q_head)
 
         assert unif_frac >= 0.0 and pfsp_frac >= 0.0 and (unif_frac + pfsp_frac) <= 1.0 + 1e-6
         self.unif_frac = float(unif_frac)
@@ -729,6 +881,8 @@ class CollectorV9:
         self._outcome = torch.zeros(self.turns, G, dtype=torch.int8)
         self._eg_val = torch.zeros(self.turns, R, dtype=torch.float32)
         self._eg_ok = torch.zeros(self.turns, R, dtype=torch.bool)
+        self._ended_teams = torch.full((self.turns, G, 2), -1, dtype=torch.int32) if self.track_teams else None
+        self._ended_probs = torch.zeros((self.turns, G, 2), dtype=torch.float32) if self.track_teams else None
 
         self.buf = {
             "ids": torch.zeros(self.turns, R, e0.IDS, dtype=torch.int16, device=device),
@@ -755,6 +909,10 @@ class CollectorV9:
             "exit_pi_ok": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
             "is_exit_game": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
         }
+        if self.use_sarsa_q:
+            self.buf["q_exp"] = torch.zeros(self.turns, R, dtype=torch.float16, device=device)
+            self.buf["q_spread"] = torch.zeros(self.turns, R, dtype=torch.float16, device=device)
+            self.buf["q_taken"] = torch.zeros(self.turns, R, dtype=torch.float16, device=device)
         if self.collect_priv:
             self.buf["priv_ids"] = torch.zeros(self.turns, R, e0.PRIV_IDS, dtype=torch.int16, device=device)
             self.buf["priv_floats"] = torch.zeros(self.turns, R, e0.PRIV_FLOATS, dtype=torch.float16, device=device)
@@ -977,6 +1135,10 @@ class CollectorV9:
         outcome_i = self.obs[i]["outcome"]
         self._ended[t_prev, g0:g1] = ended_i
         self._outcome[t_prev, g0:g1] = outcome_i
+        if self.track_teams and bool(ended_i.any()):
+            et, ep = self.envs[i].read_ended_teams()
+            self._ended_teams[t_prev, g0:g1] = et
+            self._ended_probs[t_prev, g0:g1] = ep
         if res is not None:
             eg_rows, eg_vals = res
             if eg_rows.numel() > 0:
@@ -1191,8 +1353,9 @@ class CollectorV9:
 
         # Reference policy-head weight scale for Item 7 persistent parameter noise
         min_std = 1.0 / math.sqrt(self.cfg.d)
-        w_mv_std = max(float(model.move_head[1].weight.detach().float().std()), min_std)
-        w_sw_std = max(float(model.switch_head[1].weight.detach().float().std()), min_std)
+        raw_mv_std, raw_sw_std = model.policy_weight_stds()
+        w_mv_std = max(raw_mv_std, min_std)
+        w_sw_std = max(raw_sw_std, min_std)
 
         for t in range(self.turns):
             for i, env in enumerate(self.envs):
@@ -1214,11 +1377,19 @@ class CollectorV9:
 
                 logits = torch.where(legal_m, 0.0, float("-inf"))
                 value = torch.zeros((R_lane, 3), dtype=torch.float32, device=self.device)
+                q_exp_l = torch.full((R_lane,), 0.5, dtype=torch.float32, device=self.device) if self.use_sarsa_q else None
+                q_spread_l = torch.zeros((R_lane,), dtype=torch.float32, device=self.device) if self.use_sarsa_q else None
+                q_prob_l = torch.full((R_lane, 9), 0.5, dtype=torch.float32, device=self.device) if self.use_sarsa_q else None
 
                 # 1) Clean learner rows (all 3 league modes)
                 l_idx = self._learner_idx[i]
                 if l_idx.numel() > 0:
-                    l_logits, l_value = self.act_fn(model, ids[l_idx], floats[l_idx], legal[l_idx], amp)
+                    if self.use_sarsa_q:
+                        l_logits, l_value, l_q = self.act_q_fn(model, ids[l_idx], floats[l_idx], legal[l_idx], amp)
+                        l_q = l_q.float()
+                    else:
+                        l_logits, l_value = self.act_fn(model, ids[l_idx], floats[l_idx], legal[l_idx], amp)
+                        l_q = None
                     l_logits, l_value = l_logits.float(), l_value.float()
                     l_leg_m = legal_m[l_idx]
                     l_bad = torch.isnan(l_logits).any(-1) | ~torch.isfinite(l_logits).any(-1) | ~torch.isfinite(l_value).all(-1)
@@ -1227,6 +1398,14 @@ class CollectorV9:
                     self.bad_rows = self.bad_rows + (l_bad & valid[l_idx]).sum()
                     logits.index_copy_(0, l_idx, l_logits)
                     value.index_copy_(0, l_idx, l_value)
+                    if l_q is not None:
+                        l_qp = torch.sigmoid(torch.where(torch.isfinite(l_q), l_q, torch.zeros_like(l_q)))
+                        l_p1 = torch.softmax(l_logits.masked_fill(~l_leg_m, -1e9), dim=-1).masked_fill(~l_leg_m, 0.0)
+                        l_qexp = (l_p1 * l_qp).sum(dim=-1)
+                        l_qsp = 2.0 * (l_p1 * (l_qp - l_qexp.unsqueeze(-1)).abs()).sum(dim=-1)
+                        q_exp_l.index_copy_(0, l_idx, l_qexp)
+                        q_spread_l.index_copy_(0, l_idx, l_qsp)
+                        q_prob_l.index_copy_(0, l_idx, l_qp)
 
                 # 2) Self-play opponent rows with Item 7 persistent parameter noise (if enabled)
                 sp_idx = self._sp_opp_idx[i]
@@ -1344,6 +1523,10 @@ class CollectorV9:
                 b["in_mc_rand"][t, r0:r1] = in_rand_r
                 b["mc_post"][t, r0:r1] = mc_post_r
                 b["is_exit_game"][t, r0:r1] = exit_row_l
+                if self.use_sarsa_q:
+                    b["q_exp"][t, r0:r1] = q_exp_l.half()
+                    b["q_spread"][t, r0:r1] = q_spread_l.half()
+                    b["q_taken"][t, r0:r1] = q_prob_l.gather(-1, action[:, None]).squeeze(-1).half()
                 if self.collect_priv:
                     b["priv_ids"][t, r0:r1] = pid
                     b["priv_floats"][t, r0:r1] = pfl.half()
@@ -1368,13 +1551,21 @@ class CollectorV9:
         self.last_unif_stats = (int(ended_u.sum()), float((score * ended_u).sum()))
         self.last_pfsp_stats = (int(ended_p.sum()), float((score * ended_p).sum()))
 
-        # Bootstrap value & raw observations for running games (also needed for EMA consistency & MC head)
-        vs, fs_list, ps, b_ids, b_fl, b_leg = [], [], [], [], [], []
+        # Bootstrap value & raw observations for running games (also needed for EMA consistency, MC & SARSA Q heads)
+        vs, fs_list, ps, b_ids, b_fl, b_leg, b_qexp = [], [], [], [], [], [], []
         for i in range(len(self.envs)):
             raw_i = self.obs[i]
             ids, floats, _, legal, valid, _, first = self._prepare_obs(raw_i)
-            _, value = self.act_fn(model, ids, floats, legal, amp)
-            value = value.float()
+            if self.use_sarsa_q:
+                lg_b, value, q_b = self.act_q_fn(model, ids, floats, legal, amp)
+                lg_b, value, q_b = lg_b.float(), value.float(), q_b.float()
+                leg_bm = legal.bool()
+                p1_b = torch.softmax(lg_b.masked_fill(~leg_bm, -1e9), dim=-1).masked_fill(~leg_bm, 0.0)
+                qp_b = torch.sigmoid(torch.where(torch.isfinite(q_b), q_b, torch.zeros_like(q_b)))
+                b_qexp.append((p1_b * qp_b).sum(dim=-1))
+            else:
+                _, value = self.act_fn(model, ids, floats, legal, amp)
+                value = value.float()
             value = torch.where(torch.isfinite(value).all(-1, keepdim=True), value, torch.zeros_like(value))
             vs.append(valid)
             fs_list.append(first)
@@ -1396,6 +1587,8 @@ class CollectorV9:
             "floats": torch.cat(b_fl),
             "legal": torch.cat(b_leg),
         }
+        if self.use_sarsa_q:
+            self.boot["q_exp"] = torch.cat(b_qexp)
         return b
 
 
@@ -1431,14 +1624,19 @@ def flat_ppo_step_v9(
     ref_kl_weight: torch.Tensor,
     belief_mix: torch.Tensor,
     use_bel_mix: bool = False,
+    q_tgt=None,
+    q_ok=None,
+    q_weight: float = 0.0,
+    as_magnet_w: float = 0.0,
 ):
-    """Single compiled flat-batch v9.5 Hybrid PPO + Active 1-Ply QRE ExIt step with zero Dynamo graph breaks."""
+    """Single compiled flat-batch v9.5/v10 PPO + Expected SARSA + Active 1-Ply QRE step with zero Dynamo graph breaks."""
     use_opp = oppact_weight > 0 and hasattr(model, "oppact")
     use_kt = katago_weight > 0 and hasattr(model, "katago_own")
     use_bel = belief_weight > 0 and hasattr(model, "belief_species")
     use_mc = (mc_weight > 0 or cf_weight > 0) and model.has_mc_value()
+    use_q = (q_weight > 0.0) and model.has_sarsa_q() and (q_tgt is not None) and (q_ok is not None)
     use_belin = model.cfg.belief_input
-    need_feat = use_opp or use_kt or use_bel or use_mc
+    need_feat = use_opp or use_kt or use_bel or use_mc or use_q
 
     bel_sp = bel_mv = bel_slot = None
     if use_bel or (use_belin and use_bel_mix):
@@ -1455,12 +1653,14 @@ def flat_ppo_step_v9(
             )
         else:
             out = model(ids, fl_in, legal_u8, features=need_feat)
-        opp_logits = bel_sp_logits = bel_mv_logits = mc_logits = None
+        opp_logits = bel_sp_logits = bel_mv_logits = mc_logits = q_pred = None
         kt_out = None
         if need_feat:
             x = out[2]
             if use_mc:
                 mc_logits = model.mc_value_from_global(x[:, 0])
+            if use_q:
+                q_pred = model.sarsa_q_taken(x, action)
             if use_opp:
                 opp_logits = model.oppact(x[:, 0])
             if use_kt:
@@ -1563,13 +1763,39 @@ def flat_ppo_step_v9(
         cfm = cf_ok.float()
         cf_loss = ((v_pred - cf_val.float()).pow(2) * cfm).sum() / cfm.sum().clamp_min(1.0)
 
+    # Optional 50/50 Attack/Switch hierarchical magnet KL(pi_t1 || rho_as) removing 5/9 switch-prior bias
+    as_mag_loss = torch.zeros((), device=ids.device)
+    if as_magnet_w > 0.0:
+        m_atk = legal[:, :4].float()
+        m_sw = legal[:, 4:].float()
+        n_atk = m_atk.sum(-1, keepdim=True)
+        n_sw = m_sw.sum(-1, keepdim=True)
+        both = (n_atk > 0.5) & (n_sw > 0.5)
+        rho_atk = m_atk * torch.where(both, 0.5 / n_atk.clamp_min(1.0), 1.0 / n_atk.clamp_min(1.0))
+        rho_sw = m_sw * torch.where(both, 0.5 / n_sw.clamp_min(1.0), 1.0 / n_sw.clamp_min(1.0))
+        rho = torch.cat([rho_atk, rho_sw], dim=-1)
+        kl_as = (p_t1 * (logp_t1 - rho.clamp_min(1e-8).log())).masked_fill(~legal, 0.0).sum(-1)
+        as_mag_loss = torch.where(
+            nf_cnt > 0.0,
+            (kl_as * nf_f).sum() / nf_cnt.clamp_min(1.0),
+            torch.zeros_like(nf_cnt),
+        )
+
+    # Expected SARSA Q(s, a) BCE loss (v10)
+    q_loss = torch.zeros((), device=ids.device)
+    if use_q and q_pred is not None:
+        q_bce = F.binary_cross_entropy_with_logits(q_pred.float(), q_tgt.float(), reduction="none")
+        qm = q_ok.float()
+        q_loss = (q_bce * qm).sum() / qm.sum().clamp_min(1.0)
+
     # Optional reference / MMD KL
     kl_r = (p_t1 * (logp_t1 - ref_logp.float())).masked_fill(~legal, 0.0).sum(-1)
     ref_kl_val = (kl_r * sel).sum() / n_pol
 
     loss = (
-        policy_weight * (pol_term + exit_pi_weight * exit_pi_scaled + ent_loss + ref_kl_weight * ref_kl_val)
+        policy_weight * (pol_term + exit_pi_weight * exit_pi_scaled + ent_loss + as_magnet_w * as_mag_loss + ref_kl_weight * ref_kl_val)
         + value_weight * val_loss
+        + q_weight * q_loss
         + cons_weight * cons_loss
         + mc_weight * mc_loss
         + cf_weight * cf_loss
@@ -1624,6 +1850,7 @@ def flat_ppo_step_v9(
         opp_val.detach(),
         kt_val.detach(),
         bel_val.detach(),
+        q_loss.detach(),
     )
 
 
@@ -1670,6 +1897,20 @@ def main() -> None:
     ap.add_argument("--policy-experts", type=int, default=0)
     ap.add_argument("--policy-hidden", type=int, default=0)
     ap.add_argument("--policy-lr-mult", type=float, default=1.0)
+    ap.add_argument("--swiglu", action="store_true", help="v10: Pre-RMSNorm + bias-free SwiGLU transformer blocks")
+    ap.add_argument("--equivariant-roles", action="store_true", help="v10: exact S_4 x S_5 x S_5 slot permutation equivariance")
+    ap.add_argument("--gen1-features", action="store_true", help="v10: zero-ABI Gen 1 PP=0 cliff, 0-PP-masked damage, OHKO/2HKO/50pct, Counter signals")
+    ap.add_argument("--qk-policy", action="store_true", help="v10: matchup-query Q.K policy head over [global, own_act, opp_act, field]")
+    ap.add_argument("--sarsa-q", action="store_true", help="v10: 9-slot Expected SARSA Q(s,a) head")
+    ap.add_argument("--q-weight", type=float, default=1.0, help="v10: Expected SARSA Q-head BCE loss weight")
+    ap.add_argument("--q-filter-keep", type=float, default=0.0, help="v10: unbiased pre-transition Q-spread keep fraction (0=off, e.g. 0.50)")
+    ap.add_argument("--q-filter-floor", type=float, default=0.15, help="v10: uniform random keep floor for low-Q-spread states")
+    ap.add_argument("--q-filter-warmup", type=int, default=20, help="v10: iterations before enabling Q-spread filtering")
+    ap.add_argument("--attack-switch-magnet", type=float, default=0.0, help="v10: 50/50 attack/switch hierarchical KL magnet weight")
+    ap.add_argument("--team-exp3", action="store_true", help="v10: pool-prior-balanced Exp3 adaptive team weighting")
+    ap.add_argument("--team-exp3-gamma", type=float, default=0.20, help="v10: initial Exp3 exploration rate")
+    ap.add_argument("--team-exp3-floor", type=float, default=0.08, help="v10: annealed Exp3 exploration floor")
+    ap.add_argument("--team-exp3-tau", type=float, default=200000.0, help="v10: Exp3 gamma decay timescale in rounds")
 
     # Item 1: Random game temperature
     ap.add_argument("--temp-min", type=float, default=0.7, help="min per-game sampling temperature")
@@ -1826,6 +2067,7 @@ def main() -> None:
             "mc_value_head": True,
             "mc_heads": max(1, int(args.mc_heads)),
             "mc_prior_scale": float(args.mc_prior_scale),
+            "sarsa_q_head": init_ck["cfg"].get("sarsa_q_head", False) or bool(args.sarsa_q),
         })
     else:
         use_belin = not args.no_belief_input
@@ -1845,6 +2087,11 @@ def main() -> None:
             mc_value_head=True,
             mc_heads=max(1, int(args.mc_heads)),
             mc_prior_scale=float(args.mc_prior_scale),
+            swiglu=bool(args.swiglu),
+            equivariant_roles=bool(args.equivariant_roles),
+            gen1_features=bool(args.gen1_features),
+            qk_policy=bool(args.qk_policy),
+            sarsa_q_head=bool(args.sarsa_q),
         )
 
     model = LoxiasModel(cfg).to(device)
@@ -1928,6 +2175,7 @@ def main() -> None:
     use_compile = args.compile == "on" or (args.compile == "auto" and device.type == "cuda")
     step_fn = flat_ppo_step_v9
     act_fn = _act_forward
+    act_q_fn = _act_forward_q
     act_pol_fn = _act_policy_only
     act_pol_noisy_fn = _act_policy_noisy
     ref_logp_fn = _ref_logp_forward
@@ -1936,6 +2184,7 @@ def main() -> None:
         try:
             step_fn = torch.compile(flat_ppo_step_v9, dynamic=False)
             act_fn = torch.compile(_act_forward, dynamic=False)
+            act_q_fn = torch.compile(_act_forward_q, dynamic=False)
             act_pol_fn = torch.compile(_act_policy_only, dynamic=False)
             act_pol_noisy_fn = torch.compile(_act_policy_noisy, dynamic=False)
             ref_logp_fn = torch.compile(_ref_logp_forward, dynamic=False)
@@ -1949,10 +2198,23 @@ def main() -> None:
         scenario_frac=args.scenario_frac,
     )
     pool_sz = envs[0].pool_sizes_multi()
+    team_exp3 = None
+    if args.team_exp3:
+        team_exp3 = TeamExp3(
+            pool_sz, team_shares,
+            gamma=args.team_exp3_gamma, gamma_floor=args.team_exp3_floor, gamma_tau=args.team_exp3_tau,
+        )
+        if ck is not None and "team_exp3" in ck:
+            team_exp3.load_state_dict(ck["team_exp3"])
+        p_init = team_exp3.probs()
+        for e in envs:
+            e.set_team_weights(p_init)
+
     collector = CollectorV9(
         envs, device, args.turns, cfg,
-        act_fn=act_fn, act_pol_fn=act_pol_fn, act_pol_noisy_fn=act_pol_noisy_fn,
+        act_fn=act_fn, act_q_fn=act_q_fn, act_pol_fn=act_pol_fn, act_pol_noisy_fn=act_pol_noisy_fn,
         collect_priv=(cfg.belief_heads or cfg.belief_input),
+        track_teams=(team_exp3 is not None),
         unif_frac=args.unif_frac, pfsp_frac=args.pfsp_frac,
         temp_min=args.temp_min, temp_max=args.temp_max,
         opp_dropout_frac=args.opp_dropout_frac, opp_logit_noise=args.opp_logit_noise,
@@ -2037,6 +2299,8 @@ def main() -> None:
             payload["pool"] = pool.state_dict()
             if pool.externals:
                 payload["pool_ext"] = pool.ext_state_dict()
+        if team_exp3 is not None:
+            payload["team_exp3"] = team_exp3.state_dict()
         torch.save(payload, latest.with_suffix(".tmp"))
         os.replace(latest.with_suffix(".tmp"), latest)
 
@@ -2047,6 +2311,10 @@ def main() -> None:
         val_head_ids |= {id(p) for p in model.mc_value_head.parameters()}
     if model.mc_value_heads is not None:
         val_head_ids |= {id(p) for p in model.mc_value_heads.parameters()}
+    if model.q_move is not None:
+        val_head_ids |= {id(p) for p in model.q_move.parameters()}
+    if model.q_switch is not None:
+        val_head_ids |= {id(p) for p in model.q_switch.parameters()}
     for nm in ("oppact", "katago_own", "katago_opp", "katago_margin", "belief_species", "belief_moves"):
         if hasattr(model, nm):
             val_head_ids |= {id(p) for p in getattr(model, nm).parameters()}
@@ -2059,18 +2327,22 @@ def main() -> None:
     share_fmt = "/".join(f"{100 * s:.1f}%" for s in team_shares)
     sp_frac = max(0.0, 1.0 - args.unif_frac - args.pfsp_frac)
     cd_str = f"cd={args.cooldown_from}+{args.cooldown_iters}({args.cooldown_shape})" if args.cooldown_from > 0 else "plateau"
+    v10_tag = f" swiglu={cfg.swiglu} eq={cfg.equivariant_roles} gen1={cfg.gen1_features} qkp={cfg.qk_policy} qh={cfg.sarsa_q_head}"
+    qf_tag = f" qf={args.q_filter_keep:g}(fl={args.q_filter_floor:g}@it{args.q_filter_warmup})" if (cfg.sarsa_q_head and args.q_filter_keep > 0) else ""
+    as_tag = f" as_mag={args.attack_switch_magnet:g}" if args.attack_switch_magnet > 0 else ""
+    exp3_tag = f" exp3(g={args.team_exp3_gamma:g}->{args.team_exp3_floor:g})" if team_exp3 is not None else ""
     log(out, f"train_v9: LoxiasModel {count_parameters(model):,} params (d={cfg.d} L={cfg.layers} ff={cfg.ff} "
              f"belin={cfg.belief_input}@{cfg.belief_layer} softcap={cfg.softcap:g} mole={cfg.policy_experts}(h={cfg.policy_hidden}) "
-             f"mc_heads={cfg.mc_heads}(prior={cfg.mc_prior_scale:g})) | "
+             f"mc_heads={cfg.mc_heads}(prior={cfg.mc_prior_scale:g}){v10_tag}) | "
              f"T=[{args.temp_min:g},{args.temp_max:g}] league={int(round(100*args.unif_frac))}/{int(round(100*args.pfsp_frac))}/{int(round(100*sp_frac))} "
-             f"(n={args.pool_size},cap={args.pool_wr_cap:g},ext={ext_names}) ent_floor={args.entropy_floor:g}(w={args.entropy_floor_w:g}) "
+             f"(n={args.pool_size},cap={args.pool_wr_cap:g},ext={ext_names}) ent_floor={args.entropy_floor:g}(w={args.entropy_floor_w:g}){as_tag}{qf_tag} "
              f"opp_drop={args.opp_dropout_frac:g}(sig={args.opp_logit_noise:g}) "
              f"mc_rand={args.mc_rand_frac:g}(t{args.mc_rand_start_min}-{args.mc_rand_start_max},len={args.mc_rand_min}-{args.mc_rand_max}@T={args.mc_rand_temp:g},w={args.mc_weight:g}) "
              f"cons(k={cons_ks},w={args.cons_weight:g}) "
              f"exit1p(g={args.exit_game_frac:g},w={args.exit_worlds},skip={args.exit_skip_prior:g},pi_w={args.exit_pi_weight:g},cf_w={args.cf_weight:g}) "
              f"param_noise={args.opp_param_noise:g} | "
              f"opt={args.optimizer}(r={args.muon_lr_ratio:g}) sched={args.lr_schedule}({cd_str}) "
-             f"bs={args.batch_size}x{args.accum}x{args.epochs}ep teams={pool_sz}({share_fmt}); "
+             f"bs={args.batch_size}x{args.accum}x{args.epochs}ep teams={pool_sz}({share_fmt}){exp3_tag}; "
              f"{args.games}x{args.turns} on {device} ({threads}t)")
 
     if state["iteration"] == 0 and args.eval_every > 0:
@@ -2106,6 +2378,17 @@ def main() -> None:
                 pg, ps = collector.last_pfsp_stats
                 pool.update_entry(unif_entry, ug, us)
                 pool.update_entry(pfsp_entry, pg, ps)
+            if team_exp3 is not None and collector._ended_teams is not None:
+                e_mask_cpu = collector._ended
+                if bool(e_mask_cpu.any()):
+                    team_exp3.update(
+                        collector._ended_teams[e_mask_cpu],
+                        collector._ended_probs[e_mask_cpu],
+                        collector._outcome[e_mask_cpu],
+                    )
+                    p_new = team_exp3.probs()
+                    for e in envs:
+                        e.set_team_weights(p_new)
             t_act = time.time() - t0
 
             # GAE advantages & value targets (gamma = 1, cleanly truncated at mid-game T=3 random bursts)
@@ -2167,6 +2450,12 @@ def main() -> None:
             )
             # Item 6: Multistep EMA consistency targets (k in {1, 2, 4}, terminal when reached)
             cons_tgt, cons_ok = compute_consistency_targets(v_ema, v_ema_boot, b, boot, generator=cons_gen, ks=cons_ks)
+            # v10: 1-step Expected SARSA targets Q_tgt in [0, 1]
+            if cfg.sarsa_q_head:
+                q_tgt, q_ok = compute_sarsa_targets(b, boot)
+            else:
+                q_tgt = torch.zeros_like(cons_tgt)
+                q_ok = torch.zeros_like(cons_ok)
             t_ema = time.time() - t_ema0
 
             # Exclude T=3 random prefix turns from PPO/value training; exclude Active ExIt searched games from PPO surrogate
@@ -2176,6 +2465,23 @@ def main() -> None:
                 adv_v, eligible, args.adv_cap_quantile, args.filter_quantile, args.filter_min,
                 "rms", adv_norm=args.adv_norm, adv_z_clip=args.adv_z_clip, adv_target_rms=args.adv_target_rms,
             )
+            q_corr = 0.0
+            q_sp_mean = 0.0
+            if cfg.sarsa_q_head and bool(eligible.any()):
+                qs_el = b["q_spread"][eligible].float()
+                q_sp_mean = float(qs_el.mean())
+                qa_el = (b["q_taken"][eligible].float() - b["q_exp"][eligible].float()) * 2.0
+                av_el = adv_v[eligible].float()
+                if qa_el.numel() > 16:
+                    qa_c = qa_el - qa_el.mean()
+                    av_c = av_el - av_el.mean()
+                    denom = (qa_c.norm() * av_c.norm()).clamp_min(1e-8)
+                    q_corr = float((qa_c * av_c).sum() / denom)
+                # v10: Unbiased pre-transition Q-spread filtering S_1(s_t) + uniform random floor
+                if args.q_filter_keep > 0.0 and args.q_filter_keep < 1.0 and it > args.q_filter_warmup:
+                    thr = torch.quantile(qs_el, 1.0 - float(args.q_filter_keep))
+                    u_fl = torch.rand(keep.shape, generator=gen, device=device) < float(args.q_filter_floor)
+                    keep = keep & ((b["q_spread"].float() >= thr) | u_fl)
             kt = (
                 katago_targets(b["ids"], b["floats"], train_mask, b["first"], b["ended"], b["outcome"])
                 if (args.katago_weight > 0 and cfg.katago_heads)
@@ -2206,6 +2512,8 @@ def main() -> None:
             f_mc_w = _sel(mc_w)
             f_cons_tgt = _sel(cons_tgt)
             f_cons_ok = _sel(cons_ok)
+            f_q_tgt = _sel(q_tgt)
+            f_q_ok = _sel(q_ok)
             f_cf_val = _sel(b["cf_val"])
             f_cf_ok = _sel(b["cf_ok"])
             f_exit_pi = _sel(b["exit_pi"])
@@ -2256,7 +2564,7 @@ def main() -> None:
             t_pol_w = torch.tensor(0.0 if warm else 1.0, dtype=torch.float32, device=device)
             t_ref_kl = torch.tensor(args.mmd_kl if (mmd_model is not None and not warm) else 0.0, dtype=torch.float32, device=device)
             t_bel_mix = torch.tensor(0.0, dtype=torch.float32, device=device)
-            keys = ("loss", "vce", "mc", "mc_std", "cons", "cf", "expi", "entl", "clip", "kl", "ent", "hnorm", "ref_kl", "opp", "kt", "bel", "skipped")
+            keys = ("loss", "vce", "qce", "mc", "mc_std", "cons", "cf", "expi", "entl", "clip", "kl", "ent", "hnorm", "ref_kl", "opp", "kt", "bel", "skipped")
             sums = {k: zero for k in keys}
             ran_steps = 0
             early_stopped = False
@@ -2288,7 +2596,7 @@ def main() -> None:
                             ref_lp = mb_lp.float()
                         (
                             loss_p, vce_p, mc_p, mcs_p, cons_p, cf_p, expi_p, entl_p, clp_p, kl_p,
-                            ent_p, hn_p, ref_p, opp_p, kt_p, bel_p,
+                            ent_p, hn_p, ref_p, opp_p, kt_p, bel_p, qce_p,
                         ) = step_fn(
                             model, mb_ids, mb_fl, mb_leg, f_frc[ix], f_act[ix], mb_lp, mb_lp, f_temp[ix],
                             f_adv[ix], f_tgt_v[ix], f_keep[ix],
@@ -2304,10 +2612,12 @@ def main() -> None:
                             args.cons_weight, args.cf_weight, args.exit_pi_weight,
                             args.oppact_weight, args.katago_weight, args.belief_weight,
                             t_ref_kl, t_bel_mix, False,
+                            f_q_tgt[ix], f_q_ok[ix], args.q_weight if cfg.sarsa_q_head else 0.0, args.attack_switch_magnet,
                         )
                         (loss_p / parts).backward()
                         step_loss = step_loss + loss_p.detach() / parts
                         st["vce"] = st["vce"] + vce_p / parts
+                        st["qce"] = st["qce"] + qce_p / parts
                         st["mc"] = st["mc"] + mc_p / parts
                         st["mc_std"] = st["mc_std"] + mcs_p / parts
                         st["cons"] = st["cons"] + cons_p / parts
@@ -2406,18 +2716,20 @@ def main() -> None:
                 return f"{nm}:{100 * ent_dict['wr']:.0f}%/{ent_dict['games']}g"
 
             league_note = f" | lg(n={len(pool)} U={_lbl(unif_entry)} P={_lbl(pfsp_entry)})" if pool is not None else ""
+            q_note = f" qce {sums['qce'] / steps:.4f}(r={q_corr:+.2f},sp={q_sp_mean:.3f})" if cfg.sarsa_q_head else ""
+            exp3_note = f" | exp3(Neff={team_exp3.effective_n():,.0f},g={team_exp3.gamma:.2f})" if team_exp3 is not None else ""
             cd_tag = "[CD]" if in_cooldown else ""
             mult_note = f"x{lr_mult_used:.2f}" if abs(state["lr_mult"] - lr_mult_used) < 1e-6 else f"x{lr_mult_used:.2f}->{state['lr_mult']:.2f}"
             gpu_note = gpu.report([(t0, t0 + t_act, "act"), (t1, t1 + t_tr, "tr")])
             log(out, f"iter {it}{cd_tag} dec {n_dec:,} (kept {int(f_keep.sum()):,}, ex {ex_dec_cnt:,}/sr {cf_cnt:,}, mc_post {mc_post_cnt:,}, x{adv_scale:.3f}) "
                      f"games {games_it:,} ({gps:,.0f} g/s, {dps:,.0f} dec/s) | "
-                     f"vce {sums['vce'] / steps:.4f} mc {sums['mc'] / steps:.4f}({100*mc_exact_frac:.0f}%ex,sd={sums['mc_std'] / steps:.3f}) "
+                     f"vce {sums['vce'] / steps:.4f}{q_note} mc {sums['mc'] / steps:.4f}({100*mc_exact_frac:.0f}%ex,sd={sums['mc_std'] / steps:.3f}) "
                      f"cons {sums['cons'] / steps:.4f}({100*cons_cov:.0f}%) cf {sums['cf'] / steps:.4f} expi {sums['expi'] / steps:.4f} | "
                      f"H {sums['ent'] / steps:.3f} Hn {sums['hnorm'] / steps:.3f} LH {sums['entl'] / steps:.4f} "
                      f"clip {sums['clip'] / steps:.3f} KL {kl_step:.4f}/{kl_iter:.4f} | "
                      f"opp {sums['opp'] / steps:.4f} kt {sums['kt'] / steps:.4f} bel {sums['bel'] / steps:.4f} | "
                      f"lr {lr:.2e}({mult_note}) steps {steps}{'!' if early_stopped else ''} | "
-                     f"act {t_act:.1f}s ema {t_ema:.1f}s tr {t_tr:.1f}s mem {mem:.1f}GiB{gpu_note}{league_note}")
+                     f"act {t_act:.1f}s ema {t_ema:.1f}s tr {t_tr:.1f}s mem {mem:.1f}GiB{gpu_note}{league_note}{exp3_note}")
 
             cd_end_it = (args.cooldown_from + args.cooldown_iters - 1) if args.cooldown_from > 0 else -1
             save_now = (args.save_every > 0 and it % args.save_every == 0)
