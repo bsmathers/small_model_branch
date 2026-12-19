@@ -454,7 +454,8 @@ class LoxiasModel(nn.Module):
             raw_logits = torch.cat([mv_l, sw_l], dim=-1)
             if self.cfg.softcap > 0.0:
                 raw_logits = self.cfg.softcap * torch.tanh(raw_logits / self.cfg.softcap)
-            logits = raw_logits.masked_fill(legal == 0, float("-inf"))
+            mask_val = -1e9 if self.training else float("-inf")
+            logits = raw_logits.masked_fill(legal == 0, mask_val)
             if return_gate:
                 return logits, None
             return logits
@@ -491,7 +492,8 @@ class LoxiasModel(nn.Module):
             exp_logp = torch.log_softmax(exp_logits.masked_fill(~legal_m, -1e9), dim=1)  # [B, 9, K]
             gate_logp = torch.log_softmax(self.policy_gate(g_tok).float(), dim=-1)  # [B, K]
             logits = torch.logsumexp(exp_logp + gate_logp.unsqueeze(1), dim=-1)  # [B, 9]
-            logits = logits.masked_fill(legal == 0, float("-inf"))
+            mask_val = -1e9 if self.training else float("-inf")
+            logits = logits.masked_fill(legal == 0, mask_val)
             if return_gate:
                 return logits, gate_logp
             return logits

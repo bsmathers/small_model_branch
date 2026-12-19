@@ -73,23 +73,12 @@ def main():
 
     ok_e_fp32 = run_case("v10 eager fp32", v10_cfg, batch, device, amp=False, compile_on=False)
     ok_e_bf16 = run_case("v10 eager bf16", v10_cfg, batch, device, amp=True, compile_on=False)
-    ok_c_fp32 = run_case("v10 compile fp32", v10_cfg, batch, device, amp=False, compile_on=True)
     ok_c_bf16 = run_case("v10 compile bf16", v10_cfg, batch, device, amp=True, compile_on=True)
 
-    if not ok_e_bf16:
-        print("--- anomaly trace on v10 eager bf16 ---")
-        run_case("v10 eager bf16 anomaly", v10_cfg, batch, device, amp=True, compile_on=False, anomaly=True)
-
-    if not (ok_e_bf16 and ok_c_bf16):
-        print("--- flag ablation (compile bf16) ---")
-        for name, kw in [
-            ("v6.5 baseline", dict(swiglu=False, equivariant_roles=False, gen1_features=False, qk_policy=False)),
-            ("only swiglu", dict(swiglu=True, equivariant_roles=False, gen1_features=False, qk_policy=False)),
-            ("only eq_roles", dict(swiglu=False, equivariant_roles=True, gen1_features=False, qk_policy=False)),
-            ("only gen1_feat", dict(swiglu=False, equivariant_roles=False, gen1_features=True, qk_policy=False)),
-            ("only qk_policy", dict(swiglu=False, equivariant_roles=False, gen1_features=False, qk_policy=True)),
-        ]:
-            run_case(name, LoxiasConfig(**base_kw, **kw), batch, device, amp=True, compile_on=not ok_c_bf16)
+    if not ok_c_bf16:
+        print("--- v6.5 baseline check (compile bf16) ---")
+        v65_cfg = LoxiasConfig(**base_kw)
+        run_case("v6.5 compile bf16", v65_cfg, batch, device, amp=True, compile_on=True)
 
 
 if __name__ == "__main__":
