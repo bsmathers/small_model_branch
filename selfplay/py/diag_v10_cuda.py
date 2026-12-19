@@ -30,8 +30,8 @@ def run_case(label: str, cfg: LoxiasConfig, batch: tuple, device: torch.device, 
                 torch.tensor(0.3, device=device), amp, 1.0, 0.1, 0.15, 0.08,
             )
             loss.backward()
-        gn = float(torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0))
         bad = [n for n, p in m.named_parameters() if p.grad is not None and not bool(torch.isfinite(p.grad).all())]
+        gn = float(torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0))
         print(f"  [{label:26s}] loss={float(loss.detach()):.4f} pk={float(pk):.4f} gn={gn:.4g} n_bad={len(bad)} bad[:5]={bad[:5]}")
         return len(bad) == 0 and torch.isfinite(torch.tensor(gn))
     except Exception as e:  # noqa: BLE001

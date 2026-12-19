@@ -632,10 +632,10 @@ class LoxiasModel(nn.Module):
             mh = F.silu(self.own_mv_pool(torch.cat(mv_f, dim=-1)))
             pm_f = own_mv_pres_b.to(dt).unsqueeze(-1)
             mh_sum = (mh * pm_f).sum(dim=2)
-            any_mv = own_mv_pres_b.any(dim=2, keepdim=True).to(mh.dtype)
-            # silu(z) >= -0.2785 -> (mh + 1) >= 0.72 > 0, so zero-masking avoids -1e4 sentinels in amax backward
-            mh_max = torch.where(own_mv_pres_b.unsqueeze(-1), mh + 1.0, torch.zeros_like(mh)).amax(dim=2) - any_mv
-            own_parts.extend([mh_sum.to(dt), mh_max.to(dt)])
+            # Smooth self-gated max pool (strictly S_4-invariant; avoids Inductor amax backward NaNs on tied masks)
+            mh_w = torch.sigmoid(mh.float()) * pm_f.float()
+            mh_pool = ((mh.float() * mh_w).sum(dim=2) / mh_w.sum(dim=2).clamp_min(1e-4)).to(dt)
+            own_parts.extend([mh_sum.to(dt), mh_pool])
             if dm_for_mon is not None:
                 # vs opp active [B, 6, 8] + max/mean over alive revealed opp bench [B, 6, 16]
                 opp_bm = opp_alive_rev_b[:, 1:6].to(dt)[:, None, :, None]  # [B, 1, 5, 1]
@@ -678,9 +678,9 @@ class LoxiasModel(nn.Module):
             omh = F.silu(self.opp_mv_pool(torch.cat(omv_f, dim=-1)))
             opm_f = opp_mv_pres_b.to(dt).unsqueeze(-1)
             omh_sum = (omh * opm_f).sum(dim=2)
-            any_omv = opp_mv_pres_b.any(dim=2, keepdim=True).to(omh.dtype)
-            omh_max = torch.where(opp_mv_pres_b.unsqueeze(-1), omh + 1.0, torch.zeros_like(omh)).amax(dim=2) - any_omv
-            opp_parts.extend([omh_sum.to(dt), omh_max.to(dt)])
+            omh_w = torch.sigmoid(omh.float()) * opm_f.float()
+            omh_pool = ((omh.float() * omh_w).sum(dim=2) / omh_w.sum(dim=2).clamp_min(1e-4)).to(dt)
+            opp_parts.extend([omh_sum.to(dt), omh_pool])
             if dm_for_mon is not None:
                 dm_t = dm_for_mon.transpose(-3, -2)  # [B, 6_opp, 6_own, 8]
                 own_bm = own_alive_b[:, 1:6].to(dt)[:, None, :, None]  # [B, 1, 5, 1]
@@ -746,7 +746,7 @@ class LoxiasModel(nn.Module):
                 f["last"],
             ], dim=-1)
             tokens.append(self.last_in(last_in)[:, None, :])
-        role_emb = self.role_types[self._role_idx] if self.role_types is not None else self.role
+        role_emb = F.embedding(self._role_idx, self.role_types) if self.role_types is not None else self.role
         x = torch.cat(tokens, dim=1) + role_emb
 
         attn_bias = None

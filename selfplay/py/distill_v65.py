@@ -544,13 +544,9 @@ def main() -> None:
                     bel_sum += float(bl)
                     n_steps += 1
                 elif not logged_nan:
-                    bad_p = [
-                        n for n, p in student.named_parameters()
-                        if p.grad is not None and not bool(torch.isfinite(p.grad).all())
-                    ][:6]
                     log(out, f"WARN iter {it} step {s}: skipped non-finite update (loss={float(loss.detach()):.4g} "
                              f"pk={float(pk):.4g} vc={float(vc):.4g} opp={float(op):.4g} kt={float(kl_k):.4g} bel={float(bl):.4g} "
-                             f"gn={float(gn):.4g} bad_grads={bad_p})")
+                             f"gn={float(gn):.4g})")
                     logged_nan = True
             t_tr = time.time() - t1
             state["iteration"] = it
