@@ -29,6 +29,7 @@ cd "$REPO_ROOT"
 
 export PYTHONUNBUFFERED=1
 export PYTHONPATH="$REPO_ROOT:${PYTHONPATH:-}"
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 
 PYTHON=${PYTHON:-$(command -v python || command -v python3)}
 [ -n "$PYTHON" ] || { echo "ERROR: no python or python3 found"; exit 1; }
@@ -283,14 +284,14 @@ if [ "$DEV_TYPE" = "cuda" ] && [ "$BS_SET_BY_USER" = "0" ]; then
   if [ "$GPU_INT" -lt 14 ]; then
     BS=2048; ACCUM=8; DISTILL_BS=2048
     say "detected <14 GiB GPU -> auto-tuned BS=$BS ACCUM=$ACCUM DISTILL_BS=$DISTILL_BS"
-  elif [ "$GPU_INT" -ge 22 ]; then
-    # RTX 3090 (24 GiB) / 4090 (24 GiB) / 5090 (32 GiB) / A100: large microbatch saturates Tensor Cores
+  elif [ "$GPU_INT" -ge 30 ]; then
+    # RTX 5090 (32 GiB) / A100 / L40S: 17.5M v10 fits BS=8192 comfortably
     BS=8192; ACCUM=2; DISTILL_BS=4096
-    say "detected >=22 GiB GPU -> auto-tuned BS=$BS ACCUM=$ACCUM"
+    say "detected >=30 GiB GPU -> auto-tuned BS=$BS ACCUM=$ACCUM"
   else
-    # RTX 4070 Ti Super / 4080 (16 GiB): BS=4096x4 keeps VRAM ~11-13 GiB
+    # RTX 3090 / 4090 (24 GiB) & 4070 Ti S / 4080 (16 GiB): BS=4096x4 keeps VRAM ~10-11 GiB (same 16k eff batch)
     BS=4096; ACCUM=4; DISTILL_BS=4096
-    say "detected 14-21 GiB GPU -> auto-tuned BS=$BS ACCUM=$ACCUM"
+    say "detected 14-29 GiB GPU -> auto-tuned BS=$BS ACCUM=$ACCUM"
   fi
 fi
 
