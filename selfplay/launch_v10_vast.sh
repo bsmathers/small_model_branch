@@ -133,12 +133,9 @@ stop_running() {
   local pids
   pids=$(pgrep -f "train_v9\.py $RL_DIR|distill_v65\.py $DISTILL_DIR" || true)
   if [ -n "$pids" ]; then
-    echo "sending SIGTERM to v10 process ($pids) for clean latest.pt save..."
-    kill -TERM $pids 2>/dev/null || true
-    for _ in $(seq 1 60); do
-      pgrep -f "train_v9\.py $RL_DIR|distill_v65\.py $DISTILL_DIR" >/dev/null || break
-      sleep 1
-    done
+    echo "sending SIGKILL to v10 process ($pids)..."
+    kill -KILL $pids 2>/dev/null || true
+    sleep 1
   fi
 }
 
