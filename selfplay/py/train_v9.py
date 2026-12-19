@@ -669,7 +669,7 @@ class TeamExp3:
 
     def load_state_dict(self, sd: dict) -> None:
         if int(sd.get("k", -1)) == self.k and "log_w" in sd:
-            self.log_w = sd["log_w"].to(torch.float64).clone()
+            self.log_w = sd["log_w"].detach().to(device="cpu", dtype=torch.float64).clone()
             self.log_w -= self.log_w.max()
             self.rounds = int(sd.get("rounds", 0))
 
