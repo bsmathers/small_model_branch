@@ -520,6 +520,7 @@ def main() -> None:
             t1 = time.time()
             kl_sum = vce_sum = opp_sum = kt_sum = bel_sum = 0.0
             n_steps = 0
+            logged_nan = False
             for s in range(n_full):
                 ix = perm[s * bs:(s + 1) * bs]
                 opt.zero_grad(set_to_none=True)
@@ -542,6 +543,15 @@ def main() -> None:
                     kt_sum += float(kl_k)
                     bel_sum += float(bl)
                     n_steps += 1
+                elif not logged_nan:
+                    bad_p = [
+                        n for n, p in student.named_parameters()
+                        if p.grad is not None and not bool(torch.isfinite(p.grad).all())
+                    ][:6]
+                    log(out, f"WARN iter {it} step {s}: skipped non-finite update (loss={float(loss.detach()):.4g} "
+                             f"pk={float(pk):.4g} vc={float(vc):.4g} opp={float(op):.4g} kt={float(kl_k):.4g} bel={float(bl):.4g} "
+                             f"gn={float(gn):.4g} bad_grads={bad_p})")
+                    logged_nan = True
             t_tr = time.time() - t1
             state["iteration"] = it
             state["seen"] += n_dec

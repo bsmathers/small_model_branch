@@ -81,8 +81,7 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if hasattr(F, "rms_norm"):
-            return F.rms_norm(x, (x.shape[-1],), self.weight.to(x.dtype), self.eps)
+        # Compute in explicit fp32 (avoids PyTorch CUDA Inductor bf16 F.rms_norm backward NaNs; fuses into 1 Triton kernel)
         xf = x.float()
         y = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return (y * self.weight.float()).to(x.dtype)
@@ -439,20 +438,20 @@ class LoxiasModel(nn.Module):
         exact per-example weight/query perturbations (v9 item 7)."""
         if self.pol_q is not None:
             assert field_tok is not None and own_act_tok is not None and opp_act_tok is not None
-            q = self.pol_q(torch.cat([g_tok, own_act_tok, opp_act_tok, field_tok], dim=-1))  # [B, d]
-            km = self.pol_km(move_toks)    # [B, 4, d]
-            ks = self.pol_ks(switch_toks)  # [B, 5, d]
+            q = self.pol_q(torch.cat([g_tok, own_act_tok, opp_act_tok, field_tok], dim=-1)).float()  # [B, d]
+            km = self.pol_km(move_toks).float()    # [B, 4, d]
+            ks = self.pol_ks(switch_toks).float()  # [B, 5, d]
             scale = self.cfg.d ** -0.5
             if policy_noise is not None:
                 dW_mv, db_mv, dW_sw, db_sw = policy_noise
-                q_mv = q + dW_mv[:, 0].to(q.dtype)
-                q_sw = q + dW_sw[:, 0].to(q.dtype)
-                mv_l = (q_mv.unsqueeze(1) * km).sum(-1) * scale + self.pol_bm + db_mv[:, 0:1].to(q.dtype)
-                sw_l = (q_sw.unsqueeze(1) * ks).sum(-1) * scale + self.pol_bs + db_sw[:, 0:1].to(q.dtype)
+                q_mv = q + dW_mv[:, 0].float()
+                q_sw = q + dW_sw[:, 0].float()
+                mv_l = (q_mv.unsqueeze(1) * km).sum(-1) * scale + self.pol_bm.float() + db_mv[:, 0:1].float()
+                sw_l = (q_sw.unsqueeze(1) * ks).sum(-1) * scale + self.pol_bs.float() + db_sw[:, 0:1].float()
             else:
-                mv_l = (q.unsqueeze(1) * km).sum(-1) * scale + self.pol_bm
-                sw_l = (q.unsqueeze(1) * ks).sum(-1) * scale + self.pol_bs
-            raw_logits = torch.cat([mv_l, sw_l], dim=-1).float()
+                mv_l = (q.unsqueeze(1) * km).sum(-1) * scale + self.pol_bm.float()
+                sw_l = (q.unsqueeze(1) * ks).sum(-1) * scale + self.pol_bs.float()
+            raw_logits = torch.cat([mv_l, sw_l], dim=-1)
             if self.cfg.softcap > 0.0:
                 raw_logits = self.cfg.softcap * torch.tanh(raw_logits / self.cfg.softcap)
             logits = raw_logits.masked_fill(legal == 0, float("-inf"))
@@ -631,9 +630,10 @@ class LoxiasModel(nn.Module):
             mh = F.silu(self.own_mv_pool(torch.cat(mv_f, dim=-1)))
             pm_f = own_mv_pres_b.to(dt).unsqueeze(-1)
             mh_sum = (mh * pm_f).sum(dim=2)
-            any_mv = own_mv_pres_b.any(dim=2, keepdim=True).to(dt)
-            mh_max = mh.masked_fill(~own_mv_pres_b.unsqueeze(-1), -1e4).amax(dim=2) * any_mv
-            own_parts.extend([mh_sum, mh_max])
+            any_mv = own_mv_pres_b.any(dim=2, keepdim=True).to(mh.dtype)
+            # silu(z) >= -0.2785 -> (mh + 1) >= 0.72 > 0, so zero-masking avoids -1e4 sentinels in amax backward
+            mh_max = torch.where(own_mv_pres_b.unsqueeze(-1), mh + 1.0, torch.zeros_like(mh)).amax(dim=2) - any_mv
+            own_parts.extend([mh_sum.to(dt), mh_max.to(dt)])
             if dm_for_mon is not None:
                 # vs opp active [B, 6, 8] + max/mean over alive revealed opp bench [B, 6, 16]
                 opp_bm = opp_alive_rev_b[:, 1:6].to(dt)[:, None, :, None]  # [B, 1, 5, 1]
@@ -676,9 +676,9 @@ class LoxiasModel(nn.Module):
             omh = F.silu(self.opp_mv_pool(torch.cat(omv_f, dim=-1)))
             opm_f = opp_mv_pres_b.to(dt).unsqueeze(-1)
             omh_sum = (omh * opm_f).sum(dim=2)
-            any_omv = opp_mv_pres_b.any(dim=2, keepdim=True).to(dt)
-            omh_max = omh.masked_fill(~opp_mv_pres_b.unsqueeze(-1), -1e4).amax(dim=2) * any_omv
-            opp_parts.extend([omh_sum, omh_max])
+            any_omv = opp_mv_pres_b.any(dim=2, keepdim=True).to(omh.dtype)
+            omh_max = torch.where(opp_mv_pres_b.unsqueeze(-1), omh + 1.0, torch.zeros_like(omh)).amax(dim=2) - any_omv
+            opp_parts.extend([omh_sum.to(dt), omh_max.to(dt)])
             if dm_for_mon is not None:
                 dm_t = dm_for_mon.transpose(-3, -2)  # [B, 6_opp, 6_own, 8]
                 own_bm = own_alive_b[:, 1:6].to(dt)[:, None, :, None]  # [B, 1, 5, 1]
