@@ -71,14 +71,19 @@ def main():
     base_kw = dict(d=384, layers=8, ff=1024, emb=32, last_token=True, qk_norm=True, belief_input=True, belief_layer=3, softcap=30.0)
     v10_cfg = LoxiasConfig(**base_kw, swiglu=True, equivariant_roles=True, gen1_features=True, qk_policy=True, sarsa_q_head=True)
 
-    ok_e_fp32 = run_case("v10 eager fp32", v10_cfg, batch, device, amp=False, compile_on=False)
-    ok_e_bf16 = run_case("v10 eager bf16", v10_cfg, batch, device, amp=True, compile_on=False)
     ok_c_bf16 = run_case("v10 compile bf16", v10_cfg, batch, device, amp=True, compile_on=True)
 
     if not ok_c_bf16:
-        print("--- v6.5 baseline check (compile bf16) ---")
-        v65_cfg = LoxiasConfig(**base_kw)
-        run_case("v6.5 compile bf16", v65_cfg, batch, device, amp=True, compile_on=True)
+        print("--- single-flag ablation (compile bf16) ---")
+        for name, kw in [
+            ("only swiglu", dict(swiglu=True)),
+            ("only eq_roles", dict(equivariant_roles=True)),
+            ("only gen1_feat", dict(gen1_features=True)),
+            ("only qk_policy", dict(qk_policy=True)),
+            ("v10 no swiglu", dict(swiglu=False, equivariant_roles=True, gen1_features=True, qk_policy=True)),
+            ("v10 no qk_policy", dict(swiglu=True, equivariant_roles=True, gen1_features=True, qk_policy=False)),
+        ]:
+            run_case(name, LoxiasConfig(**base_kw, **kw), batch, device, amp=True, compile_on=True)
 
 
 if __name__ == "__main__":
