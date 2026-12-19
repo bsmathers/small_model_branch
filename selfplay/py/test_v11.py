@@ -153,7 +153,11 @@ def test_2_dueling_q_and_checkpoint_buffers():
 
     # Verify persistent buffers survive state_dict save/load
     sd = model.state_dict()
-    for buf_k in ("_g1_sp_stats", "_g1_mv_meta", "_g1_sp_roles", "_g1_pair_threat", "_g1_sp_cooccur"):
+    for buf_k in (
+        "_g1_sp_stats", "_g1_sp_types", "_g1_type_chart", "_g1_mv_meta", "_g1_mv_extra",
+        "_g1_sp_roles", "_g1_pair_threat", "_g1_sp_cooccur",
+        "_g1_sp_set_mvs", "_g1_sp_set_w", "_g1_sp_set_roles", "_g1_sp_set_dmg",
+    ):
         assert buf_k in sd, f"missing persistent buffer {buf_k}"
     m2 = LoxiasModel(cfg).eval()
     m2.load_state_dict(sd, strict=True)
@@ -174,19 +178,22 @@ def test_3_ht_subsample_unbiased_gradients():
     model = LoxiasModel(cfg)
     model.train()
 
-    # Build realistic synthetic rollout targets on the N real board states
+    # Build realistic non-degenerate RL targets (win/loss correlated with board HP balance, never 1/3 cancelling noise)
     with torch.no_grad():
         lg0, _ = model(ids, floats, legal)
         lp0 = torch.log_softmax(lg0.masked_fill(legal == 0, -1e9), dim=-1)
+    f_sp = split_floats(floats)
+    hp_diff = f_sp["own"][..., 0].mean(-1) - f_sp["opp"][..., 1].mean(-1)
+    p_win = torch.sigmoid(2.5 * hp_diff + 0.3 * torch.randn(N))
+    tgt_v = torch.stack([p_win, 1.0 - p_win, torch.zeros_like(p_win)], dim=-1)
     forced = legal.sum(-1) <= 1
     action = torch.multinomial(lp0.exp().masked_fill(legal == 0, 0.0).clamp_min(1e-8), 1).squeeze(-1)
     temp = torch.ones(N)
-    adv = torch.randn(N) * 0.15
-    tgt_v = torch.softmax(torch.randn(N, 3), dim=-1)
+    adv = (0.15 * hp_diff + 0.15 * torch.randn(N))
     keep = ~forced
     mc_tgt = tgt_v.clone()
     mc_w = torch.ones(N)
-    cons_tgt = torch.tanh(torch.randn(N))
+    cons_tgt = (2.0 * p_win - 1.0)
     cons_ok = torch.ones(N, dtype=torch.bool)
     cf_val = torch.zeros(N)
     cf_ok = torch.zeros(N, dtype=torch.bool)
@@ -195,7 +202,7 @@ def test_3_ht_subsample_unbiased_gradients():
     is_exit = torch.zeros(N, dtype=torch.bool)
     oppact = torch.full((N,), cfg.n_oppact - 1, dtype=torch.int16)
     z_kt = torch.zeros(N)
-    q_tgt = torch.rand(N)
+    q_tgt = p_win.clone()
     q_ok = torch.ones(N, dtype=torch.bool)
     t_pol = torch.tensor(1.0)
     t_zero = torch.tensor(0.0)

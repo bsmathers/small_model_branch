@@ -234,10 +234,18 @@ class LoxiasModel(nn.Module):
         if gp:
             tbl = load_gen1_tables()
             self.register_buffer("_g1_sp_stats", tbl["sp_stats"], persistent=True)              # [152, 6]
+            self.register_buffer("_g1_sp_types", tbl["sp_types"], persistent=True)              # [152, 2]
+            self.register_buffer("_g1_type_chart", tbl["type_chart"].reshape(-1), persistent=True)  # [225]
             self.register_buffer("_g1_mv_meta", tbl["mv_meta"], persistent=True)                # [168, 12]
+            self.register_buffer("_g1_mv_extra", tbl["mv_extra"], persistent=True)              # [168, 5]
             self.register_buffer("_g1_sp_roles", tbl["sp_roles"], persistent=True)              # [152, 8]
             self.register_buffer("_g1_pair_threat", tbl["pair_threat"].reshape(-1, 2), persistent=True)  # [152*152, 2]
             self.register_buffer("_g1_sp_cooccur", tbl["sp_cooccur"], persistent=True)          # [152, 6]
+            self.register_buffer("_g1_sp_set_mvs", tbl["sp_set_mvs"], persistent=True)          # [152, 16, 4]
+            self.register_buffer("_g1_sp_set_w", tbl["sp_set_w"], persistent=True)              # [152, 16]
+            self.register_buffer("_g1_sp_set_roles", tbl["sp_set_roles"], persistent=True)      # [152, 16, 8]
+            # Transpose [opp_sp, K, own_sp] -> [opp_sp * 152 + own_sp, K] for single F.embedding lookup
+            self.register_buffer("_g1_sp_set_dmg", tbl["sp_set_dmg"].permute(0, 2, 1).contiguous().reshape(-1, tbl["sp_set_w"].shape[1]), persistent=True)
             self.register_buffer(
                 "_g1_boost_mult",
                 torch.tensor([0.25, 0.28, 0.33, 0.40, 0.50, 0.66, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0], dtype=torch.float32),
@@ -250,14 +258,14 @@ class LoxiasModel(nn.Module):
             opp_mv_in_w = cfg.emb + (1 if cfg.extra_features else 0) + (2 if cfg.gen1_features else 0) + (12 if gp else 0)
             self.own_mv_pool = nn.Linear(own_mv_in_w, mv_pool_d)
             self.opp_mv_pool = nn.Linear(opp_mv_in_w, mv_pool_d)
-            move_w = cfg.emb + 1 + 1 + (3 if cfg.damage_matrix else 0) + (6 if cfg.gen1_features else 0) + (18 if gp else 0)
+            move_w = cfg.emb + 1 + 1 + (3 if cfg.damage_matrix else 0) + (6 if cfg.gen1_features else 0) + (28 if gp else 0)
             own_w = (
                 cfg.emb + 1 + cfg.status_emb + 1 + 4
                 + 2 * mv_pool_d
                 + (24 if cfg.damage_matrix else 0)
                 + (2 if cfg.extra_features else 0)
                 + (3 if cfg.gen1_features else 0)
-                + (11 if gp else 0)
+                + (17 if gp else 0)
             )
             opp_w = (
                 1 + cfg.emb + 1 + cfg.status_emb + 1 + 4
@@ -265,27 +273,27 @@ class LoxiasModel(nn.Module):
                 + (24 if cfg.damage_matrix else 0)
                 + (2 if cfg.extra_features else 0)
                 + (3 if cfg.gen1_features else 0)
-                + (20 if gp else 0)
+                + (26 if gp else 0)
             )
         else:
             self.own_mv_pool = None
             self.opp_mv_pool = None
-            move_w = cfg.emb + 1 + 1 + (6 if cfg.damage_matrix else 0) + (6 if cfg.gen1_features else 0) + (18 if gp else 0)
+            move_w = cfg.emb + 1 + 1 + (6 if cfg.damage_matrix else 0) + (6 if cfg.gen1_features else 0) + (28 if gp else 0)
             own_w = (
                 cfg.emb + 1 + cfg.status_emb + 1 + 4 + 4 * (cfg.emb + 1)
                 + (48 if cfg.damage_matrix else 0)
                 + (2 if cfg.extra_features else 0)
                 + (11 if cfg.gen1_features else 0)
-                + (11 if gp else 0)
+                + (17 if gp else 0)
             )
             opp_w = (
                 1 + cfg.emb + 1 + cfg.status_emb + 1 + 4 + 4 * cfg.emb
                 + (48 if cfg.damage_matrix else 0)
                 + (6 if cfg.extra_features else 0)
                 + (11 if cfg.gen1_features else 0)
-                + (20 if gp else 0)
+                + (26 if gp else 0)
             )
-        field_w = 39 + (15 if cfg.extra_features else 0) + (7 if cfg.gen1_features else 0) + (8 if gp else 0)
+        field_w = 39 + (15 if cfg.extra_features else 0) + (7 if cfg.gen1_features else 0) + (10 if gp else 0)
 
         self.move_in = nn.Linear(move_w, d)
         self.own_in = nn.Linear(own_w, d)
@@ -319,7 +327,7 @@ class LoxiasModel(nn.Module):
             self.role_types = None
 
         if cfg.pair_bias and cfg.damage_matrix:
-            pb_in = 12 if gp else 8
+            pb_in = 15 if gp else 8
             self.pair_bias = nn.Linear(pb_in, cfg.heads, bias=False)
             nn.init.zeros_(self.pair_bias.weight)
         else:
@@ -631,7 +639,7 @@ class LoxiasModel(nn.Module):
             own_pp_zero = own_pp_low = opp_pp_zero = opp_pp_low = None
             dm_eff = dm
 
-        # v11 static Gen 1 lookup tables: move metadata, species stats/crit, 6x6 speed matrix & RBY OU set-guess priors
+        # v11 static Gen 1 lookup tables: move metadata, species stats/crit, 6x6 speed matrix & K=16 Bayesian set priors
         if gp:
             own_sp_c = i["own_species"].clamp(0, self.cfg.n_species - 1)
             opp_sp_c = i["opp_species"].clamp(0, self.cfg.n_species - 1)
@@ -657,7 +665,8 @@ class LoxiasModel(nn.Module):
             spe_tie_mat = (spe_diff.abs() <= 1e-4).to(dt) * both_pair
             opp_faster_mat = (spe_diff < -1e-4).to(dt) * both_pair
 
-            # Baked RBY OU unrevealed-move pairwise incoming threat [B, 6_own, 6_opp, 2]
+            # Exact K=16 conditional Bayesian set posterior P(set k | opp_species, revealed_moves)
+            k_sets = self._g1_sp_set_w.shape[1]
             opp_n_rev_mv = opp_mv_pres_b.to(dt).sum(dim=-1)  # [B, 6]
             is_ditto_rev = (opp_sp_c == 23) & (opp_n_rev_mv >= 1.0)
             opp_unrev_frac = torch.where(
@@ -665,12 +674,49 @@ class LoxiasModel(nn.Module):
                 torch.zeros_like(opp_n_rev_mv),
                 ((4.0 - opp_n_rev_mv).clamp(0.0, 4.0) / 4.0) * opp_alive_rev_b.to(dt),
             )  # [B, 6]
+            set_mvs = F.embedding(opp_sp_c, self._g1_sp_set_mvs.reshape(self.cfg.n_species, -1)).view(b, 6, k_sets, 4)
+            set_w = F.embedding(opp_sp_c, self._g1_sp_set_w).to(dt)  # [B, 6, K]
+            matches_r = (opp_mv_c[:, :, None, :, None] == set_mvs[:, :, :, None, :]).any(dim=-1) | (opp_mv_c[:, :, None, :] == 0)
+            compat = matches_r.all(dim=-1).to(dt)                    # [B, 6, K]
+            raw_post = set_w * compat
+            post_sum = raw_post.sum(dim=-1, keepdim=True)
+            post_w = torch.where(post_sum > 1e-6, raw_post / post_sum.clamp_min(1e-6), set_w)  # [B, 6, K]
+            has_set_prior = (set_w.sum(dim=-1, keepdim=True) > 1e-6)
+
+            set_roles = F.embedding(opp_sp_c, self._g1_sp_set_roles.reshape(self.cfg.n_species, -1)).view(b, 6, k_sets, 8).to(dt)
+            cond_roles_k = (post_w.unsqueeze(-1) * set_roles).sum(dim=2)  # [B, 6, 8]
+            marg_roles = F.embedding(opp_sp_c, self._g1_sp_roles).to(dt)
+            cond_roles = torch.where(has_set_prior, cond_roles_k, marg_roles)
+
             pair_idx = opp_sp_c[:, None, :] * self.cfg.n_species + own_sp_c[:, :, None]         # [B, 6, 6]
             pair_th_raw = F.embedding(pair_idx, self._g1_pair_threat).to(dt)                    # [B, 6, 6, 2]
-            pair_th_eff = pair_th_raw * opp_unrev_frac[:, None, :, None] * both_pair.unsqueeze(-1)
+            set_dmg_pair = F.embedding(pair_idx, self._g1_sp_set_dmg).to(dt)                    # [B, 6, 6, K]
+            cond_dmg_raw = (set_dmg_pair * post_w[:, None, :, :]).sum(dim=-1)                   # [B, 6, 6]
+            cond_dmg_use = torch.where(has_set_prior[:, None, :, 0], cond_dmg_raw, pair_th_raw[..., 0])
+            cond_pair_dmg_unrev = cond_dmg_use * opp_unrev_frac[:, None, :] * both_pair         # [B, 6, 6]
+            pair_crit_unrev = pair_th_raw[..., 1] * opp_unrev_frac[:, None, :] * both_pair      # [B, 6, 6]
+            pair_th_eff = torch.stack([cond_pair_dmg_unrev, pair_crit_unrev], dim=-1)           # [B, 6, 6, 2]
+
+            # 6x6 1v1 trade race (hits-to-KO & wins_1v1_race) combining revealed + conditional unrevealed threats
+            if dm_eff is not None:
+                own_best_ij = dm_eff[..., :4].amax(dim=-1) * both_pair
+                opp_best_ij = torch.maximum(dm_eff[..., 4:8].amax(dim=-1), cond_pair_dmg_unrev) * both_pair
+            else:
+                own_best_ij = torch.zeros((b, 6, 6), dtype=dt, device=ids.device)
+                opp_best_ij = cond_pair_dmg_unrev
+            own_inv_htk = (own_best_ij / f["opp"][..., 1][:, None, :].clamp_min(1e-3)).clamp(0.0, 2.0) * both_pair
+            opp_inv_htk = (opp_best_ij / f["own"][..., 0][:, :, None].clamp_min(1e-3)).clamp(0.0, 2.0) * both_pair
+            own_htk = torch.ceil(1.0 / own_inv_htk.clamp_min(0.1))
+            opp_htk = torch.ceil(1.0 / opp_inv_htk.clamp_min(0.1))
+            wins_1v1_mat = torch.where(
+                own_htk < opp_htk,
+                torch.ones_like(own_faster_mat),
+                torch.where(own_htk > opp_htk, torch.zeros_like(own_faster_mat), own_faster_mat + 0.5 * spe_tie_mat),
+            ) * both_pair
         else:
             own_sp_st = opp_sp_st = own_mv_meta = opp_mv_meta = None
             own_faster_mat = spe_tie_mat = opp_faster_mat = opp_unrev_frac = pair_th_eff = None
+            cond_roles = own_best_ij = opp_best_ij = own_inv_htk = opp_inv_htk = wins_1v1_mat = None
 
         # Active move tokens [B, 4, d]
         act_mv_pp = own_pp[:, 0, :, None]  # [B, 4, 1]
@@ -715,6 +761,7 @@ class LoxiasModel(nn.Module):
             ])
         if gp:
             act_meta = own_mv_meta[:, 0]  # [B, 4, 12]
+            act_mv_ex = F.embedding(own_mv_c[:, 0], self._g1_mv_extra).to(dt) * act_mv_pres  # [B, 4, 5]
             if dm_eff is not None:
                 if not self.cfg.gen1_features:
                     opp_act_hp = (f["opp"][..., 1] * opp_act_norm).sum(dim=1, keepdim=True).clamp_min(1e-3)
@@ -724,13 +771,78 @@ class LoxiasModel(nn.Module):
                 guar_2hko = (2.0 * min_dmg_act >= opp_act_hp).to(dt).unsqueeze(-1)
                 breaks_50_guar = (min_dmg_act > 0.50).to(dt).unsqueeze(-1)
                 exp_acc_dmg = (dmg_vs_act * act_meta[..., 1]).unsqueeze(-1)
-                hbeam_clean_ko = (act_meta[..., 4:5] * guar_ohko)
+                hbeam_clean_ko = act_meta[..., 4:5] * guar_ohko
             else:
                 z4 = torch.zeros((b, 4, 1), dtype=dt, device=ids.device)
+                opp_act_hp = torch.ones((b, 1), dtype=dt, device=ids.device)
+                dmg_vs_act = torch.zeros((b, 4), dtype=dt, device=ids.device)
                 guar_ohko = guar_2hko = breaks_50_guar = exp_acc_dmg = hbeam_clean_ko = z4
+
             act_crit_base = own_sp_st[:, 0:1, 5:6]  # [B, 1, 1]
             mv_crit = (act_crit_base * (1.0 + 7.0 * act_meta[..., 9:10])).clamp_max(255.0 / 256.0) * act_mv_pres
-            move_parts.extend([act_meta, guar_ohko, guar_2hko, breaks_50_guar, exp_acc_dmg, hbeam_clean_ko, mv_crit])
+
+            # Exact Gen 1 Level-200 Critical Hit max-roll damage (ignores boosts & Reflect/Light Screen!)
+            opp_act_sp_id = (opp_sp_c.float() * opp_act_norm.float()).sum(dim=1).round().long().clamp(0, self.cfg.n_species - 1)
+            opp_act_st = F.embedding(opp_act_sp_id, self._g1_sp_stats).to(dt)   # [B, 6]
+            own_act_ty = F.embedding(own_sp_c[:, 0], self._g1_sp_types)         # [B, 2]
+            opp_act_ty = F.embedding(opp_act_sp_id, self._g1_sp_types)          # [B, 2]
+            mv_t_idx = act_mv_ex[..., 0].round().long().clamp(0, 14)            # [B, 4]
+            e1 = F.embedding(mv_t_idx * 15 + opp_act_ty[:, 0:1], self._g1_type_chart.unsqueeze(-1)).squeeze(-1).to(dt)
+            e2 = F.embedding(mv_t_idx * 15 + opp_act_ty[:, 1:2], self._g1_type_chart.unsqueeze(-1)).squeeze(-1).to(dt)
+            eff_mv = torch.where(opp_act_ty[:, 0:1] == opp_act_ty[:, 1:2], e1, e1 * e2)
+            stab_mv = torch.where((mv_t_idx == own_act_ty[:, 0:1]) | (mv_t_idx == own_act_ty[:, 1:2]),
+                                  torch.full_like(eff_mv, 1.5), torch.ones_like(eff_mv))
+            is_phys_mv = act_mv_ex[..., 1] > 0.5
+            a_raw_atk = torch.where(is_phys_mv, own_sp_st[:, 0:1, 1], own_sp_st[:, 0:1, 3]) * 512.0
+            d_raw_def = torch.where(is_phys_mv, opp_act_st[:, 2:3], opp_act_st[:, 3:4]) * 512.0
+            d_raw_def = torch.where((act_meta[..., 3] > 0.5) & is_phys_mv, (d_raw_def * 0.5).clamp_min(1.0), d_raw_def.clamp_min(1.0))
+            d_raw_hp = (opp_act_st[:, 0:1] * 512.0).clamp_min(1.0)
+            bp_mv = act_meta[..., 0] * 200.0
+            live_mv = (own_mv_pres_b[:, 0] & (own_pp[:, 0] > 1e-6) & (opp_act_w.sum(dim=1, keepdim=True) > 0.5)).to(dt)
+            crit_calc = ((((82.0 * bp_mv * a_raw_atk / d_raw_def) / 50.0).clamp_max(997.0) + 2.0) * stab_mv * eff_mv / d_raw_hp).clamp(0.0, 1.5)
+            crit_max_dmg = torch.where(bp_mv > 1.0, crit_calc, dmg_vs_act) * live_mv
+
+            # Exact Gen 1 linear [217..255]/255 roll KO probabilities & total KO / 2HKO odds
+            acc_mv = act_meta[..., 1]
+            p_reg_ko = ((dmg_vs_act - opp_act_hp) / (0.15 * dmg_vs_act + 1e-6)).clamp(0.0, 1.0) * (dmg_vs_act > 1e-4).to(dt)
+            p_crit_ko = ((crit_max_dmg - opp_act_hp) / (0.15 * crit_max_dmg + 1e-6)).clamp(0.0, 1.0) * (crit_max_dmg > 1e-4).to(dt)
+            mc_f = mv_crit.squeeze(-1)
+            p_total_ko = acc_mv * ((1.0 - mc_f) * p_reg_ko + mc_f * p_crit_ko)
+            p_2hko = ((2.0 * dmg_vs_act - opp_act_hp) / (0.30 * dmg_vs_act + 1e-6)).clamp(0.0, 1.0) * acc_mv * acc_mv * (dmg_vs_act > 1e-4).to(dt)
+
+            # Gen 1 status-immunity & clause-aware effective proc probabilities
+            opp_act_has_st = ((i["opp_status"] > 0).to(dt) * opp_act_norm).sum(dim=1, keepdim=True)  # [B, 1]
+            opp_act_nost = (1.0 - opp_act_has_st).clamp(0.0, 1.0) * (opp_act_w.sum(dim=1, keepdim=True) > 0.5).to(dt)
+            opp_is_norm = ((opp_act_ty[:, 0:1] == 0) | (opp_act_ty[:, 1:2] == 0)).to(dt)
+            opp_is_gnd = ((opp_act_ty[:, 0:1] == 4) | (opp_act_ty[:, 1:2] == 4)).to(dt)
+            opp_is_gho = ((opp_act_ty[:, 0:1] == 7) | (opp_act_ty[:, 1:2] == 7)).to(dt)
+            opp_is_fir = ((opp_act_ty[:, 0:1] == 8) | (opp_act_ty[:, 1:2] == 8)).to(dt)
+            opp_is_ice = ((opp_act_ty[:, 0:1] == 13) | (opp_act_ty[:, 1:2] == 13)).to(dt)
+            opp_slp_cl = f["extra"][:, 57:58] if self.cfg.extra_features else torch.zeros((b, 1), dtype=dt, device=ids.device)
+            opp_frz_cl = f["extra"][:, 59:60] if self.cfg.extra_features else torch.zeros((b, 1), dtype=dt, device=ids.device)
+
+            is_status_para = (bp_mv <= 1.0) & (act_mv_ex[..., 2] > 0.5)   # Thunder Wave / Stun Spore / Glare (hits Ground in Gen 1!)
+            is_norm_para = (bp_mv > 1.0) & (mv_t_idx == 0) & (act_mv_ex[..., 2] > 0.05)  # Body Slam (blocked by Normal/Ghost!)
+            is_elec_para = (bp_mv > 1.0) & (mv_t_idx == 11) & (act_mv_ex[..., 2] > 0.05) # Tbolt/Thunder (blocked by Ground!)
+            can_para_m = torch.where(
+                is_status_para,
+                torch.ones_like(eff_mv),
+                torch.where(is_norm_para, (1.0 - opp_is_norm) * (1.0 - opp_is_gho), torch.where(is_elec_para, 1.0 - opp_is_gnd, torch.ones_like(eff_mv))),
+            )
+            eff_para_p = acc_mv * act_mv_ex[..., 2] * can_para_m * opp_act_nost * live_mv
+            eff_sleep_p = acc_mv * act_meta[..., 5] * (1.0 - opp_slp_cl) * opp_act_nost * live_mv
+            eff_freeze_p = acc_mv * act_mv_ex[..., 3] * (1.0 - opp_frz_cl) * (1.0 - opp_is_ice) * opp_act_nost * live_mv
+            eff_burn_p = acc_mv * act_mv_ex[..., 4] * (1.0 - opp_is_fir) * opp_act_nost * live_mv
+            own_act_hp = f["own"][:, 0, 0:1]
+            boom_val = act_meta[..., 3] * (1.0 - opp_is_gho) * p_total_ko * (opp_act_hp - own_act_hp + 0.5) * live_mv
+
+            move_parts.extend([
+                act_meta, guar_ohko, guar_2hko, breaks_50_guar, exp_acc_dmg, hbeam_clean_ko, mv_crit,
+                crit_max_dmg.unsqueeze(-1), p_reg_ko.unsqueeze(-1), p_crit_ko.unsqueeze(-1),
+                p_total_ko.unsqueeze(-1), p_2hko.unsqueeze(-1),
+                eff_para_p.unsqueeze(-1), eff_sleep_p.unsqueeze(-1), eff_freeze_p.unsqueeze(-1),
+                eff_burn_p.unsqueeze(-1), boom_val.unsqueeze(-1),
+            ])
         move_t = self.move_in(torch.cat(move_parts, dim=-1))
 
         # Pairwise damage tensor (sorted per 4 moves when equivariant_roles=True for exact move-slot invariance)
@@ -796,9 +908,31 @@ class LoxiasModel(nn.Module):
             own_is_rec = own_mv_meta[..., 2]  # [B, 6, 4]
             own_rec_pp = (own_pp * own_is_rec).sum(-1, keepdim=True) / own_is_rec.sum(-1, keepdim=True).clamp_min(1.0)
             own_outsp_act = ((own_faster_mat + 0.5 * spe_tie_mat) * opp_act_norm[:, None, :]).sum(dim=2, keepdim=True)
-            own_frac_outsp = (own_faster_mat + 0.5 * spe_tie_mat).sum(dim=2, keepdim=True) / opp_alive_rev_b.to(dt).sum(dim=1, keepdim=True).unsqueeze(-1).clamp_min(1.0)
+            opp_alive_cnt = opp_alive_rev_b.to(dt).sum(dim=1, keepdim=True).unsqueeze(-1).clamp_min(1.0)
+            own_frac_outsp = (own_faster_mat + 0.5 * spe_tie_mat).sum(dim=2, keepdim=True) / opp_alive_cnt
             own_prior_in_act = (pair_th_eff * opp_act_norm[:, None, :, None]).sum(dim=2)  # [B, 6, 2]
-            own_parts.extend([own_sp_st, own_rec_pp, own_outsp_act, own_frac_outsp, own_prior_in_act])
+            opp_best_vs_own_act = (opp_best_ij * opp_act_norm[:, None, :]).sum(dim=2, keepdim=True)  # [B, 6, 1]
+            hits_taken_sw = torch.where(own_outsp_act > 0.5, torch.ones_like(own_outsp_act), torch.full_like(own_outsp_act, 2.0))
+            own_safe_sw = (f["own"][..., 0:1] - opp_best_vs_own_act * hits_taken_sw).clamp(-1.0, 1.0) * own_alive_b.to(dt).unsqueeze(-1)
+            own_wins_act = (wins_1v1_mat * opp_act_norm[:, None, :]).sum(dim=2, keepdim=True)
+            own_walls_rec = ((own_rec_pp > 1e-6) & (opp_best_vs_own_act < 0.45) & own_alive_b.unsqueeze(-1)).to(dt)
+            if self.cfg.extra_features:
+                own_ex_slp = f["extra"][..., 0:12].unflatten(-1, (6, 2))
+                own_slp_k = own_ex_slp[..., 0:1] * 7.0
+                own_is_rst = own_ex_slp[..., 1:2] > 0.5
+                own_p_wake = torch.where(
+                    (i["own_status"] == 1).unsqueeze(-1),
+                    torch.where(own_is_rst, (own_slp_k >= 0.9).to(dt), 1.0 / (7.0 - own_slp_k).clamp(1.0, 7.0)),
+                    torch.zeros((b, 6, 1), dtype=dt, device=ids.device),
+                )
+            else:
+                own_p_wake = torch.zeros((b, 6, 1), dtype=dt, device=ids.device)
+            own_swp_ready = (own_alive_b & (i["own_status"] == 0) & (own_frac_outsp.squeeze(-1) >= 0.99)).to(dt).unsqueeze(-1)
+            own_swp_ko = (((own_inv_htk >= 0.5) & (own_faster_mat > 0.5)).to(dt).sum(dim=2, keepdim=True) / opp_alive_cnt) * own_alive_b.to(dt).unsqueeze(-1)
+            own_parts.extend([
+                own_sp_st, own_rec_pp, own_outsp_act, own_frac_outsp, own_prior_in_act,
+                own_safe_sw, own_wins_act, own_walls_rec, own_p_wake, own_swp_ready, own_swp_ko,
+            ])
         own_t = self.own_in(torch.cat(own_parts, dim=-1))
 
         # 6 opponent Pokemon tokens [B, 6, d]
@@ -852,9 +986,10 @@ class LoxiasModel(nn.Module):
             opp_is_rec = opp_mv_meta[..., 2]  # [B, 6, 4]
             opp_rec_pp = (opp_pp * opp_is_rec).sum(-1, keepdim=True) / opp_is_rec.sum(-1, keepdim=True).clamp_min(1.0)
             opp_outsp_act = (opp_faster_mat[:, 0, :] + 0.5 * spe_tie_mat[:, 0, :]).unsqueeze(-1)  # [B, 6, 1]
-            opp_frac_outsp = (opp_faster_mat + 0.5 * spe_tie_mat).sum(dim=1, keepdim=True).transpose(1, 2) / own_alive_b.to(dt).sum(dim=1, keepdim=True).unsqueeze(-1).clamp_min(1.0)
+            own_alive_cnt = own_alive_b.to(dt).sum(dim=1, keepdim=True).unsqueeze(-1).clamp_min(1.0)
+            opp_frac_outsp = (opp_faster_mat + 0.5 * spe_tie_mat).sum(dim=1, keepdim=True).transpose(1, 2) / own_alive_cnt
             opp_prior_act = pair_th_eff[:, 0, :, :]  # [B, 6, 2]
-            # Conditioned role threat: max(revealed move role with PP>0, unrev_frac * P(role | species))
+            # Exact Bayesian conditioned role threat: max(revealed live move role, unrev_frac * P(role | species, revealed))
             opp_mv_live = (opp_mv_pres_b & (opp_pp > 1e-6)).to(dt) if self.cfg.extra_features else opp_mv_pres_b.to(dt)
             om_live = opp_mv_meta * opp_mv_live.unsqueeze(-1)  # [B, 6, 4, 12]
             rev_roles = torch.stack([
@@ -867,11 +1002,30 @@ class LoxiasModel(nn.Module):
                 (om_live[..., 10] < -0.5).to(dt).amax(dim=2),       # counter
                 om_live[..., 11].amax(dim=2),                       # setup/screen
             ], dim=-1)  # [B, 6, 8]
-            prior_roles = F.embedding(opp_sp_c, self._g1_sp_roles).to(dt) * opp_unrev_frac.unsqueeze(-1)
+            prior_roles = cond_roles * opp_unrev_frac.unsqueeze(-1)
             opp_role_threat = torch.maximum(rev_roles, prior_roles) * opp_alive_rev_b.to(dt).unsqueeze(-1)
+
+            own_best_vs_opp = own_best_ij[:, 0, :].unsqueeze(-1)    # [B, 6, 1]
+            opp_hits_sw = torch.where(opp_outsp_act > 0.5, torch.ones_like(opp_outsp_act), torch.full_like(opp_outsp_act, 2.0))
+            opp_safe_sw = (f["opp"][..., 1:2] - own_best_vs_opp * opp_hits_sw).clamp(-1.0, 1.0) * opp_alive_rev_b.to(dt).unsqueeze(-1)
+            opp_wins_act = (1.0 - wins_1v1_mat[:, 0, :]).unsqueeze(-1) * (own_alive_b[:, 0:1] & opp_alive_rev_b).to(dt).unsqueeze(-1)
+            opp_walls_rec = (((opp_rec_pp > 1e-6) | (opp_role_threat[..., 3:4] > 0.5)) & (own_best_vs_opp < 0.45) & opp_alive_rev_b.unsqueeze(-1)).to(dt)
+            if opp_extra is not None:
+                opp_slp_k = opp_extra[..., 4:5] * 7.0
+                opp_is_rst = opp_extra[..., 5:6] > 0.5
+                opp_p_wake = torch.where(
+                    (i["opp_status"] == 1).unsqueeze(-1),
+                    torch.where(opp_is_rst, (opp_slp_k >= 0.9).to(dt), 1.0 / (7.0 - opp_slp_k).clamp(1.0, 7.0)),
+                    torch.zeros((b, 6, 1), dtype=dt, device=ids.device),
+                )
+            else:
+                opp_p_wake = torch.zeros((b, 6, 1), dtype=dt, device=ids.device)
+            opp_swp_ready = (opp_alive_rev_b & (i["opp_status"] == 0) & (opp_frac_outsp.squeeze(-1) >= 0.99)).to(dt).unsqueeze(-1)
+            opp_swp_ko = (((opp_inv_htk >= 0.5) & (opp_faster_mat > 0.5)).to(dt).sum(dim=1, keepdim=True).transpose(1, 2) / own_alive_cnt) * opp_alive_rev_b.to(dt).unsqueeze(-1)
             opp_parts.extend([
                 opp_sp_st, opp_rec_pp, opp_unrev_frac.unsqueeze(-1),
                 opp_outsp_act, opp_frac_outsp, opp_prior_act, opp_role_threat,
+                opp_safe_sw, opp_wins_act, opp_walls_rec, opp_p_wake, opp_swp_ready, opp_swp_ko,
             ])
         opp_t = self.opp_in(torch.cat(opp_parts, dim=-1))
 
@@ -910,7 +1064,14 @@ class LoxiasModel(nn.Module):
             seen_lax = (opp_sp_c == 128).any(dim=-1, keepdim=True).to(dt)
             seen_mask = torch.cat([1.0 - seen_tau, 1.0 - seen_cha, 1.0 - seen_lax, torch.ones((b, 3), dtype=dt, device=ids.device)], dim=-1)
             unseen_prior = co_mean * seen_mask * opp_unseen_frac
-            field_parts.extend([own_tot_rec, opp_tot_rec, unseen_prior])
+            # Open Sleep Clause danger (ours un-slept + opp has live/unseen sleeper) & opportunity (opp un-slept + we have live sleeper)
+            own_slp_cl = f["extra"][:, 56:57] if self.cfg.extra_features else torch.zeros((b, 1), dtype=dt, device=ids.device)
+            opp_slp_cl_f = f["extra"][:, 57:58] if self.cfg.extra_features else torch.zeros((b, 1), dtype=dt, device=ids.device)
+            opp_has_slp = torch.maximum(opp_role_threat[..., 1].amax(dim=1, keepdim=True), unseen_prior[:, 3:4])
+            own_has_slp = (((own_mv_meta[..., 5] > 0.5) & (own_pp > 1e-6)).any(dim=-1) & own_alive_b).any(dim=-1, keepdim=True).to(dt)
+            slp_danger = (1.0 - own_slp_cl) * opp_has_slp
+            slp_opp = (1.0 - opp_slp_cl_f) * own_has_slp
+            field_parts.extend([own_tot_rec, opp_tot_rec, unseen_prior, slp_danger, slp_opp])
         field_t = self.field_in(torch.cat(field_parts, dim=-1))[:, None, :]
 
         # Assemble 18 (or 19 with last_token) tokens: [global, field, 4 moves, 6 own, 6 opp(, last)]
@@ -930,7 +1091,10 @@ class LoxiasModel(nn.Module):
         attn_bias = None
         if self.pair_bias is not None and dm_for_mon is not None:
             if gp:
-                pb_in = torch.cat([dm_for_mon, pair_th_eff, own_faster_mat.unsqueeze(-1), spe_tie_mat.unsqueeze(-1)], dim=-1)
+                pb_in = torch.cat([
+                    dm_for_mon, pair_th_eff, own_faster_mat.unsqueeze(-1), spe_tie_mat.unsqueeze(-1),
+                    own_inv_htk.unsqueeze(-1), opp_inv_htk.unsqueeze(-1), wins_1v1_mat.unsqueeze(-1),
+                ], dim=-1)
             else:
                 pb_in = dm_for_mon
             pb = self.pair_bias(pb_in).permute(0, 3, 1, 2)  # [B, H, 6, 6]

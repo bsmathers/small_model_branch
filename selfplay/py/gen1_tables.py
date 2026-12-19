@@ -1,14 +1,21 @@
-"""Static Gen 1 RBY OU feature & set-guess prior tables for LoxiasModel (v11).
+"""Static Gen 1 RBY OU feature & conditional Bayesian set-guess prior tables for LoxiasModel (v11).
 
 Precomputes and loads compact, zero-ABI lookup tensors from `pkmn/engine` Gen 1 data and
 our RBY OU team pools (`superpool`, `hl_05_26`, `strong_teams2`):
-  - `sp_stats`    [152, 6]      : L100 max-DV/StatExp [hp, atk, def, spc, spe]/512 + crit_rate
-  - `mv_meta`     [168, 12]     : [bp/200, acc, recovery, explosion, hbeam, sleep, para, freeze, trap, high_crit, prio, setup]
-  - `sp_roles`    [152, 8]      : P(species carries role) for [explosion, sleep, para, recovery, freeze, trap, counter, setup]
-  - `pair_threat` [152, 152, 2] : E_set[max incoming dmg] & E_set[crit-weighted threat] for (opp_species, own_species)
-  - `sp_cooccur`  [152, 6]      : P(team with species s also has [tauros, chansey, snorlax, sleeper, exploder, twave_user])
+  - `sp_stats`    [152, 6]        : L100 max-DV/StatExp [hp, atk, def, spc, spe]/512 + crit_rate
+  - `sp_types`    [152, 2]        : int64 Gen 1 type1, type2 indices in 0..14 (0=Normal..14=Dragon)
+  - `type_chart`  [15, 15]        : float32 exact Gen 1 effectiveness chart (0.0, 0.5, 1.0, 2.0)
+  - `mv_meta`     [168, 12]       : [bp/200, acc, recovery, explosion, hbeam, sleep, para, freeze, trap, high_crit, prio, setup]
+  - `mv_extra`    [168, 5]        : [move_type_idx, is_physical, para_proc, freeze_proc, burn_proc]
+  - `sp_roles`    [152, 8]        : marginal P(species carries [explosion, sleep, para, recovery, freeze, trap, counter, setup])
+  - `pair_threat` [152, 152, 2]   : marginal E_set[max incoming dmg] & E_set[crit-weighted threat]
+  - `sp_cooccur`  [152, 6]        : P(team with species s also has [tauros, chansey, snorlax, sleeper, exploder, twave_user])
+  - `sp_set_mvs`  [152, 16, 4]    : int64 move IDs of top-16 canonical RBY OU sets per species (for exact Bayesian conditioning)
+  - `sp_set_w`    [152, 16]       : float32 normalized prior weights of those top-16 sets
+  - `sp_set_roles`[152, 16, 8]    : float32 exact 8-role binary vector per canonical set
+  - `sp_set_dmg`  [152, 16, 152]  : float16 max accuracy-weighted incoming damage of set k of opp_sp against own_sp
 
-Running this file directly regenerates `selfplay/data/tables/gen1_priors.npz` (~110 KB).
+Running this file directly regenerates `selfplay/data/tables/gen1_priors.npz` (~200 KB).
 At runtime, `LoxiasModel` loads the `.npz` once at init and stores the tensors as persistent
 buffers so saved checkpoints are 100% self-contained.
 """
@@ -29,6 +36,7 @@ GEN1_TYPES = [
     "Normal", "Fighting", "Flying", "Poison", "Ground", "Rock", "Bug", "Ghost",
     "Fire", "Water", "Grass", "Electric", "Psychic", "Ice", "Dragon",
 ]
+TYPE_TO_IDX = {t: i for i, t in enumerate(GEN1_TYPES)}
 PHYSICAL_TYPES = {"Normal", "Fighting", "Flying", "Poison", "Ground", "Rock", "Bug", "Ghost"}
 
 RECOVERY_MOVES = {"recover", "softboiled", "rest"}
@@ -46,23 +54,28 @@ SETUP_SCREEN_MOVES = {
 COUNTER_MOVES = {"counter"}
 TWAVE_MOVES = {"thunderwave", "stunspore", "glare"}
 
+K_SETS = 16
+
 
 def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
-def _parse_zig_type_chart(types_zig: Path) -> dict[tuple[str, str], float]:
+def _parse_zig_type_chart(types_zig: Path) -> tuple[dict[tuple[str, str], float], np.ndarray]:
     txt = types_zig.read_text()
     eff_map = {"S": 2.0, "N": 1.0, "R": 0.5, "I": 0.0}
     chart: dict[tuple[str, str], float] = {}
+    mat = np.ones((15, 15), dtype=np.float32)
     rows = re.findall(r"\[\_\]Effectiveness\{\s*([SNRI,\s]+)\s*\},\s*//\s*(\w+)", txt)
     assert len(rows) == 15, f"expected 15 type rows in {types_zig}, got {len(rows)}"
-    for row_str, atk_t in rows:
+    for r_i, (row_str, atk_t) in enumerate(rows):
         vals = [v.strip() for v in row_str.split(",") if v.strip()]
         assert len(vals) == 15
-        for def_t, code in zip(GEN1_TYPES, vals):
-            chart[(atk_t, def_t)] = eff_map[code]
-    return chart
+        for c_i, (def_t, code) in enumerate(zip(GEN1_TYPES, vals)):
+            v = eff_map[code]
+            chart[(atk_t, def_t)] = v
+            mat[r_i, c_i] = v
+    return chart, mat
 
 
 def _parse_zig_species(species_zig: Path) -> dict[str, dict]:
@@ -112,7 +125,6 @@ def _parse_zig_moves(moves_zig: Path) -> dict[str, dict]:
     for mm in pat.finditer(body):
         key = _norm(mm.group(1))
         acc_pct = int(mm.group(5))
-        # Gen 1 accuracy: floor(pct * 255 / 100) / 256 (self-target / Swift = 1.0)
         eff = mm.group(2)
         target = mm.group(6)
         if eff == "Swift" or target in ("Self", "All", "AllySide"):
@@ -131,7 +143,6 @@ def _parse_zig_moves(moves_zig: Path) -> dict[str, dict]:
 
 
 def _gen1_l100_stats(sp: dict) -> tuple[int, int, int, int, int]:
-    # Max DVs (15), max StatExp (65535 -> +63): HP = 2*base + 203, other = 2*base + 98
     return (
         2 * sp["hp"] + 203,
         2 * sp["atk"] + 98,
@@ -183,7 +194,7 @@ def _gen1_damage_frac(
     if physical and mv_name in ("explosion", "selfdestruct"):
         dfn = max(1, dfn // 2)
 
-    lvl_mult = 82 if crit else 42  # floor(2*level/5 + 2) for level=200 (crit) vs 100
+    lvl_mult = 82 if crit else 42
     dmg = (lvl_mult * bp * atk) // max(1, dfn)
     dmg = min(997, dmg // 50) + 2
     if mtype in a_types:
@@ -198,7 +209,6 @@ def _gen1_damage_frac(
         dmg *= 2
     elif mv_info["effect"] == "MultiHit":
         dmg *= 3
-    # Gen 1 average roll is 236 / 255 (~0.9255)
     avg_dmg = dmg * (236.0 / 255.0)
     return float(min(1.5, avg_dmg / max(1, d_hp)))
 
@@ -220,7 +230,6 @@ def _parse_team_file(path: Path) -> list[tuple[str, list[str]]]:
             continue
         elif cur_sp is None:
             head = line.split("@")[0].strip()
-            # Handle "Nickname (Species)" format if present
             m = re.search(r"\(([^()]+)\)\s*$", head)
             if m and m.group(1).strip() not in ("M", "F"):
                 head = m.group(1).strip()
@@ -230,19 +239,34 @@ def _parse_team_file(path: Path) -> list[tuple[str, list[str]]]:
     return mons
 
 
+def _role_vec(ms: set[str]) -> np.ndarray:
+    return np.array([
+        float(bool(ms & EXPLOSION_MOVES)),
+        float(bool(ms & SLEEP_MOVES)),
+        float(bool(ms & PARA_MOVES)),
+        float(bool(ms & RECOVERY_MOVES)),
+        float(bool(ms & FREEZE_MOVES)),
+        float(bool(ms & TRAP_MOVES)),
+        float(bool(ms & COUNTER_MOVES)),
+        float(bool(ms & SETUP_SCREEN_MOVES)),
+    ], dtype=np.float32)
+
+
 def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAULT_NPZ) -> dict[str, np.ndarray]:
     tdir = root / "data" / "tables" / "tables"
     eng_dir = root / "zig" / "engine" / "src" / "lib" / "gen1" / "data"
     sp_ids: dict[str, int] = json.loads((tdir / "species_ids.json").read_text())
     mv_ids: dict[str, int] = json.loads((tdir / "move_ids.json").read_text())
+    mv_norm_to_id = {_norm(k): v for k, v in mv_ids.items()}
     n_sp, n_mv = 152, 168
 
-    chart = _parse_zig_type_chart(eng_dir / "types.zig")
+    chart, type_chart = _parse_zig_type_chart(eng_dir / "types.zig")
     zig_sp = _parse_zig_species(eng_dir / "species.zig")
     zig_mv = _parse_zig_moves(eng_dir / "moves.zig")
 
-    # 1) Species static stats & crit rate [152, 6]
+    # 1) Species static stats [152, 6] and Gen 1 types [152, 2]
     sp_stats = np.zeros((n_sp, 6), dtype=np.float32)
+    sp_types = np.zeros((n_sp, 2), dtype=np.int64)
     sp_info_by_id: dict[int, dict] = {}
     for name, sid in sp_ids.items():
         key = _norm(name)
@@ -253,9 +277,11 @@ def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAUL
         hp, atk, dfn, spc, spe = _gen1_l100_stats(info)
         crit = min(255, info["spe"] // 2) / 256.0
         sp_stats[sid] = [hp / 512.0, atk / 512.0, dfn / 512.0, spc / 512.0, spe / 512.0, crit]
+        sp_types[sid] = [TYPE_TO_IDX[info["type1"]], TYPE_TO_IDX[info["type2"]]]
 
-    # 2) Move static metadata [168, 12]
+    # 2) Move static metadata [168, 12] + type/proc extras [168, 5]
     mv_meta = np.zeros((n_mv, 12), dtype=np.float32)
+    mv_extra = np.zeros((n_mv, 5), dtype=np.float32)
     mv_info_by_name: dict[str, dict] = {}
     for name, mid in mv_ids.items():
         key = _norm(name)
@@ -278,6 +304,17 @@ def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAUL
             prio,
             1.0 if key in SETUP_SCREEN_MOVES else 0.0,
         ]
+        eff = info["effect"]
+        para_p = 1.0 if eff == "Paralyze" else (0.30 if eff == "ParalyzeChance2" else (0.10 if eff == "ParalyzeChance1" else 0.0))
+        frz_p = 0.10 if eff == "FreezeChance" else 0.0
+        brn_p = 0.30 if eff == "BurnChance2" else (0.10 if eff == "BurnChance1" else 0.0)
+        mv_extra[mid] = [
+            float(TYPE_TO_IDX[info["type"]]),
+            1.0 if info["type"] in PHYSICAL_TYPES else 0.0,
+            para_p,
+            frz_p,
+            brn_p,
+        ]
 
     # 3) Team-pool empirical set-guess priors (weighted equally across the 3 pools)
     pool_dirs = [
@@ -290,7 +327,6 @@ def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAUL
     sp_co_acc = np.zeros((n_sp, 6), dtype=np.float64)
     sp_sets: dict[int, Counter[tuple[str, ...]]] = defaultdict(Counter)
 
-    # Alias map for team-file species names (e.g. Mr. Mime -> mrmime)
     sp_norm_to_id = {_norm(k): v for k, v in sp_ids.items()}
     tauros_id = sp_norm_to_id["tauros"]
     chansey_id = sp_norm_to_id["chansey"]
@@ -318,22 +354,12 @@ def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAUL
                 parsed.append((sid, mset))
             if not parsed:
                 continue
-            # Team-level role presence for co-occurrence (exclude self when accumulating)
             for idx, (sid, mset) in enumerate(parsed):
                 sp_weight[sid] += w_team
-                ms = set(mset)
-                sp_role_acc[sid, 0] += w_team * float(bool(ms & EXPLOSION_MOVES))
-                sp_role_acc[sid, 1] += w_team * float(bool(ms & SLEEP_MOVES))
-                sp_role_acc[sid, 2] += w_team * float(bool(ms & PARA_MOVES))
-                sp_role_acc[sid, 3] += w_team * float(bool(ms & RECOVERY_MOVES))
-                sp_role_acc[sid, 4] += w_team * float(bool(ms & FREEZE_MOVES))
-                sp_role_acc[sid, 5] += w_team * float(bool(ms & TRAP_MOVES))
-                sp_role_acc[sid, 6] += w_team * float(bool(ms & COUNTER_MOVES))
-                sp_role_acc[sid, 7] += w_team * float(bool(ms & SETUP_SCREEN_MOVES))
+                sp_role_acc[sid] += w_team * _role_vec(set(mset))
                 if mset:
                     sp_sets[sid][mset] += w_team
 
-                # Other 5 teammates
                 others = [parsed[j] for j in range(len(parsed)) if j != idx]
                 o_sids = {osid for osid, _ in others}
                 o_mvs = set().union(*(set(om) for _, om in others)) if others else set()
@@ -351,9 +377,13 @@ def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAUL
             sp_roles[sid] = (sp_role_acc[sid] / sp_weight[sid]).astype(np.float32)
             sp_cooccur[sid] = (sp_co_acc[sid] / sp_weight[sid]).astype(np.float32)
 
-    # 4) Pairwise expected unrevealed incoming threat [152, 152, 2]
-    # For each attacker species (opp), compute E_{set ~ P(set|opp)}[max_{m in set} dmg(m, opp -> own)]
+    # 4) Pairwise expected threat [152, 152, 2] + Top-K canonical Bayesian set tables [152, K_SETS, ...]
     pair_threat = np.zeros((n_sp, n_sp, 2), dtype=np.float32)
+    sp_set_mvs = np.zeros((n_sp, K_SETS, 4), dtype=np.int64)
+    sp_set_w = np.zeros((n_sp, K_SETS), dtype=np.float32)
+    sp_set_roles = np.zeros((n_sp, K_SETS, 8), dtype=np.float32)
+    sp_set_dmg = np.zeros((n_sp, K_SETS, n_sp), dtype=np.float32)
+
     for opp_sid, sets_counter in sp_sets.items():
         atk_sp = sp_info_by_id.get(opp_sid)
         if atk_sp is None:
@@ -362,7 +392,16 @@ def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAUL
         tot_w = sum(w for _, w in top_sets)
         if tot_w <= 0:
             continue
-        # Collect unique moves across top sets to avoid redundant damage calcs
+
+        top_k = top_sets[:K_SETS]
+        tot_k = sum(w for _, w in top_k)
+        for k_i, (mset, w) in enumerate(top_k):
+            sp_set_w[opp_sid, k_i] = float(w / tot_k)
+            sp_set_roles[opp_sid, k_i] = _role_vec(set(mset))
+            mids = [mv_norm_to_id[m] for m in mset if m in mv_norm_to_id][:4]
+            for j, mid in enumerate(mids):
+                sp_set_mvs[opp_sid, k_i, j] = mid
+
         uniq_mvs = sorted({m for mset, _ in top_sets for m in mset})
         base_crit = min(255, atk_sp["spe"] // 2) / 256.0
         for own_sid, def_sp in sp_info_by_id.items():
@@ -373,7 +412,6 @@ def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAUL
                 d_r = _gen1_damage_frac(atk_sp, def_sp, m, info, chart, crit=False)
                 d_c = _gen1_damage_frac(atk_sp, def_sp, m, info, chart, crit=True)
                 c_p = min(255.0 / 256.0, base_crit * (8.0 if m in HIGH_CRIT_MOVES else 1.0))
-                # Accuracy-weighted expected regular and crit-inclusive damage
                 mv_reg[m] = d_r * info["acc"]
                 mv_crt[m] = ((1.0 - c_p) * d_r + c_p * d_c) * info["acc"]
             exp_reg = 0.0
@@ -383,13 +421,22 @@ def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAUL
                 exp_crt += w * max((mv_crt[m] for m in mset), default=0.0)
             pair_threat[opp_sid, own_sid, 0] = exp_reg / tot_w
             pair_threat[opp_sid, own_sid, 1] = exp_crt / tot_w
+            for k_i, (mset, _) in enumerate(top_k):
+                sp_set_dmg[opp_sid, k_i, own_sid] = max((mv_reg[m] for m in mset), default=0.0)
 
     tables = {
         "sp_stats": sp_stats.astype(np.float32),
+        "sp_types": sp_types.astype(np.int64),
+        "type_chart": type_chart.astype(np.float32),
         "mv_meta": mv_meta.astype(np.float32),
+        "mv_extra": mv_extra.astype(np.float32),
         "sp_roles": sp_roles.astype(np.float32),
         "pair_threat": pair_threat.astype(np.float16),
         "sp_cooccur": sp_cooccur.astype(np.float32),
+        "sp_set_mvs": sp_set_mvs.astype(np.int64),
+        "sp_set_w": sp_set_w.astype(np.float32),
+        "sp_set_roles": sp_set_roles.astype(np.float32),
+        "sp_set_dmg": sp_set_dmg.astype(np.float16),
     }
     if save_path is not None:
         save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -398,18 +445,32 @@ def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAUL
 
 
 _CACHE: dict[str, torch.Tensor] | None = None
+_KEYS = (
+    "sp_stats", "sp_types", "type_chart", "mv_meta", "mv_extra",
+    "sp_roles", "pair_threat", "sp_cooccur",
+    "sp_set_mvs", "sp_set_w", "sp_set_roles", "sp_set_dmg",
+)
+_INT_KEYS = {"sp_types", "sp_set_mvs"}
 
 
 def load_gen1_tables(npz_path: Path = DEFAULT_NPZ) -> dict[str, torch.Tensor]:
     global _CACHE
     if _CACHE is not None and npz_path == DEFAULT_NPZ:
         return _CACHE
-    if not npz_path.exists():
-        raw = build_gen1_tables(save_path=npz_path)
-    else:
+    need_rebuild = not npz_path.exists()
+    raw = None
+    if not need_rebuild:
         with np.load(npz_path) as data:
-            raw = {k: data[k] for k in ("sp_stats", "mv_meta", "sp_roles", "pair_threat", "sp_cooccur")}
-    out = {k: torch.from_numpy(v.astype(np.float32)) for k, v in raw.items()}
+            if all(k in data for k in _KEYS):
+                raw = {k: data[k] for k in _KEYS}
+            else:
+                need_rebuild = True
+    if need_rebuild or raw is None:
+        raw = build_gen1_tables(save_path=npz_path)
+    out = {
+        k: torch.from_numpy(v.astype(np.int64) if k in _INT_KEYS else v.astype(np.float32))
+        for k, v in raw.items()
+    }
     if npz_path == DEFAULT_NPZ:
         _CACHE = out
     return out
@@ -419,18 +480,20 @@ if __name__ == "__main__":
     tbl = build_gen1_tables(save_path=DEFAULT_NPZ)
     tdir = SELFPLAY_DIR / "data" / "tables" / "tables"
     sp_ids = json.loads((tdir / "species_ids.json").read_text())
+    mv_ids = json.loads((tdir / "move_ids.json").read_text())
     print(f"wrote {DEFAULT_NPZ} ({DEFAULT_NPZ.stat().st_size / 1024:.1f} KB)")
-    for nm in ("tauros", "chansey", "snorlax", "exeggutor", "starmie", "alakazam", "gengar"):
-        sid = sp_ids[nm]
-        r = tbl["sp_roles"][sid]
-        co = tbl["sp_cooccur"][sid]
-        print(
-            f"  {nm:10s} spe={tbl['sp_stats'][sid,4]*512:.0f} crit={tbl['sp_stats'][sid,5]*100:.1f}% "
-            f"| exp={r[0]:.2f} slp={r[1]:.2f} par={r[2]:.2f} rec={r[3]:.2f} frz={r[4]:.2f} ctr={r[6]:.2f} "
-            f"| co(tau={co[0]:.2f} cha={co[1]:.2f} lax={co[2]:.2f} slp={co[3]:.2f})"
-        )
-    t_id, c_id, e_id, r_id = sp_ids["tauros"], sp_ids["chansey"], sp_ids["exeggutor"], sp_ids["rhydon"]
-    print(f"  pair_threat Tauros->Chansey: reg={tbl['pair_threat'][t_id,c_id,0]:.3f} crit={tbl['pair_threat'][t_id,c_id,1]:.3f}")
-    print(f"  pair_threat Tauros->Exeggutor: reg={tbl['pair_threat'][t_id,e_id,0]:.3f} crit={tbl['pair_threat'][t_id,e_id,1]:.3f}")
-    print(f"  pair_threat Tauros->Rhydon: reg={tbl['pair_threat'][t_id,r_id,0]:.3f} crit={tbl['pair_threat'][t_id,r_id,1]:.3f}")
-    print(f"  pair_threat Chansey->Tauros: reg={tbl['pair_threat'][c_id,t_id,0]:.3f} crit={tbl['pair_threat'][c_id,t_id,1]:.3f}")
+    lax = sp_ids["snorlax"]
+    amn = mv_ids["amnesia"]
+    mvs_k = tbl["sp_set_mvs"][lax]
+    w_k = tbl["sp_set_w"][lax]
+    r_k = tbl["sp_set_roles"][lax]
+    compat_amn = (mvs_k == amn).any(axis=-1)
+    post_amn = (w_k * compat_amn) / max(float((w_k * compat_amn).sum()), 1e-8)
+    print(f"  Snorlax marginal P(boom)={tbl['sp_roles'][lax, 0]:.3f} P(rec)={tbl['sp_roles'][lax, 3]:.3f} P(frz)={tbl['sp_roles'][lax, 4]:.3f}")
+    print(f"  Snorlax | Amnesia -> P(boom)={(post_amn @ r_k[:, 0]):.3f} P(rec)={(post_amn @ r_k[:, 3]):.3f} P(frz)={(post_amn @ r_k[:, 4]):.3f}")
+    cha = sp_ids["chansey"]
+    sng = mv_ids["sing"]
+    compat_sng = (tbl["sp_set_mvs"][cha] == sng).any(axis=-1)
+    post_sng = (tbl["sp_set_w"][cha] * compat_sng) / max(float((tbl["sp_set_w"][cha] * compat_sng).sum()), 1e-8)
+    print(f"  Chansey marginal P(slp)={tbl['sp_roles'][cha, 1]:.3f} P(frz)={tbl['sp_roles'][cha, 4]:.3f} P(ctr)={tbl['sp_roles'][cha, 6]:.3f}")
+    print(f"  Chansey | Sing    -> P(slp)={(post_sng @ tbl['sp_set_roles'][cha, :, 1]):.3f} P(frz)={(post_sng @ tbl['sp_set_roles'][cha, :, 4]):.3f} P(ctr)={(post_sng @ tbl['sp_set_roles'][cha, :, 6]):.3f}")
