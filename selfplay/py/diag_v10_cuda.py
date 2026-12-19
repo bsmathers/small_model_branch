@@ -69,9 +69,9 @@ def main():
     print(f"batch B={B} any_zero_legal={(leg.sum(-1) == 0).any().item()} n_forced={int(frc.sum())}")
 
     base_kw = dict(d=384, layers=8, ff=1024, emb=32, last_token=True, qk_norm=True, belief_input=True, belief_layer=3, softcap=30.0)
-    v10_cfg = LoxiasConfig(**base_kw, swiglu=True, equivariant_roles=True, gen1_features=True, qk_policy=True, sarsa_q_head=True)
+    v11_cfg = LoxiasConfig(**base_kw, swiglu=True, equivariant_roles=True, gen1_features=True, gen1_priors=True, qk_policy=True, sarsa_q_head=True)
 
-    ok_c_bf16 = run_case("v10 compile bf16", v10_cfg, batch, device, amp=True, compile_on=True)
+    ok_c_bf16 = run_case("v11 compile bf16", v11_cfg, batch, device, amp=True, compile_on=True)
 
     if not ok_c_bf16:
         print("--- single-flag ablation (compile bf16) ---")

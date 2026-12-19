@@ -35,7 +35,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import faulthandler
+import gc
 import json
 import math
 import os
@@ -718,6 +720,8 @@ class CollectorV9:
         exit_value_scale: float = 50.0,
         eg_rescore: int = 10000,
         ovo_per_step: int = 32,
+        forced_skip: bool = False,
+        n_bufs: int = 1,
         seed: int = 0,
     ):
         self.envs = list(envs)
@@ -732,6 +736,8 @@ class CollectorV9:
         self.collect_priv = collect_priv
         self.track_teams = bool(track_teams)
         self.use_sarsa_q = bool(cfg.sarsa_q_head)
+        self.forced_skip = bool(forced_skip)
+        self.n_bufs = max(1, int(n_bufs))
 
         assert unif_frac >= 0.0 and pfsp_frac >= 0.0 and (unif_frac + pfsp_frac) <= 1.0 + 1e-6
         self.unif_frac = float(unif_frac)
@@ -877,45 +883,60 @@ class CollectorV9:
         self.last_pfsp_stats = (0, 0.0)
         self.boot = None
 
-        self._ended = torch.zeros(self.turns, G, dtype=torch.bool)
-        self._outcome = torch.zeros(self.turns, G, dtype=torch.int8)
-        self._eg_val = torch.zeros(self.turns, R, dtype=torch.float32)
-        self._eg_ok = torch.zeros(self.turns, R, dtype=torch.bool)
-        self._ended_teams = torch.full((self.turns, G, 2), -1, dtype=torch.int32) if self.track_teams else None
-        self._ended_probs = torch.zeros((self.turns, G, 2), dtype=torch.float32) if self.track_teams else None
+        def _alloc_cpu_slot():
+            return {
+                "ended": torch.zeros(self.turns, G, dtype=torch.bool),
+                "outcome": torch.zeros(self.turns, G, dtype=torch.int8),
+                "eg_val": torch.zeros(self.turns, R, dtype=torch.float32),
+                "eg_ok": torch.zeros(self.turns, R, dtype=torch.bool),
+                "ended_teams": torch.full((self.turns, G, 2), -1, dtype=torch.int32) if self.track_teams else None,
+                "ended_probs": torch.zeros((self.turns, G, 2), dtype=torch.float32) if self.track_teams else None,
+            }
 
-        self.buf = {
-            "ids": torch.zeros(self.turns, R, e0.IDS, dtype=torch.int16, device=device),
-            "floats": torch.zeros(self.turns, R, e0.FLOATS, dtype=torch.float16, device=device),
-            "legal": torch.zeros(self.turns, R, e0.SLOTS, dtype=torch.uint8, device=device),
-            "valid": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
-            "raw_valid": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
-            "forced": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
-            "first": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
-            "action": torch.zeros(self.turns, R, dtype=torch.long, device=device),
-            "logp": torch.zeros(self.turns, R, e0.SLOTS, dtype=torch.float16, device=device),
-            "temp": torch.ones(self.turns, R, dtype=torch.float16, device=device),
-            "probs": torch.zeros(self.turns, R, 3, dtype=torch.float16, device=device),
-            "oppact": torch.zeros(self.turns, R, dtype=torch.int16, device=device),
-            "in_mc_rand": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
-            "mc_post": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
-            "ended": torch.zeros(self.turns, G, dtype=torch.bool, device=device),
-            "outcome": torch.zeros(self.turns, G, dtype=torch.int8, device=device),
-            "eg_val": torch.zeros(self.turns, R, dtype=torch.float32, device=device),
-            "eg_ok": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
-            "cf_val": torch.zeros(self.turns, R, dtype=torch.float32, device=device),
-            "cf_ok": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
-            "exit_pi": torch.zeros(self.turns, R, e0.SLOTS, dtype=torch.float16, device=device),
-            "exit_pi_ok": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
-            "is_exit_game": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
-        }
-        if self.use_sarsa_q:
-            self.buf["q_exp"] = torch.zeros(self.turns, R, dtype=torch.float16, device=device)
-            self.buf["q_spread"] = torch.zeros(self.turns, R, dtype=torch.float16, device=device)
-            self.buf["q_taken"] = torch.zeros(self.turns, R, dtype=torch.float16, device=device)
-        if self.collect_priv:
-            self.buf["priv_ids"] = torch.zeros(self.turns, R, e0.PRIV_IDS, dtype=torch.int16, device=device)
-            self.buf["priv_floats"] = torch.zeros(self.turns, R, e0.PRIV_FLOATS, dtype=torch.float16, device=device)
+        def _alloc_gpu_buf():
+            buf = {
+                "ids": torch.zeros(self.turns, R, e0.IDS, dtype=torch.int16, device=device),
+                "floats": torch.zeros(self.turns, R, e0.FLOATS, dtype=torch.float16, device=device),
+                "legal": torch.zeros(self.turns, R, e0.SLOTS, dtype=torch.uint8, device=device),
+                "valid": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+                "raw_valid": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+                "forced": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+                "first": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+                "action": torch.zeros(self.turns, R, dtype=torch.long, device=device),
+                "logp": torch.zeros(self.turns, R, e0.SLOTS, dtype=torch.float16, device=device),
+                "temp": torch.ones(self.turns, R, dtype=torch.float16, device=device),
+                "probs": torch.zeros(self.turns, R, 3, dtype=torch.float16, device=device),
+                "oppact": torch.zeros(self.turns, R, dtype=torch.int16, device=device),
+                "in_mc_rand": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+                "mc_post": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+                "ended": torch.zeros(self.turns, G, dtype=torch.bool, device=device),
+                "outcome": torch.zeros(self.turns, G, dtype=torch.int8, device=device),
+                "eg_val": torch.zeros(self.turns, R, dtype=torch.float32, device=device),
+                "eg_ok": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+                "cf_val": torch.zeros(self.turns, R, dtype=torch.float32, device=device),
+                "cf_ok": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+                "exit_pi": torch.zeros(self.turns, R, e0.SLOTS, dtype=torch.float16, device=device),
+                "exit_pi_ok": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+                "is_exit_game": torch.zeros(self.turns, R, dtype=torch.bool, device=device),
+            }
+            if self.use_sarsa_q:
+                buf["q_exp"] = torch.zeros(self.turns, R, dtype=torch.float16, device=device)
+                buf["q_spread"] = torch.zeros(self.turns, R, dtype=torch.float16, device=device)
+                buf["q_taken"] = torch.zeros(self.turns, R, dtype=torch.float16, device=device)
+            if self.collect_priv:
+                buf["priv_ids"] = torch.zeros(self.turns, R, e0.PRIV_IDS, dtype=torch.int16, device=device)
+                buf["priv_floats"] = torch.zeros(self.turns, R, e0.PRIV_FLOATS, dtype=torch.float16, device=device)
+            return buf
+
+        self._cpu_slots = [_alloc_cpu_slot() for _ in range(self.n_bufs)]
+        self.bufs = [_alloc_gpu_buf() for _ in range(self.n_bufs)]
+        self.buf = self.bufs[0]
+        self._ended = self._cpu_slots[0]["ended"]
+        self._outcome = self._cpu_slots[0]["outcome"]
+        self._eg_val = self._cpu_slots[0]["eg_val"]
+        self._eg_ok = self._cpu_slots[0]["eg_ok"]
+        self._ended_teams = self._cpu_slots[0]["ended_teams"]
+        self._ended_probs = self._cpu_slots[0]["ended_probs"]
 
     def set_pool_models(self, unif_model: LoxiasModel | None, pfsp_model: LoxiasModel | None) -> None:
         self.pool_model_unif = unif_model
@@ -1107,14 +1128,23 @@ class CollectorV9:
             pl_sub = torch.where(bad_p[:, None], torch.where(leg_sub, 0.0, float("-inf")), pl_sub)
             return pl_sub, p_rows
 
-        # Stateless LoxiasModel opponent: apply persistent per-game policy-head noise if enabled
+        # Stateless LoxiasModel opponent: skip invalid & forced-single-action rows when forced_skip=True (bit-exact!)
+        if self.forced_skip:
+            act_m = (raw_i["valid"].bool() & (~raw_i["forced"].bool())).to(self.device, non_blocking=True)
+            eval_idx = slot_idx[act_m[slot_idx]]
+            if eval_idx.numel() == 0:
+                return torch.empty(0, 9, dtype=torch.float32, device=self.device), eval_idx
+        else:
+            eval_idx = slot_idx
+
         if self.opp_param_noise > 0.0:
-            g_idx = g0 + (slot_idx >> 1)
-            pl, _ = self.act_pol_noisy_fn(
+            g_idx = g0 + (eval_idx >> 1)
+            fn_n = _act_policy_noisy if eval_idx.numel() <= 1 else self.act_pol_noisy_fn
+            pl, _ = fn_n(
                 opp_model,
-                ids[slot_idx],
-                floats[slot_idx],
-                legal[slot_idx],
+                ids[eval_idx],
+                floats[eval_idx],
+                legal[eval_idx],
                 self.dW_move[g_idx],
                 self.db_move[g_idx],
                 self.dW_switch[g_idx],
@@ -1122,28 +1152,29 @@ class CollectorV9:
                 amp,
             )
         else:
-            pl, _ = self.act_pol_fn(opp_model, ids[slot_idx], floats[slot_idx], legal[slot_idx], amp)
+            fn_p = _act_policy_only if eval_idx.numel() <= 1 else self.act_pol_fn
+            pl, _ = fn_p(opp_model, ids[eval_idx], floats[eval_idx], legal[eval_idx], amp)
         pl = pl.float()
-        p_leg_m = legal_m[slot_idx]
+        p_leg_m = legal_m[eval_idx]
         bad_p = torch.isnan(pl).any(-1) | ~torch.isfinite(pl).any(-1)
         pl = torch.where(bad_p[:, None], torch.where(p_leg_m, 0.0, float("-inf")), pl)
-        return pl, slot_idx
+        return pl, eval_idx
 
-    def _process_finished(self, t_prev: int, i: int, res) -> None:
+    def _process_finished(self, t_prev: int, i: int, res, cpu_slot: dict) -> None:
         (r0, r1), (g0, g1) = self.rows[i], self.gm[i]
         ended_i = self.obs[i]["ended"].bool()
         outcome_i = self.obs[i]["outcome"]
-        self._ended[t_prev, g0:g1] = ended_i
-        self._outcome[t_prev, g0:g1] = outcome_i
+        cpu_slot["ended"][t_prev, g0:g1] = ended_i
+        cpu_slot["outcome"][t_prev, g0:g1] = outcome_i
         if self.track_teams and bool(ended_i.any()):
             et, ep = self.envs[i].read_ended_teams()
-            self._ended_teams[t_prev, g0:g1] = et
-            self._ended_probs[t_prev, g0:g1] = ep
+            cpu_slot["ended_teams"][t_prev, g0:g1] = et
+            cpu_slot["ended_probs"][t_prev, g0:g1] = ep
         if res is not None:
             eg_rows, eg_vals = res
             if eg_rows.numel() > 0:
-                self._eg_val[t_prev, r0 + eg_rows] = eg_vals
-                self._eg_ok[t_prev, r0 + eg_rows] = True
+                cpu_slot["eg_val"][t_prev, r0 + eg_rows] = eg_vals
+                cpu_slot["eg_ok"][t_prev, r0 + eg_rows] = True
 
     @torch.no_grad()
     def _run_1ply_qre_batch(
@@ -1337,13 +1368,24 @@ class CollectorV9:
         return self._run_1ply_qre_batch(env, raw_i, sel, logits, legal_m, ema_model, amp, worlds=self.exit_worlds)
 
     @torch.no_grad()
-    def run(self, model: LoxiasModel, amp: bool, generator: torch.Generator, ema_model: LoxiasModel | None = None) -> dict:
+    def run(
+        self,
+        model: LoxiasModel,
+        amp: bool,
+        generator: torch.Generator,
+        ema_model: LoxiasModel | None = None,
+        slot: int = 0,
+        return_result: bool = False,
+    ) -> dict:
+        t_run0 = time.time()
         model.eval()
         if ema_model is not None:
             ema_model.eval()
-        b = self.buf
-        self._eg_ok.zero_()
-        self._eg_val.zero_()
+        slot_i = slot % self.n_bufs
+        b = self.bufs[slot_i]
+        cs = self._cpu_slots[slot_i]
+        cs["eg_ok"].zero_()
+        cs["eg_val"].zero_()
         b["cf_ok"].zero_()
         b["cf_val"].zero_()
         b["exit_pi_ok"].zero_()
@@ -1363,7 +1405,7 @@ class CollectorV9:
                 if pending[i]:
                     res = self._workers[i].wait()
                     pending[i] = False
-                    self._process_finished(t - 1, i, res)
+                    self._process_finished(t - 1, i, res, cs)
 
                 raw_i = self.obs[i]
                 R_lane = r1 - r0
@@ -1381,14 +1423,18 @@ class CollectorV9:
                 q_spread_l = torch.zeros((R_lane,), dtype=torch.float32, device=self.device) if self.use_sarsa_q else None
                 q_prob_l = torch.full((R_lane, 9), 0.5, dtype=torch.float32, device=self.device) if self.use_sarsa_q else None
 
-                # 1) Clean learner rows (all 3 league modes)
+                # 1) Clean learner rows (all 3 league modes; skip ~valid rows when forced_skip=True - bit-exact!)
                 l_idx = self._learner_idx[i]
+                if self.forced_skip and l_idx.numel() > 0:
+                    l_idx = l_idx[valid[l_idx]]
                 if l_idx.numel() > 0:
                     if self.use_sarsa_q:
-                        l_logits, l_value, l_q = self.act_q_fn(model, ids[l_idx], floats[l_idx], legal[l_idx], amp)
+                        fn_q = _act_forward_q if l_idx.numel() <= 1 else self.act_q_fn
+                        l_logits, l_value, l_q = fn_q(model, ids[l_idx], floats[l_idx], legal[l_idx], amp)
                         l_q = l_q.float()
                     else:
-                        l_logits, l_value = self.act_fn(model, ids[l_idx], floats[l_idx], legal[l_idx], amp)
+                        fn_a = _act_forward if l_idx.numel() <= 1 else self.act_fn
+                        l_logits, l_value = fn_a(model, ids[l_idx], floats[l_idx], legal[l_idx], amp)
                         l_q = None
                     l_logits, l_value = l_logits.float(), l_value.float()
                     l_leg_m = legal_m[l_idx]
@@ -1535,21 +1581,21 @@ class CollectorV9:
             if pending[i]:
                 res = self._workers[i].wait()
                 pending[i] = False
-                self._process_finished(self.turns - 1, i, res)
+                self._process_finished(self.turns - 1, i, res, cs)
 
-        b["ended"].copy_(self._ended)
-        b["outcome"].copy_(self._outcome)
-        b["eg_val"].copy_(self._eg_val)
-        b["eg_ok"].copy_(self._eg_ok)
+        b["ended"].copy_(cs["ended"], non_blocking=True)
+        b["outcome"].copy_(cs["outcome"], non_blocking=True)
+        b["eg_val"].copy_(cs["eg_val"], non_blocking=True)
+        b["eg_ok"].copy_(cs["eg_ok"], non_blocking=True)
 
         # Compute per-slot league winrates for uniform & PFSP pool updates
         learner_p1 = ~self.opp_side_cpu[0::2]
-        out_f = self._outcome.float()
+        out_f = cs["outcome"].float()
         score = (torch.where(learner_p1[None, :], out_f, -out_f) + 1.0) / 2.0
-        ended_u = self._ended & self.unif_game_cpu[None, :]
-        ended_p = self._ended & self.pfsp_game_cpu[None, :]
-        self.last_unif_stats = (int(ended_u.sum()), float((score * ended_u).sum()))
-        self.last_pfsp_stats = (int(ended_p.sum()), float((score * ended_p).sum()))
+        ended_u = cs["ended"] & self.unif_game_cpu[None, :]
+        ended_p = cs["ended"] & self.pfsp_game_cpu[None, :]
+        unif_stats = (int(ended_u.sum()), float((score * ended_u).sum()))
+        pfsp_stats = (int(ended_p.sum()), float((score * ended_p).sum()))
 
         # Bootstrap value & raw observations for running games (also needed for EMA consistency, MC & SARSA Q heads)
         vs, fs_list, ps, b_ids, b_fl, b_leg, b_qexp = [], [], [], [], [], [], []
@@ -1578,7 +1624,7 @@ class CollectorV9:
             boot_valid = raw_valid & (~self.opp_side)
         else:
             boot_valid = raw_valid & (~self.unif_side) & (~self.pfsp_side)
-        self.boot = {
+        boot = {
             "valid": boot_valid,
             "raw_valid": raw_valid,
             "first": torch.cat(fs_list),
@@ -1588,8 +1634,79 @@ class CollectorV9:
             "legal": torch.cat(b_leg),
         }
         if self.use_sarsa_q:
-            self.boot["q_exp"] = torch.cat(b_qexp)
-        return b
+            boot["q_exp"] = torch.cat(b_qexp)
+        t_act = time.time() - t_run0
+        if not return_result:
+            self.boot = boot
+            self.last_unif_stats = unif_stats
+            self.last_pfsp_stats = pfsp_stats
+            self._ended = cs["ended"]
+            self._outcome = cs["outcome"]
+            self._ended_teams = cs["ended_teams"]
+            self._ended_probs = cs["ended_probs"]
+            return b
+        return {
+            "buf": b,
+            "boot": boot,
+            "unif_stats": unif_stats,
+            "pfsp_stats": pfsp_stats,
+            "ended_cpu": cs["ended"],
+            "outcome_cpu": cs["outcome"],
+            "ended_teams_cpu": cs["ended_teams"],
+            "ended_probs_cpu": cs["ended_probs"],
+            "t_act": t_act,
+            "slot": slot_i,
+        }
+
+
+def ht_subsample(
+    adv_abs: torch.Tensor,
+    eligible: torch.Tensor,
+    must_keep: torch.Tensor,
+    top_frac: float,
+    low_frac: float,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Unbiased 1/p Horvitz-Thompson stratified advantage subsampling (v11).
+
+    Deterministically keeps the top `top_frac` highest-|adv| eligible rows (plus `must_keep` rows such as 1-ply
+    counterfactuals) with inclusion probability p=1.0 (w=1.0), and samples `low_frac` of the remaining rows
+    without replacement with exact HT weight w = n_low / k_low. Returns `(kept_idx [M], row_w [M])` where
+    `row_w = raw_w * (M / N)` has mean 1.0 so microbatch means equal exact unbiased `sum(raw_w * L) / (N * bs / M)`.
+    """
+    n = int(adv_abs.numel())
+    dev = adv_abs.device
+    if n == 0 or top_frac <= 0.0 or top_frac >= 1.0 or low_frac >= 1.0:
+        return torch.arange(n, dtype=torch.long, device=dev), torch.ones(n, dtype=torch.float32, device=dev)
+
+    score = torch.where(eligible, adv_abs.float(), torch.full_like(adv_abs, -1.0, dtype=torch.float32))
+    n_top = min(n, max(1, round(float(top_frac) * n)))
+    top_idx = torch.topk(score, n_top, largest=True, sorted=False).indices
+    in_det = torch.zeros(n, dtype=torch.bool, device=dev)
+    in_det[top_idx] = True
+    if must_keep is not None:
+        in_det |= must_keep.bool()
+
+    det_idx = torch.nonzero(in_det, as_tuple=False).squeeze(1)
+    low_pool = torch.nonzero(~in_det, as_tuple=False).squeeze(1)
+    n_low = int(low_pool.numel())
+    if n_low == 0:
+        return torch.arange(n, dtype=torch.long, device=dev), torch.ones(n, dtype=torch.float32, device=dev)
+
+    k_low = max(1, min(n_low, round(float(low_frac) * n_low)))
+    perm_low = torch.randperm(n_low, generator=generator, device=dev)[:k_low]
+    low_idx = low_pool[perm_low]
+    w_low = float(n_low) / float(k_low)
+
+    kept_idx = torch.cat([det_idx, low_idx], dim=0)
+    raw_w = torch.cat([
+        torch.ones(det_idx.numel(), dtype=torch.float32, device=dev),
+        torch.full((k_low,), w_low, dtype=torch.float32, device=dev),
+    ], dim=0)
+    # Normalize to mean 1.0 over the M kept rows: raw_w.sum() == n exactly, so raw_w * (M / N) has mean 1.0
+    m = int(kept_idx.numel())
+    row_w = raw_w * (float(m) / float(n))
+    return kept_idx, row_w
 
 
 # --------------------------------------------------------------------------- #
@@ -1628,8 +1745,9 @@ def flat_ppo_step_v9(
     q_ok=None,
     q_weight: float = 0.0,
     as_magnet_w: float = 0.0,
+    row_w=None,
 ):
-    """Single compiled flat-batch v9.5/v10 PPO + Expected SARSA + Active 1-Ply QRE step with zero Dynamo graph breaks."""
+    """Single compiled flat-batch v9.5/v10/v11 PPO + Expected SARSA + HT-weighted step with zero Dynamo graph breaks."""
     use_opp = oppact_weight > 0 and hasattr(model, "oppact")
     use_kt = katago_weight > 0 and hasattr(model, "katago_own")
     use_bel = belief_weight > 0 and hasattr(model, "belief_species")
@@ -1637,6 +1755,7 @@ def flat_ppo_step_v9(
     use_q = (q_weight > 0.0) and model.has_sarsa_q() and (q_tgt is not None) and (q_ok is not None)
     use_belin = model.cfg.belief_input
     need_feat = use_opp or use_kt or use_bel or use_mc or use_q
+    rw = torch.ones((ids.shape[0],), dtype=torch.float32, device=ids.device) if row_w is None else row_w.float()
 
     bel_sp = bel_mv = bel_slot = None
     if use_bel or (use_belin and use_bel_mix):
@@ -1668,7 +1787,7 @@ def flat_ppo_step_v9(
                     "kt_own": kt_own, "kt_own_m": kt_own_m,
                     "kt_opp": kt_opp, "kt_opp_m": kt_opp_m,
                     "kt_margin": kt_margin, "kt_ok": kt_ok,
-                })
+                }, row_w=rw)
             if use_bel:
                 bel_sp_logits = model.belief_species(x[:, model.VAL_IDX])
                 bel_mv_logits = model.belief_moves(x[:, model.OPP_SLICE])
@@ -1687,7 +1806,7 @@ def flat_ppo_step_v9(
     surr = -torch.minimum(ratio * adv_f, ratio.clamp(1.0 - clip, 1.0 + clip) * adv_f)
 
     # Exclude Active ExIt searched games from PPO surrogate (they train policy via ExIt KL(x_qre || pi) instead!)
-    sel = (keep & (~is_exit_game)).float()
+    sel = (keep & (~is_exit_game)).float() * rw
     n_pol = sel.sum().clamp_min(1.0)
     kl_b = (beh_p * (beh_logp - lp_cur.float())).masked_fill(~legal, 0.0).sum(-1)
     pol_term = ((surr + kl_coef * kl_b) * sel).sum() / n_pol
@@ -1706,13 +1825,13 @@ def flat_ppo_step_v9(
         ep_ce = -(ep * logp_t1).masked_fill(~legal, 0.0).sum(-1)
         ep_ent = -(ep * ep.clamp_min(1e-8).log()).masked_fill(~legal, 0.0).sum(-1)
         ep_kl = (ep_ce - ep_ent).clamp_min(0.0)
-        ep_m = exit_pi_ok.float()
+        ep_m = exit_pi_ok.float() * rw
         ep_cnt = ep_m.sum()
         exit_pi_loss = (ep_kl * ep_m).sum() / ep_cnt.clamp_min(1.0)
         exit_pi_scaled = (ep_kl * ep_m).sum() / float(ids.shape[0])
     n_legal_i = legal.sum(-1)
     non_forced = (~forced) & (n_legal_i > 1)
-    nf_f = non_forced.float()
+    nf_f = non_forced.float() * rw
     nf_cnt = nf_f.sum()
     log_a = torch.log(n_legal_i.clamp_min(2).float())
     h_norm_vec = ent_vec / log_a
@@ -1724,13 +1843,13 @@ def flat_ppo_step_v9(
     )
     ent_loss = ent_floor_w * F.relu(ent_floor - h_norm_mean)
 
-    # Main GAE critic CE loss
-    val_loss = -(tgt_v.float() * torch.log_softmax(value, -1)).sum(-1).mean()
+    # Main GAE critic CE loss (exact HT weighted mean: sum(raw_w * ce) / (N * bs / M))
+    val_loss = (-(tgt_v.float() * torch.log_softmax(value, -1)).sum(-1) * rw).mean()
 
     # Item 6: Multistep EMA value consistency loss
     v_probs = torch.softmax(value, -1)
     v_pred = v_probs[:, 0] - v_probs[:, 1]
-    c_m = cons_ok.float()
+    c_m = cons_ok.float() * rw
     cons_loss = ((v_pred - cons_tgt.float()).pow(2) * c_m).sum() / c_m.sum().clamp_min(1.0)
 
     # Item 5 + #3: Multi-head bootstrapped Monte Carlo search critic (with Randomized Priors)
@@ -1751,16 +1870,16 @@ def flat_ppo_step_v9(
             bmask = torch.ones_like(mc_v_k)
         if mc_weight > 0:
             mc_ce = -(mc_tgt[:, None, :].float() * mc_logp).sum(-1)  # [B, K]
-            mw = mc_w[:, None].float() * bmask
+            mw = (mc_w.float() * rw)[:, None] * bmask
             mc_loss = (mc_ce * mw).sum() / mw.sum().clamp_min(1.0)
         if cf_weight > 0:
-            cfm_1d = cf_ok.float()
+            cfm_1d = cf_ok.float() * rw
             cf_v_loss = ((v_pred - cf_val.float()).pow(2) * cfm_1d).sum() / cfm_1d.sum().clamp_min(1.0)
             cfm_k = cfm_1d[:, None] * bmask
             cf_mc_loss = ((mc_v_k - cf_val[:, None].float()).pow(2) * cfm_k).sum() / cfm_k.sum().clamp_min(1.0)
             cf_loss = 0.5 * cf_v_loss + 0.5 * cf_mc_loss
     elif cf_weight > 0:
-        cfm = cf_ok.float()
+        cfm = cf_ok.float() * rw
         cf_loss = ((v_pred - cf_val.float()).pow(2) * cfm).sum() / cfm.sum().clamp_min(1.0)
 
     # Optional 50/50 Attack/Switch hierarchical magnet KL(pi_t1 || rho_as) removing 5/9 switch-prior bias
@@ -1781,11 +1900,11 @@ def flat_ppo_step_v9(
             torch.zeros_like(nf_cnt),
         )
 
-    # Expected SARSA Q(s, a) BCE loss (v10)
+    # Expected SARSA Q(s, a) BCE loss (v10/v11)
     q_loss = torch.zeros((), device=ids.device)
     if use_q and q_pred is not None:
         q_bce = F.binary_cross_entropy_with_logits(q_pred.float(), q_tgt.float(), reduction="none")
-        qm = q_ok.float()
+        qm = q_ok.float() * rw
         q_loss = (q_bce * qm).sum() / qm.sum().clamp_min(1.0)
 
     # Optional reference / MMD KL
@@ -1809,7 +1928,7 @@ def flat_ppo_step_v9(
         if use_opp and opp_logits is not None:
             none_cls = model.cfg.n_oppact - 1
             lab = oppact.long()
-            ok = (lab < none_cls).float()
+            ok = (lab < none_cls).float() * rw
             ce = F.cross_entropy(opp_logits.float(), lab, reduction="none")
             opp_val = (ce * ok).sum() / ok.sum().clamp_min(1.0)
             loss = loss + oppact_weight * opp_val
@@ -1818,9 +1937,9 @@ def flat_ppo_step_v9(
             kt_val = ks / kn.clamp_min(1.0)
             loss = loss + katago_weight * kt_val
         if use_bel and bel_sp_logits is not None:
-            fin_bel = belief_loss_from_logits(bel_sp_logits.float(), bel_mv_logits.float(), bel_sp, bel_mv, bel_slot)
+            fin_bel = belief_loss_from_logits(bel_sp_logits.float(), bel_mv_logits.float(), bel_sp, bel_mv, bel_slot, row_w=rw)
             if mid_belief is not None:
-                mid_bel = belief_loss_from_logits(mid_belief[0], mid_belief[1], bel_sp, bel_mv, bel_slot)
+                mid_bel = belief_loss_from_logits(mid_belief[0], mid_belief[1], bel_sp, bel_mv, bel_slot, row_w=rw)
                 bel_val = 0.5 * mid_bel + 0.5 * fin_bel
             else:
                 bel_val = fin_bel
@@ -1902,6 +2021,11 @@ def main() -> None:
     ap.add_argument("--gen1-features", action="store_true", help="v10: zero-ABI Gen 1 PP=0 cliff, 0-PP-masked damage, OHKO/2HKO/50pct, Counter signals")
     ap.add_argument("--qk-policy", action="store_true", help="v10: matchup-query Q.K policy head over [global, own_act, opp_act, field]")
     ap.add_argument("--sarsa-q", action="store_true", help="v10: 9-slot Expected SARSA Q(s,a) head")
+    ap.add_argument("--gen1-priors", action="store_true", help="v11: true opp_act_mask fix + static Gen 1 move/stat/speed/crit + RBY OU set-guess priors + dueling Q")
+    ap.add_argument("--ht-top-frac", type=float, default=0.0, help="v11: Horvitz-Thompson deterministic top-|adv| fraction (0=off, e.g. 0.35)")
+    ap.add_argument("--ht-low-frac", type=float, default=0.25, help="v11: Horvitz-Thompson random sample fraction of remaining rows (e.g. 0.25)")
+    ap.add_argument("--forced-skip", action="store_true", help="v11: bit-exact skip of invalid & forced-single-action rows in actor inference")
+    ap.add_argument("--async-collect", action="store_true", help="v11: 2-slot in-process rollout/learner overlap on a secondary CUDA stream")
     ap.add_argument("--q-weight", type=float, default=1.0, help="v10: Expected SARSA Q-head BCE loss weight")
     ap.add_argument("--q-filter-keep", type=float, default=0.0, help="v10: unbiased pre-transition Q-spread keep fraction (0=off, e.g. 0.50)")
     ap.add_argument("--q-filter-floor", type=float, default=0.15, help="v10: uniform random keep floor for low-Q-spread states")
@@ -2068,6 +2192,7 @@ def main() -> None:
             "mc_heads": max(1, int(args.mc_heads)),
             "mc_prior_scale": float(args.mc_prior_scale),
             "sarsa_q_head": init_ck["cfg"].get("sarsa_q_head", False) or bool(args.sarsa_q),
+            "gen1_priors": init_ck["cfg"].get("gen1_priors", False) or bool(args.gen1_priors),
         })
     else:
         use_belin = not args.no_belief_input
@@ -2092,6 +2217,7 @@ def main() -> None:
             gen1_features=bool(args.gen1_features),
             qk_policy=bool(args.qk_policy),
             sarsa_q_head=bool(args.sarsa_q),
+            gen1_priors=bool(args.gen1_priors),
         )
 
     model = LoxiasModel(cfg).to(device)
@@ -2182,11 +2308,14 @@ def main() -> None:
     ema_val_fn = _ema_values_forward
     if use_compile:
         try:
+            torch._dynamo.config.recompile_limit = 64
+            torch._dynamo.config.cache_size_limit = 64
+            act_dyn = bool(args.forced_skip)
             step_fn = torch.compile(flat_ppo_step_v9, dynamic=False)
-            act_fn = torch.compile(_act_forward, dynamic=False)
-            act_q_fn = torch.compile(_act_forward_q, dynamic=False)
-            act_pol_fn = torch.compile(_act_policy_only, dynamic=False)
-            act_pol_noisy_fn = torch.compile(_act_policy_noisy, dynamic=False)
+            act_fn = torch.compile(_act_forward, dynamic=act_dyn)
+            act_q_fn = torch.compile(_act_forward_q, dynamic=act_dyn)
+            act_pol_fn = torch.compile(_act_policy_only, dynamic=act_dyn)
+            act_pol_noisy_fn = torch.compile(_act_policy_noisy, dynamic=act_dyn)
             ref_logp_fn = torch.compile(_ref_logp_forward, dynamic=False)
             ema_val_fn = torch.compile(_ema_values_forward, dynamic=False)
         except Exception as e:  # noqa: BLE001
@@ -2228,6 +2357,8 @@ def main() -> None:
         exit_skip_prior=args.exit_skip_prior, exit_act_temp=args.exit_act_temp,
         exit_qre_alpha=args.exit_qre_alpha, exit_value_scale=args.exit_value_scale,
         eg_rescore=args.eg_rescore, ovo_per_step=args.ovo_per_step,
+        forced_skip=bool(args.forced_skip),
+        n_bufs=2 if args.async_collect else 1,
         seed=args.seed,
     )
 
@@ -2327,15 +2458,17 @@ def main() -> None:
     share_fmt = "/".join(f"{100 * s:.1f}%" for s in team_shares)
     sp_frac = max(0.0, 1.0 - args.unif_frac - args.pfsp_frac)
     cd_str = f"cd={args.cooldown_from}+{args.cooldown_iters}({args.cooldown_shape})" if args.cooldown_from > 0 else "plateau"
-    v10_tag = f" swiglu={cfg.swiglu} eq={cfg.equivariant_roles} gen1={cfg.gen1_features} qkp={cfg.qk_policy} qh={cfg.sarsa_q_head}"
+    v10_tag = f" swiglu={cfg.swiglu} eq={cfg.equivariant_roles} gen1={cfg.gen1_features} priors={cfg.gen1_priors} qkp={cfg.qk_policy} qh={cfg.sarsa_q_head}"
     qf_tag = f" qf={args.q_filter_keep:g}(fl={args.q_filter_floor:g}@it{args.q_filter_warmup})" if (cfg.sarsa_q_head and args.q_filter_keep > 0) else ""
+    ht_tag = f" ht={args.ht_top_frac:g}/{args.ht_low_frac:g}" if args.ht_top_frac > 0 else ""
+    sys_tag = f"{ht_tag}{' fskip' if args.forced_skip else ''}{' async' if args.async_collect else ''}"
     as_tag = f" as_mag={args.attack_switch_magnet:g}" if args.attack_switch_magnet > 0 else ""
     exp3_tag = f" exp3(g={args.team_exp3_gamma:g}->{args.team_exp3_floor:g})" if team_exp3 is not None else ""
     log(out, f"train_v9: LoxiasModel {count_parameters(model):,} params (d={cfg.d} L={cfg.layers} ff={cfg.ff} "
              f"belin={cfg.belief_input}@{cfg.belief_layer} softcap={cfg.softcap:g} mole={cfg.policy_experts}(h={cfg.policy_hidden}) "
              f"mc_heads={cfg.mc_heads}(prior={cfg.mc_prior_scale:g}){v10_tag}) | "
              f"T=[{args.temp_min:g},{args.temp_max:g}] league={int(round(100*args.unif_frac))}/{int(round(100*args.pfsp_frac))}/{int(round(100*sp_frac))} "
-             f"(n={args.pool_size},cap={args.pool_wr_cap:g},ext={ext_names}) ent_floor={args.entropy_floor:g}(w={args.entropy_floor_w:g}){as_tag}{qf_tag} "
+             f"(n={args.pool_size},cap={args.pool_wr_cap:g},ext={ext_names}) ent_floor={args.entropy_floor:g}(w={args.entropy_floor_w:g}){as_tag}{qf_tag}{sys_tag} "
              f"opp_drop={args.opp_dropout_frac:g}(sig={args.opp_logit_noise:g}) "
              f"mc_rand={args.mc_rand_frac:g}(t{args.mc_rand_start_min}-{args.mc_rand_start_max},len={args.mc_rand_min}-{args.mc_rand_max}@T={args.mc_rand_temp:g},w={args.mc_weight:g}) "
              f"cons(k={cons_ks},w={args.cons_weight:g}) "
@@ -2353,46 +2486,155 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, _stop)
     mmd_model = ema_extra.get(args.mmd_ema) if args.mmd_kl > 0 else None
+    need_1ply = (args.exit_game_frac > 0.0) or (args.cf_frac > 0.0 and (args.cf_weight > 0.0 or args.exit_pi_weight > 0.0))
+
+    # v11: Optional 2-slot in-process rollout/learner overlap on a secondary CUDA stream (zero MPS=OFF tax!)
+    async_exec = ThreadPoolExecutor(max_workers=1) if args.async_collect else None
+    collect_stream = torch.cuda.Stream(device=device) if (args.async_collect and device.type == "cuda") else None
+    act_gen = torch.Generator(device=device).manual_seed(args.seed + 997) if args.async_collect else gen
+    ht_gen = torch.Generator(device=device).manual_seed(args.seed + 1337)
+    if args.async_collect:
+        actor_model = LoxiasModel(cfg).to(device).eval().requires_grad_(False)
+        actor_model.load_state_dict(model.state_dict())
+        actor_params = list(actor_model.parameters())
+        if need_1ply:
+            actor_ema = LoxiasModel(cfg).to(device).eval().requires_grad_(False)
+            actor_ema.load_state_dict(ema.state_dict())
+            actor_ema_params = list(actor_ema.parameters())
+        else:
+            actor_ema = None
+            actor_ema_params = None
+    else:
+        actor_model = model
+        actor_params = None
+        actor_ema = ema if need_1ply else None
+        actor_ema_params = None
+
+    def _sync_actor_and_pool() -> tuple:
+        """Called ONLY while collect_thread is idle: sync actor_model weights and resample league pool if due."""
+        nonlocal unif_entry, pfsp_entry, pool_iters_left
+        if args.async_collect:
+            with torch.no_grad():
+                torch._foreach_copy_(actor_params, m_params)
+                if actor_ema_params is not None:
+                    torch._foreach_copy_(actor_ema_params, e_params)
+        if pool is not None and (pool_iters_left <= 0 or unif_entry is None or pfsp_entry is None):
+            if args.unif_frac > 0:
+                unif_entry, u_pl = pool.sample_uniform(pool_model_unif, wr_cap=args.pool_wr_cap)
+                collector.set_pool_player("unif", u_pl)
+            if args.pfsp_frac > 0:
+                pfsp_entry, p_pl = pool.sample_pfsp(pool_model_pfsp, power=args.pfsp_power)
+                collector.set_pool_player("pfsp", p_pl)
+            pool_iters_left = max(1, int(args.pool_switch_every))
+        if pool is not None:
+            pool_iters_left -= 1
+        return unif_entry, pfsp_entry
+
+    def _launch_collect(slot_i: int):
+        u_ent, p_ent = _sync_actor_and_pool()
+        sync_ev = None
+        if collect_stream is not None:
+            sync_ev = torch.cuda.Event()
+            sync_ev.record(torch.cuda.current_stream(device))
+
+        def _worker_run():
+            if collect_stream is not None:
+                if sync_ev is not None:
+                    collect_stream.wait_event(sync_ev)
+                with torch.cuda.stream(collect_stream):
+                    res = collector.run(
+                        actor_model, amp, act_gen,
+                        ema_model=actor_ema if need_1ply else None,
+                        slot=slot_i, return_result=True,
+                    )
+                    done_ev = torch.cuda.Event()
+                    done_ev.record(collect_stream)
+                res["done_ev"] = done_ev
+            else:
+                res = collector.run(
+                    actor_model, amp, act_gen,
+                    ema_model=actor_ema if need_1ply else None,
+                    slot=slot_i, return_result=True,
+                )
+                res["done_ev"] = None
+            res["unif_entry"] = u_ent
+            res["pfsp_entry"] = p_ent
+            return res
+
+        return async_exec.submit(_worker_run)
+
+    pending_fut = None
+    next_slot = 0
+    gc_frozen = False
+    session_iters = 0
 
     try:
         while state["iteration"] < args.iterations:
             it = state["iteration"] + 1
+            session_iters += 1
             t0 = time.time()
 
-            # Resample Elo-gated uniform & PFSP league opponents on schedule
-            if pool is not None and (pool_iters_left <= 0 or unif_entry is None or pfsp_entry is None):
-                if args.unif_frac > 0:
-                    unif_entry, u_pl = pool.sample_uniform(pool_model_unif, wr_cap=args.pool_wr_cap)
-                    collector.set_pool_player("unif", u_pl)
-                if args.pfsp_frac > 0:
-                    pfsp_entry, p_pl = pool.sample_pfsp(pool_model_pfsp, power=args.pfsp_power)
-                    collector.set_pool_player("pfsp", p_pl)
-                pool_iters_left = max(1, int(args.pool_switch_every))
-            if pool is not None:
-                pool_iters_left -= 1
+            # v11: gc.freeze() right after first-iter compile warmup + clean periodic safety sweep every 100 iters
+            if (not gc_frozen) and session_iters > 1:
+                gc.collect()
+                gc.freeze()
+                _gt0, _gt1, _ = gc.get_threshold()
+                gc.set_threshold(_gt0, _gt1, 1 << 30)
+                gc_frozen = True
+            elif gc_frozen and session_iters % 100 == 0 and pending_fut is None:
+                gc.unfreeze()
+                gc.collect()
+                gc.freeze()
 
-            need_1ply = (args.exit_game_frac > 0.0) or (args.cf_frac > 0.0 and (args.cf_weight > 0.0 or args.exit_pi_weight > 0.0))
-            b = collector.run(model, amp, gen, ema_model=ema if need_1ply else None)
+            if pending_fut is not None:
+                t_w0 = time.time()
+                res = pending_fut.result()
+                pending_fut = None
+                if res["done_ev"] is not None:
+                    torch.cuda.current_stream(device).wait_event(res["done_ev"])
+                t_wait = time.time() - t_w0
+                u_used, p_used = res["unif_entry"], res["pfsp_entry"]
+            else:
+                u_used, p_used = _sync_actor_and_pool()
+                res = collector.run(
+                    actor_model, amp, act_gen,
+                    ema_model=actor_ema if need_1ply else None,
+                    slot=next_slot, return_result=True,
+                )
+                t_wait = res["t_act"]
+                next_slot = (next_slot + 1) % collector.n_bufs
+
+            b = res["buf"]
+            boot = res["boot"]
+            t_act = res["t_act"]
             if pool is not None:
-                ug, us = collector.last_unif_stats
-                pg, ps = collector.last_pfsp_stats
-                pool.update_entry(unif_entry, ug, us)
-                pool.update_entry(pfsp_entry, pg, ps)
-            if team_exp3 is not None and collector._ended_teams is not None:
-                e_mask_cpu = collector._ended
+                ug, us = res["unif_stats"]
+                pg, ps = res["pfsp_stats"]
+                pool.update_entry(u_used, ug, us)
+                pool.update_entry(p_used, pg, ps)
+            if team_exp3 is not None and res["ended_teams_cpu"] is not None:
+                e_mask_cpu = res["ended_cpu"]
                 if bool(e_mask_cpu.any()):
                     team_exp3.update(
-                        collector._ended_teams[e_mask_cpu],
-                        collector._ended_probs[e_mask_cpu],
-                        collector._outcome[e_mask_cpu],
+                        res["ended_teams_cpu"][e_mask_cpu],
+                        res["ended_probs_cpu"][e_mask_cpu],
+                        res["outcome_cpu"][e_mask_cpu],
                     )
                     p_new = team_exp3.probs()
                     for e in envs:
                         e.set_team_weights(p_new)
-            t_act = time.time() - t0
+
+            # Immediately launch iter t+1 collection in the disjoint slot while iter t runs GAE + EMA + PPO!
+            # Skip pre-launch on first session iter (compile warmup), eval iters, or final iter.
+            cd_end_it = (args.cooldown_from + args.cooldown_iters - 1) if args.cooldown_from > 0 else -1
+            will_eval = args.eval_every > 0 and (it % args.eval_every == 0 or it == cd_end_it)
+            will_stop = (it >= args.iterations) or (args.stop_after_cooldown and cd_end_it > 0 and it >= cd_end_it)
+            if args.async_collect and session_iters >= 2 and (not will_eval) and (not will_stop):
+                pending_fut = _launch_collect(next_slot)
+                next_slot = (next_slot + 1) % collector.n_bufs
 
             # GAE advantages & value targets (gamma = 1, cleanly truncated at mid-game T=3 random bursts)
-            adv_v, tgt_v = targets_v9(b, collector.boot, args.lambda_adv, args.lambda_value, probs_key="probs")
+            adv_v, tgt_v = targets_v9(b, boot, args.lambda_adv, args.lambda_value, probs_key="probs")
             eg_mask = b["eg_ok"] & b["valid"] & (~b["in_mc_rand"])
             eg_count = int(eg_mask.sum())
             if eg_count > 0:
@@ -2434,7 +2676,6 @@ def main() -> None:
                         ve_j, _ = _run_ema_padded(flat_ids[ix], flat_fl[ix], flat_leg[ix])
                         v_ema_flat[ix] = ve_j
                 # Boot states for EMA consistency & MC head bootstrap
-                boot = collector.boot
                 v_ema_boot = torch.zeros(R_tot, dtype=torch.float32, device=device)
                 mc_boot_probs = boot["probs"].clone()
                 for j in range(0, R_tot, ema_bs):
@@ -2492,8 +2733,27 @@ def main() -> None:
             n_dec = int(v_idx.numel())
             if n_dec == 0:
                 continue
-            perm0 = torch.randperm(n_dec, device=device)
-            v_idx = v_idx.index_select(0, perm0)
+
+            # v11: Optional unbiased 1/p Horvitz-Thompson advantage subsampling (35% top |adv| + 25% random rest)
+            # Advantages are ALREADY normalized once over full rollout above (never per-microbatch!)
+            if args.ht_top_frac > 0.0:
+                adv_abs_all = adv.reshape(-1).index_select(0, v_idx).abs()
+                elig_all = eligible.reshape(-1).index_select(0, v_idx)
+                must_all = (b["cf_ok"] | b["exit_pi_ok"]).reshape(-1).index_select(0, v_idx)
+                ht_loc, ht_rw = ht_subsample(
+                    adv_abs_all, elig_all, must_all,
+                    top_frac=args.ht_top_frac, low_frac=args.ht_low_frac, generator=ht_gen,
+                )
+                v_idx = v_idx.index_select(0, ht_loc)
+                n_train = int(v_idx.numel())
+                perm0 = torch.randperm(n_train, device=device)
+                v_idx = v_idx.index_select(0, perm0)
+                f_rw = ht_rw.index_select(0, perm0)
+            else:
+                n_train = n_dec
+                perm0 = torch.randperm(n_train, device=device)
+                v_idx = v_idx.index_select(0, perm0)
+                f_rw = torch.ones(n_train, dtype=torch.float32, device=device)
 
             def _sel(t_in: torch.Tensor) -> torch.Tensor:
                 return t_in.reshape(-1, *t_in.shape[2:]).index_select(0, v_idx)
@@ -2529,18 +2789,18 @@ def main() -> None:
                 f_pid = _sel(b["priv_ids"])
                 f_pfl = _sel(b["priv_floats"])
             else:
-                f_pid = torch.zeros(n_dec, 36, dtype=torch.int16, device=device)
-                f_pfl = torch.zeros(n_dec, 18, dtype=torch.float16, device=device)
+                f_pid = torch.zeros(n_train, 36, dtype=torch.int16, device=device)
+                f_pfl = torch.zeros(n_train, 18, dtype=torch.float16, device=device)
             if kt is not None:
                 f_ko, f_kom = _sel(kt["kt_own"]), _sel(kt["kt_own_m"])
                 f_kp, f_kpm = _sel(kt["kt_opp"]), _sel(kt["kt_opp_m"])
                 f_km, f_kok = _sel(kt["kt_margin"]), _sel(kt["kt_ok"])
             else:
-                z = torch.zeros(n_dec, device=device)
+                z = torch.zeros(n_train, device=device)
                 f_ko = f_kom = f_kp = f_kpm = f_km = f_kok = z
 
-            bs = min(args.batch_size, n_dec)
-            n_micro = n_dec // bs
+            bs = min(args.batch_size, n_train)
+            n_micro = n_train // bs
             n_steps_ep = max(1, n_micro // args.accum)
             n_micro_used = min(n_micro, n_steps_ep * args.accum)
             used = n_micro_used * bs
@@ -2571,7 +2831,7 @@ def main() -> None:
             n_epochs = max(1, int(args.epochs))
 
             for ep in range(n_epochs):
-                perm = None if ep == 0 else torch.randperm(n_dec, device=device)
+                perm = None if ep == 0 else torch.randperm(n_train, device=device)
                 for s in range(n_steps_ep):
                     ran_steps += 1
                     opt.zero_grad(set_to_none=True)
@@ -2613,6 +2873,7 @@ def main() -> None:
                             args.oppact_weight, args.katago_weight, args.belief_weight,
                             t_ref_kl, t_bel_mix, False,
                             f_q_tgt[ix], f_q_ok[ix], args.q_weight if cfg.sarsa_q_head else 0.0, args.attack_switch_magnet,
+                            f_rw[ix],
                         )
                         (loss_p / parts).backward()
                         step_loss = step_loss + loss_p.detach() / parts
@@ -2715,13 +2976,15 @@ def main() -> None:
                 nm = ent_dict["name"] if ent_dict.get("external") else f"s{ent_dict['iter']}"
                 return f"{nm}:{100 * ent_dict['wr']:.0f}%/{ent_dict['games']}g"
 
-            league_note = f" | lg(n={len(pool)} U={_lbl(unif_entry)} P={_lbl(pfsp_entry)})" if pool is not None else ""
+            league_note = f" | lg(n={len(pool)} U={_lbl(u_used)} P={_lbl(p_used)})" if pool is not None else ""
             q_note = f" qce {sums['qce'] / steps:.4f}(r={q_corr:+.2f},sp={q_sp_mean:.3f})" if cfg.sarsa_q_head else ""
             exp3_note = f" | exp3(Neff={team_exp3.effective_n():,.0f},g={team_exp3.gamma:.2f})" if team_exp3 is not None else ""
+            ht_note = f", ht {n_train:,}/{n_dec:,}" if args.ht_top_frac > 0 else ""
+            wait_note = f" wait {t_wait:.1f}s" if args.async_collect else ""
             cd_tag = "[CD]" if in_cooldown else ""
             mult_note = f"x{lr_mult_used:.2f}" if abs(state["lr_mult"] - lr_mult_used) < 1e-6 else f"x{lr_mult_used:.2f}->{state['lr_mult']:.2f}"
-            gpu_note = gpu.report([(t0, t0 + t_act, "act"), (t1, t1 + t_tr, "tr")])
-            log(out, f"iter {it}{cd_tag} dec {n_dec:,} (kept {int(f_keep.sum()):,}, ex {ex_dec_cnt:,}/sr {cf_cnt:,}, mc_post {mc_post_cnt:,}, x{adv_scale:.3f}) "
+            gpu_note = gpu.report([(t0, t0 + t_wait, "act"), (t1, t1 + t_tr, "tr")])
+            log(out, f"iter {it}{cd_tag} dec {n_dec:,} (kept {int(f_keep.sum()):,}{ht_note}, ex {ex_dec_cnt:,}/sr {cf_cnt:,}, mc_post {mc_post_cnt:,}, x{adv_scale:.3f}) "
                      f"games {games_it:,} ({gps:,.0f} g/s, {dps:,.0f} dec/s) | "
                      f"vce {sums['vce'] / steps:.4f}{q_note} mc {sums['mc'] / steps:.4f}({100*mc_exact_frac:.0f}%ex,sd={sums['mc_std'] / steps:.3f}) "
                      f"cons {sums['cons'] / steps:.4f}({100*cons_cov:.0f}%) cf {sums['cf'] / steps:.4f} expi {sums['expi'] / steps:.4f} | "
@@ -2729,23 +2992,37 @@ def main() -> None:
                      f"clip {sums['clip'] / steps:.3f} KL {kl_step:.4f}/{kl_iter:.4f} | "
                      f"opp {sums['opp'] / steps:.4f} kt {sums['kt'] / steps:.4f} bel {sums['bel'] / steps:.4f} | "
                      f"lr {lr:.2e}({mult_note}) steps {steps}{'!' if early_stopped else ''} | "
-                     f"act {t_act:.1f}s ema {t_ema:.1f}s tr {t_tr:.1f}s mem {mem:.1f}GiB{gpu_note}{league_note}{exp3_note}")
+                     f"act {t_act:.1f}s{wait_note} ema {t_ema:.1f}s tr {t_tr:.1f}s mem {mem:.1f}GiB{gpu_note}{league_note}{exp3_note}")
 
-            cd_end_it = (args.cooldown_from + args.cooldown_iters - 1) if args.cooldown_from > 0 else -1
             save_now = (args.save_every > 0 and it % args.save_every == 0)
             if in_cooldown and args.cooldown_save_every > 0 and ((it - args.cooldown_from + 1) % args.cooldown_save_every == 0 or it == cd_end_it):
                 save_now = True
             if save_now:
                 save_latest()
                 torch.save({"cfg": asdict(cfg), "model": ema.state_dict()}, out / f"ema_{it}.pt")
-            if args.eval_every > 0 and (it % args.eval_every == 0 or it == cd_end_it):
+            if will_eval:
+                if pending_fut is not None:
+                    pending_fut.result()
+                    pending_fut = None
                 run_eval(it)
             if args.stop_after_cooldown and cd_end_it > 0 and it >= cd_end_it:
                 log(out, f"cooldown completed at iter {it}; stopping cleanly (ready for swa_ckpts.py)")
                 break
+            # After first session iter finishes compile warmup, launch next iter asynchronously right away!
+            if args.async_collect and session_iters == 1 and (not will_eval) and (not will_stop) and pending_fut is None:
+                pending_fut = _launch_collect(next_slot)
+                next_slot = (next_slot + 1) % collector.n_bufs
     except KeyboardInterrupt:
         log(out, f"stopped at iter {state['iteration']}: saving latest.pt")
     finally:
+        if pending_fut is not None:
+            try:
+                pending_fut.result()
+            except Exception:
+                pass
+            pending_fut = None
+        if async_exec is not None:
+            async_exec.shutdown(wait=True)
         save_latest()
         collector.close()
 

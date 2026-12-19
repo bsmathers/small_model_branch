@@ -539,12 +539,14 @@ def katago_targets(
     }
 
 
-def katago_step_loss(model, feat: torch.Tensor, aux: dict) -> tuple[torch.Tensor, torch.Tensor]:
+def katago_step_loss(model, feat: torch.Tensor, aux: dict, row_w: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-step KataGo end-state loss sum & count from transformer features [B, N_TOKENS, d] and sliced aux dict.
 
     Returns (loss_sum, count) where loss_sum / count.clamp_min(1) is ~0.3-0.6 (same scale as value CE).
     """
     ok = aux["kt_ok"].float()  # [B]
+    if row_w is not None:
+        ok = ok * row_w.float()
     own_logits = model.katago_own(feat[:, model.OWN_SLICE]).float()  # [B, 6, 2]
     opp_logits = model.katago_opp(feat[:, model.OPP_SLICE]).float()  # [B, 6, 2]
     margin_pred = torch.tanh(model.katago_margin(feat[:, model.VAL_IDX]).float())  # [B, 2]

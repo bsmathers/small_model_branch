@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import os
@@ -315,6 +316,7 @@ def main() -> None:
     ap.add_argument("--gen1-features", action="store_true", help="v10: zero-ABI Gen 1 PP=0 / 0-PP damage / OHKO / 50pct / Counter features")
     ap.add_argument("--qk-policy", action="store_true", help="v10: matchup-query Q.K policy head")
     ap.add_argument("--sarsa-q", action="store_true", help="v10: attach Expected SARSA Q(s,a) head")
+    ap.add_argument("--gen1-priors", action="store_true", help="v11: true opp_act_mask fix + static Gen 1 move/stat/speed/crit + RBY OU set-guess priors + dueling Q")
     ap.add_argument("--belief-mix-start", type=float, default=0.30, help="initial teacher-forcing blend for belin (anneals to end)")
     ap.add_argument("--belief-mix-end", type=float, default=0.0)
     ap.add_argument("--belief-mix-iters", type=int, default=100)
@@ -388,6 +390,7 @@ def main() -> None:
             gen1_features=bool(args.gen1_features),
             qk_policy=bool(args.qk_policy),
             sarsa_q_head=bool(args.sarsa_q),
+            gen1_priors=bool(args.gen1_priors),
         )
     student = LoxiasModel(cfg).to(device)
     student.value_trunk_scale = args.value_trunk_scale
@@ -447,7 +450,8 @@ def main() -> None:
     log(out, f"distill_v65: LoxiasModel {count_parameters(student):,} params (d={cfg.d} L={cfg.layers} ff={cfg.ff} "
              f"emb={cfg.emb} last={cfg.last_token} qk_norm={cfg.qk_norm} belin={cfg.belief_input}@{cfg.belief_layer} "
              f"softcap={cfg.softcap:g} pair_bias={cfg.pair_bias} oppact={cfg.oppact_head} katago={cfg.katago_heads} "
-             f"belief={cfg.belief_heads}) opt={args.optimizer} scen={args.scenario_frac:g} "
+             f"belief={cfg.belief_heads} swiglu={cfg.swiglu} eq={cfg.equivariant_roles} gen1={cfg.gen1_features} "
+             f"priors={cfg.gen1_priors} qkp={cfg.qk_policy} qh={cfg.sarsa_q_head}) opt={args.optimizer} scen={args.scenario_frac:g} "
              f"teams={pool_sz} ({share_fmt}) <- teacher {args.teacher} ({count_parameters(teacher):,} params); "
              f"{args.games}x{args.turns} bs={args.batch_size} on {device}")
 
@@ -465,9 +469,18 @@ def main() -> None:
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, _stop)
+    gc_frozen = False
+    session_iters = 0
     try:
         while state["iteration"] < args.iterations:
             it = state["iteration"] + 1
+            session_iters += 1
+            if (not gc_frozen) and session_iters > 1:
+                gc.collect()
+                gc.freeze()
+                _t0, _t1, _ = gc.get_threshold()
+                gc.set_threshold(_t0, _t1, 1 << 30)
+                gc_frozen = True
             t0 = time.time()
             dag = args.dagger_prob if it >= args.dagger_start else 0.0
             b = col.run(teacher, student, amp, gen, dagger_prob=dag, temperature=args.teacher_temp, target_temp=args.target_temp)
