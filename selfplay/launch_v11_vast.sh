@@ -86,7 +86,10 @@ DISTILL_GATE=${DISTILL_GATE:-0.480}; DISTILL_GATE_CONFIRM=${DISTILL_GATE_CONFIRM
 GAMES=${GAMES:-4096}; TURNS=${TURNS:-32}
 BS_SET_BY_USER=0; [ -n "${BS:-}" ] && BS_SET_BY_USER=1
 HT_TOP_FRAC=${HT_TOP_FRAC:-0.35}; HT_LOW_FRAC=${HT_LOW_FRAC:-0.25}
-FORCED_SKIP=${FORCED_SKIP:-1}; ASYNC_COLLECT=${ASYNC_COLLECT:-1}
+# FORCED_SKIP=0 avoids 256 GPU->CPU boolean-index sync stalls/iter (~7s faster act);
+# ASYNC_COLLECT=0 keeps strict 0-lag on-policy PPO with Muon + kl_behavior (no period-2 lag bounce).
+FORCED_SKIP=${FORCED_SKIP:-0}; ASYNC_COLLECT=${ASYNC_COLLECT:-0}
+KL_BEHAVIOR=${KL_BEHAVIOR:-0.05}
 # Under HT 35%/25% (~52% rows kept), BS=4096x2 keeps ~15.8k effective full-rollout decisions/step (~7 steps/iter)
 BS=${BS:-4096}; ACCUM=${ACCUM:-2}; EPOCHS=${EPOCHS:-1}; LANES=${LANES:-2}
 THREADS=${THREADS:-0}
@@ -429,6 +432,7 @@ say "  sys:  ht=${HT_TOP_FRAC}/${HT_LOW_FRAC} fskip=${FORCED_SKIP} async=${ASYNC
   --cooldown-from "$COOLDOWN_FROM" --cooldown-iters "$COOLDOWN_ITERS" --cooldown-shape "$COOLDOWN_SHAPE" \
   --cooldown-save-every "$COOLDOWN_SAVE_EVERY" ${CD_ARGS[@]+"${CD_ARGS[@]}"} \
   --value-warmup "$VALUE_WARMUP" --value-weight "$VALUE_WEIGHT" --value-trunk-scale "$VALUE_TRUNK_SCALE" \
+  --kl-behavior "$KL_BEHAVIOR" \
   --filter-quantile "$FILTER_QUANTILE" --filter-min "$FILTER_MIN" --max-turns "$MAX_TURNS" \
   --oppact-weight "$OPPACT_W" --katago-weight "$KATAGO_W" --belief-weight "$BELIEF_W" \
   --mmd-kl "$MMD_KL" --ema "$EMA" \
