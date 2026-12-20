@@ -2065,17 +2065,19 @@ def flat_ppo_step_v9(
                 mc_logits = model.mc_value_from_global(v_in)
             if use_q and v12o["q_all"] is not None:
                 q_pred = v12o["q_all"].gather(-1, action.long().unsqueeze(-1)).squeeze(-1)
-            if use_opp:
-                opp_logits = model.oppact(x_val[:, 0])
-            if use_kt:
-                kt_out = katago_step_loss(model, x_val, {
-                    "kt_own": kt_own, "kt_own_m": kt_own_m,
-                    "kt_opp": kt_opp, "kt_opp_m": kt_opp_m,
-                    "kt_margin": kt_margin, "kt_ok": kt_ok,
-                }, row_w=rw)
-            if use_bel:
-                bel_sp_logits = model.belief_species(x_val[:, model.VAL_IDX])
-                bel_mv_logits = model.belief_moves(x_val[:, model.OPP_SLICE])
+            if use_opp or use_kt or use_bel:
+                x_aux = x_val * model.aux_trunk_scale + x_val.detach() * (1.0 - model.aux_trunk_scale) if model.aux_trunk_scale != 1.0 else x_val
+                if use_opp:
+                    opp_logits = model.oppact(x_aux[:, 0])
+                if use_kt:
+                    kt_out = katago_step_loss(model, x_aux, {
+                        "kt_own": kt_own, "kt_own_m": kt_own_m,
+                        "kt_opp": kt_opp, "kt_opp_m": kt_opp_m,
+                        "kt_margin": kt_margin, "kt_ok": kt_ok,
+                    }, row_w=rw)
+                if use_bel:
+                    bel_sp_logits = model.belief_species(x_aux[:, model.VAL_IDX])
+                    bel_mv_logits = model.belief_moves(x_aux[:, model.OPP_SLICE])
             if priv_critic_weight > 0.0 and model.priv_critic is not None:
                 priv_v_logits = model.priv_value_logits(v_in, priv_ids, priv_floats)
         else:

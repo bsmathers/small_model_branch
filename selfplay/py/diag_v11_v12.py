@@ -152,9 +152,9 @@ def run_counterfactual_probes(model: LoxiasModel, snap: dict) -> dict:
     i_slp[:, 6] = 1
     probes["own_active_sleep"] = _measure(i_slp, fl0)
 
-    # 2. Own active frozen (own_status[0] at index 6 -> 5=FRZ)
+    # 2. Own active frozen (rnative.zig Status: nostatus=0, slp=1, brn=2, frz=3, par=4, psn=5, tox=6, fnt=7)
     i_frz = ids0.clone()
-    i_frz[:, 6] = 5
+    i_frz[:, 6] = 3
     probes["own_active_freeze"] = _measure(i_frz, fl0)
 
     # 3. Opp active low HP (0.12 vs 0.95)
@@ -483,7 +483,9 @@ def main() -> None:
     m_v = snap0["valid"] & (~snap0["forced"])
     idx_g = torch.nonzero(m_v, as_tuple=False).squeeze(1)[:256]
     if idx_g.numel() >= 16:
-        tgt_v = torch.softmax(snap0["value"][idx_g], dim=-1)
+        # Use non-trivial binary outcome targets so g_val measures real value gradient norm (not CE(p, p) ~ 0)
+        win_bit = (torch.arange(idx_g.numel(), device=device) % 2 == 0).float()
+        tgt_v = torch.stack([win_bit, 1.0 - win_bit, torch.zeros_like(win_bit)], dim=-1)
         adv_p = torch.randn(idx_g.numel(), device=device) * 0.15
         gp, gv, ga = measure_trunk_grad_split(
             model, snap0["ids"][idx_g], snap0["floats"][idx_g], snap0["legal"][idx_g],
