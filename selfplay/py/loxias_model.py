@@ -29,6 +29,37 @@ from model import split_floats, split_ids
 from gen1_tables import load_gen1_tables
 
 
+class _GradScaleFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, scale: float) -> torch.Tensor:
+        ctx.scale = float(scale)
+        return x
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        return grad_out * ctx.scale, None
+
+
+def grad_scale(x: torch.Tensor, scale: float) -> torch.Tensor:
+    """Scale gradients flowing back into the trunk without altering forward values (torch.compile-safe)."""
+    if scale == 1.0:
+        return x
+    if scale == 0.0:
+        return x.detach()
+    return x * scale + x.detach() * (1.0 - scale)
+
+
+def hl_gauss_targets(y: torch.Tensor, n_bins: int = 51, sigma_ratio: float = 0.75) -> torch.Tensor:
+    """HL-Gauss (arXiv:2403.03950) Gaussian-smoothed bin targets over [0, 1] for scalar win-values y in [0, 1]."""
+    y_c = y.float().clamp(0.0, 1.0).unsqueeze(-1)  # [..., 1]
+    edges = torch.linspace(0.0, 1.0, n_bins + 1, device=y.device, dtype=torch.float32)
+    sigma = sigma_ratio / float(n_bins)
+    inv_s = 1.0 / (sigma * (2.0 ** 0.5))
+    cdf = 0.5 * (1.0 + torch.erf((edges - y_c) * inv_s))
+    probs = (cdf[..., 1:] - cdf[..., :-1]).clamp_min(1e-8)
+    return probs / probs.sum(dim=-1, keepdim=True)
+
+
 @dataclass
 class LoxiasConfig:
     arch: str = "loxias"
@@ -64,6 +95,16 @@ class LoxiasConfig:
     qk_policy: bool = False          # (v10: matchup-query Q.K policy head over [global, own_act, opp_act, field])
     sarsa_q_head: bool = False       # (v10: 9-slot Expected SARSA Q(s,a) head for Q-spread filtering & action eval)
     gen1_priors: bool = False        # (v11: true opp_act_mask fix + static Gen 1 move/stat/speed/crit + RBY OU set-guess priors + dueling Q)
+    # v12 upgrades (strictly opt-in; all default False/0 so v1..v11 checkpoints load unchanged)
+    manual_attn: bool = False        # (v12: explicit Q@K^T matmul attention on CUDA/CPU for 1.6-1.9x speedup at short L=19..24)
+    v12_features: bool = False       # (v12: public-info symmetry, 3-upd ring buffer, log(stats), switch-in 1v1 race + max_dmg_before_faint, Gen1 edge cases)
+    side_pool: bool = False          # (v12: multi-granularity [g, own_act, opp_act, mean(own_alive), mean(opp_alive)] pooling in heads)
+    val_layer: int = 0               # (v12: policy-layers-after-value split; 0=off, e.g. 4 on L=6 taps val/MC at L4, dedicates L5-6 to policy/Q)
+    switch_tokens: bool = False      # (v12: 5 dedicated learned S_5-equivariant switch action tokens decoupled from bench entity tokens)
+    opp_pol_head: bool = False       # (v12: single-pass 9-slot dual-player opponent policy head opp_pol_9)
+    hl_gauss_bins: int = 0           # (v12: HL-Gauss distributional value head over [0,1]; e.g. 51 bins, 0=3-way WDL)
+    joint_q_head: bool = False       # (v12: pairwise 9x9 bilinear dueling Q(s, i, j) head)
+    v12_aux_heads: bool = False      # (v12: zero-inference-cost aux heads: Dual PP-Value/Scarcity, Turn-Outcome, Volatility, Privileged GAE Critic)
 
     @property
     def n_oppact(self) -> int:
@@ -92,9 +133,10 @@ class RMSNorm(nn.Module):
 class LoxiasBlock(nn.Module):
     """Pre-LayerNorm transformer block with optional QK-Norm and additive attention bias [B, H, N, N]."""
 
-    def __init__(self, d: int, heads: int, ff: int, qk_norm: bool = False):
+    def __init__(self, d: int, heads: int, ff: int, qk_norm: bool = False, manual_attn: bool = False):
         super().__init__()
         self.heads = heads
+        self.manual_attn = manual_attn
         self.norm1 = nn.LayerNorm(d)
         self.qkv = nn.Linear(d, 3 * d)
         self.q_norm = RMSNorm(d // heads) if qk_norm else None
@@ -111,11 +153,11 @@ class LoxiasBlock(nn.Module):
             q = self.q_norm(q)
             k = self.k_norm(k)
         bias = attn_bias if (attn_bias is None or attn_bias.dtype == q.dtype) else attn_bias.to(q.dtype)
-        if q.device.type == "mps":
+        if self.manual_attn or q.device.type == "mps":
             att = torch.matmul(q, k.transpose(-2, -1)) * ((d // self.heads) ** -0.5)
             if bias is not None:
                 att = att + bias
-            a = torch.matmul(torch.softmax(att, dim=-1), v)
+            a = torch.matmul(torch.softmax(att.float(), dim=-1).to(v.dtype), v)
         else:
             a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         x = x + self.proj(a.transpose(1, 2).reshape(b, n, d))
@@ -138,11 +180,11 @@ class LoxiasBlock(nn.Module):
             bias = attn_bias[:, :, :1, :]
             if bias.dtype != q.dtype:
                 bias = bias.to(q.dtype)
-        if q.device.type == "mps":
+        if self.manual_attn or q.device.type == "mps":
             att = torch.matmul(q, k.transpose(-2, -1)) * (hd ** -0.5)
             if bias is not None:
                 att = att + bias
-            a = torch.matmul(torch.softmax(att, dim=-1), v)
+            a = torch.matmul(torch.softmax(att.float(), dim=-1).to(v.dtype), v)
         else:
             a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         cls = x[:, :1] + self.proj(a.transpose(1, 2).reshape(b, 1, d))
@@ -150,11 +192,12 @@ class LoxiasBlock(nn.Module):
 
 
 class LoxiasSwiGLUBlock(nn.Module):
-    """v10 Pre-RMSNorm, bias-free SwiGLU transformer block with QK-Norm and fast CLS-only leaf path."""
+    """v10/v12 Pre-RMSNorm, bias-free SwiGLU transformer block with QK-Norm, manual Q@K^T option, and CLS-only leaf path."""
 
-    def __init__(self, d: int, heads: int, ff: int, qk_norm: bool = True):
+    def __init__(self, d: int, heads: int, ff: int, qk_norm: bool = True, manual_attn: bool = False):
         super().__init__()
         self.heads = heads
+        self.manual_attn = manual_attn
         self.norm1 = RMSNorm(d, eps=1e-6)
         self.qkv = nn.Linear(d, 3 * d, bias=False)
         self.q_norm = RMSNorm(d // heads, eps=1e-6) if qk_norm else None
@@ -176,11 +219,11 @@ class LoxiasSwiGLUBlock(nn.Module):
             q = self.q_norm(q)
             k = self.k_norm(k)
         bias = attn_bias if (attn_bias is None or attn_bias.dtype == q.dtype) else attn_bias.to(q.dtype)
-        if q.device.type == "mps":
+        if self.manual_attn or q.device.type == "mps":
             att = torch.matmul(q, k.transpose(-2, -1)) * (hd ** -0.5)
             if bias is not None:
                 att = att + bias
-            a = torch.matmul(torch.softmax(att, dim=-1), v)
+            a = torch.matmul(torch.softmax(att.float(), dim=-1).to(v.dtype), v)
         else:
             a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         x = x + self.proj(a.transpose(1, 2).reshape(b, n, d))
@@ -203,11 +246,11 @@ class LoxiasSwiGLUBlock(nn.Module):
             bias = attn_bias[:, :, :1, :]
             if bias.dtype != q.dtype:
                 bias = bias.to(q.dtype)
-        if q.device.type == "mps":
+        if self.manual_attn or q.device.type == "mps":
             att = torch.matmul(q, k.transpose(-2, -1)) * (hd ** -0.5)
             if bias is not None:
                 att = att + bias
-            a = torch.matmul(torch.softmax(att, dim=-1), v)
+            a = torch.matmul(torch.softmax(att.float(), dim=-1).to(v.dtype), v)
         else:
             a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         cls = x[:, :1] + self.proj(a.transpose(1, 2).reshape(b, 1, d))
@@ -231,6 +274,9 @@ class LoxiasModel(nn.Module):
         # Token input projections
         norm_cls = (lambda dim: RMSNorm(dim, eps=1e-6)) if cfg.swiglu else nn.LayerNorm
         gp = bool(cfg.gen1_priors)
+        v12f = bool(cfg.v12_features)
+        if v12f and not gp:
+            raise ValueError("v12_features requires gen1_priors=True")
         if gp:
             tbl = load_gen1_tables()
             self.register_buffer("_g1_sp_stats", tbl["sp_stats"], persistent=True)              # [152, 6]
@@ -254,11 +300,11 @@ class LoxiasModel(nn.Module):
         if cfg.equivariant_roles:
             # Strict S_4 x S_5 x S_6 (when gen1_priors) / S_4 x S_5 x S_5 slot permutation equivariance
             mv_pool_d = 2 * cfg.emb
-            own_mv_in_w = cfg.emb + 1 + (2 if cfg.gen1_features else 0) + (12 if gp else 0)
+            own_mv_in_w = cfg.emb + 1 + (2 if cfg.gen1_features else 0) + (12 if gp else 0) + (1 if v12f else 0)
             opp_mv_in_w = cfg.emb + (1 if cfg.extra_features else 0) + (2 if cfg.gen1_features else 0) + (12 if gp else 0)
             self.own_mv_pool = nn.Linear(own_mv_in_w, mv_pool_d)
             self.opp_mv_pool = nn.Linear(opp_mv_in_w, mv_pool_d)
-            move_w = cfg.emb + 1 + 1 + (3 if cfg.damage_matrix else 0) + (6 if cfg.gen1_features else 0) + (28 if gp else 0)
+            move_w = cfg.emb + 1 + 1 + (3 if cfg.damage_matrix else 0) + (6 if cfg.gen1_features else 0) + (28 if gp else 0) + (7 if v12f else 0)
             own_w = (
                 cfg.emb + 1 + cfg.status_emb + 1 + 4
                 + 2 * mv_pool_d
@@ -266,6 +312,7 @@ class LoxiasModel(nn.Module):
                 + (2 if cfg.extra_features else 0)
                 + (3 if cfg.gen1_features else 0)
                 + (17 if gp else 0)
+                + (22 if v12f else 0)
             )
             opp_w = (
                 1 + cfg.emb + 1 + cfg.status_emb + 1 + 4
@@ -274,17 +321,19 @@ class LoxiasModel(nn.Module):
                 + (2 if cfg.extra_features else 0)
                 + (3 if cfg.gen1_features else 0)
                 + (26 if gp else 0)
+                + (9 if v12f else 0)
             )
         else:
             self.own_mv_pool = None
             self.opp_mv_pool = None
-            move_w = cfg.emb + 1 + 1 + (6 if cfg.damage_matrix else 0) + (6 if cfg.gen1_features else 0) + (28 if gp else 0)
+            move_w = cfg.emb + 1 + 1 + (6 if cfg.damage_matrix else 0) + (6 if cfg.gen1_features else 0) + (28 if gp else 0) + (7 if v12f else 0)
             own_w = (
                 cfg.emb + 1 + cfg.status_emb + 1 + 4 + 4 * (cfg.emb + 1)
                 + (48 if cfg.damage_matrix else 0)
                 + (2 if cfg.extra_features else 0)
                 + (11 if cfg.gen1_features else 0)
                 + (17 if gp else 0)
+                + (22 if v12f else 0)
             )
             opp_w = (
                 1 + cfg.emb + 1 + cfg.status_emb + 1 + 4 + 4 * cfg.emb
@@ -292,33 +341,53 @@ class LoxiasModel(nn.Module):
                 + (6 if cfg.extra_features else 0)
                 + (11 if cfg.gen1_features else 0)
                 + (26 if gp else 0)
+                + (9 if v12f else 0)
             )
-        field_w = 39 + (15 if cfg.extra_features else 0) + (7 if cfg.gen1_features else 0) + (10 if gp else 0)
+        field_w = 39 + (15 if cfg.extra_features else 0) + (7 if cfg.gen1_features else 0) + (10 if gp else 0) + (7 if v12f else 0)
 
         self.move_in = nn.Linear(move_w, d)
         self.own_in = nn.Linear(own_w, d)
         self.opp_in = nn.Linear(opp_w, d)
         self.field_in = nn.Linear(field_w, d)
         if cfg.last_token:
-            # 6 last IDs: own_move, opp_move, own_species, opp_species, own_status, opp_status + 34 last floats
-            last_w = 2 * cfg.emb + 2 * cfg.emb + 2 * cfg.status_emb + 34
+            # 6 last IDs: own_move, opp_move, own_species, opp_species, own_status, opp_status + 34 last floats (+ 34 v12 3-upd ring buffer)
+            last_w = 2 * cfg.emb + 2 * cfg.emb + 2 * cfg.status_emb + 34 + (34 if v12f else 0)
             self.last_in = nn.Linear(last_w, d)
         else:
             self.last_in = None
-        self.n_tokens = 19 if cfg.last_token else 18
+        base_n_tok = 19 if cfg.last_token else 18
+        self.sw_start = base_n_tok
+        self.sw_slice = slice(base_n_tok, base_n_tok + 5) if cfg.switch_tokens else slice(7, 12)
+        if cfg.switch_tokens:
+            # 5 dedicated S_5-equivariant switch action tokens initialized from bench entity tokens + active matchup
+            self.switch_tok_in = nn.Sequential(norm_cls(2 * d), nn.Linear(2 * d, d))
+            self.n_tokens = base_n_tok + 5
+        else:
+            self.switch_tok_in = None
+            self.n_tokens = base_n_tok
         self.global_token = nn.Parameter(torch.randn(d) * 0.02)
         if cfg.equivariant_roles:
             if gp:
                 # In rnative.zig, opp slots 0..5 are sorted by species (NOT active-first), so all 6 opp slots share role 5 (exact S_6 symmetry)
-                n_role_types = 7 if cfg.last_token else 6
                 ridx = [0, 1, 2, 2, 2, 2, 3, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5]
+                next_r = 6
                 if cfg.last_token:
-                    ridx.append(6)
+                    ridx.append(next_r)
+                    next_r += 1
+                if cfg.switch_tokens:
+                    ridx.extend([next_r] * 5)
+                    next_r += 1
+                n_role_types = next_r
             else:
-                n_role_types = 8 if cfg.last_token else 7
                 ridx = [0, 1, 2, 2, 2, 2, 3, 4, 4, 4, 4, 4, 5, 6, 6, 6, 6, 6]
+                next_r = 7
                 if cfg.last_token:
-                    ridx.append(7)
+                    ridx.append(next_r)
+                    next_r += 1
+                if cfg.switch_tokens:
+                    ridx.extend([next_r] * 5)
+                    next_r += 1
+                n_role_types = next_r
             self.role_types = nn.Parameter(torch.randn(n_role_types, d) * 0.02)
             self.register_buffer("_role_idx", torch.tensor(ridx, dtype=torch.long), persistent=False)
             self.role = None
@@ -327,19 +396,34 @@ class LoxiasModel(nn.Module):
             self.role_types = None
 
         if cfg.pair_bias and cfg.damage_matrix:
-            pb_in = 15 if gp else 8
+            pb_in = (20 if v12f else 15) if gp else 8
             self.pair_bias = nn.Linear(pb_in, cfg.heads, bias=False)
             nn.init.zeros_(self.pair_bias.weight)
         else:
             self.pair_bias = None
 
         block_cls = LoxiasSwiGLUBlock if cfg.swiglu else LoxiasBlock
-        self.blocks = nn.ModuleList(block_cls(d, cfg.heads, cfg.ff, qk_norm=cfg.qk_norm) for _ in range(cfg.layers))
+        self.blocks = nn.ModuleList(
+            block_cls(d, cfg.heads, cfg.ff, qk_norm=cfg.qk_norm, manual_attn=cfg.manual_attn)
+            for _ in range(cfg.layers)
+        )
         self.final_norm = norm_cls(d)
+        # v12 Policy-Layers-After-Value split: tap value/MC/aux off block `val_layer`, dedicate remaining blocks to policy/Q
+        self.val_split = int(cfg.val_layer) if (0 < int(cfg.val_layer) < cfg.layers) else 0
+        if self.val_split > 0:
+            self.val_norm = norm_cls(d)
+            # Zero-init stop-grad value-to-policy residual feedback so split starts cleanly
+            self.val_to_pol = nn.Linear(d + 3, d)
+            nn.init.zeros_(self.val_to_pol.weight)
+            nn.init.zeros_(self.val_to_pol.bias)
+        else:
+            self.val_norm = None
+            self.val_to_pol = None
 
-        # Policy heads: either v10 matchup-query Q.K head OR Loxias linear (+ optional residual MLP & K-expert MoLE)
+        # Policy heads: either v10/v12 matchup-query Q.K head OR Loxias linear (+ optional residual MLP & K-expert MoLE)
         if cfg.qk_policy:
-            self.pol_q = nn.Sequential(norm_cls(4 * d), nn.Linear(4 * d, d, bias=False))
+            pol_q_in = (6 * d) if cfg.side_pool else (4 * d)
+            self.pol_q = nn.Sequential(norm_cls(pol_q_in), nn.Linear(pol_q_in, d, bias=False))
             self.pol_km = nn.Sequential(norm_cls(d), nn.Linear(d, d, bias=False))
             self.pol_ks = nn.Sequential(norm_cls(d), nn.Linear(d, d, bias=False))
             self.pol_bm = nn.Parameter(torch.zeros(1))
@@ -381,34 +465,77 @@ class LoxiasModel(nn.Module):
             else:
                 self.policy_gate = None
 
-        # v10/v11 Expected SARSA 9-slot action-value head Q(s, a) -> win prob logit in R
+        # v12 Single-Pass Dual-Player Policy head opp_pol_9 (4 opp active moves + 5 opp bench switches, or 6 opp species slots)
+        if cfg.opp_pol_head:
+            oq_in = (6 * d) if cfg.side_pool else (4 * d)
+            self.opp_pol_q = nn.Sequential(norm_cls(oq_in), nn.Linear(oq_in, d, bias=False))
+            self.opp_pol_km = nn.Sequential(norm_cls(d + cfg.emb), nn.Linear(d + cfg.emb, d, bias=False))
+            self.opp_pol_ks = nn.Sequential(norm_cls(d), nn.Linear(d, d, bias=False))
+            self.opp_pol_bm = nn.Parameter(torch.zeros(1))
+            self.opp_pol_bs = nn.Parameter(torch.zeros(1))
+        else:
+            self.opp_pol_q = self.opp_pol_km = self.opp_pol_ks = None
+            self.opp_pol_bm = self.opp_pol_bs = None
+
+        # v10/v11/v12 Expected SARSA 9-slot action-value head Q(s, a) -> win prob logit in R
         if cfg.sarsa_q_head:
             q_hid = max(64, d // 2)
             q_in = (2 * d) if gp else d
             self.q_move = nn.Sequential(norm_cls(q_in), nn.Linear(q_in, q_hid), nn.SiLU(), nn.Linear(q_hid, 1))
             self.q_switch = nn.Sequential(norm_cls(q_in), nn.Linear(q_in, q_hid), nn.SiLU(), nn.Linear(q_hid, 1))
             if gp:
-                # Zero-init dueling advantage layer so Q(s,a) starts calibrated to V(s) and learns pure A(s,a)
-                nn.init.zeros_(self.q_move[-1].weight)
-                nn.init.zeros_(self.q_move[-1].bias)
-                nn.init.zeros_(self.q_switch[-1].weight)
-                nn.init.zeros_(self.q_switch[-1].bias)
+                if v12f or cfg.joint_q_head:
+                    # Small non-zero init in v12 so dueling Q immediately breaks symmetry & learns crisp q_spread
+                    nn.init.normal_(self.q_move[-1].weight, std=0.01)
+                    nn.init.zeros_(self.q_move[-1].bias)
+                    nn.init.normal_(self.q_switch[-1].weight, std=0.01)
+                    nn.init.zeros_(self.q_switch[-1].bias)
+                else:
+                    # v11: zero-init dueling advantage layer
+                    nn.init.zeros_(self.q_move[-1].weight)
+                    nn.init.zeros_(self.q_move[-1].bias)
+                    nn.init.zeros_(self.q_switch[-1].weight)
+                    nn.init.zeros_(self.q_switch[-1].bias)
         else:
             self.q_move = None
             self.q_switch = None
 
-        # Value head from global token (with configurable trunk gradient scaling)
-        vlayers, vw = [norm_cls(d)], d
+        # v12 Pairwise Joint Action-Value Matrix Head Q(s, i, j) [B, 9, 9] (rank-32 dueling bilinear)
+        if cfg.joint_q_head:
+            jq_r = 32
+            self.jq_rank = jq_r
+            self.jq_u_mv = nn.Sequential(norm_cls(d), nn.Linear(d, jq_r, bias=False))
+            self.jq_u_sw = nn.Sequential(norm_cls(d), nn.Linear(d, jq_r, bias=False))
+            self.jq_v_mv = nn.Sequential(norm_cls(d + cfg.emb), nn.Linear(d + cfg.emb, jq_r, bias=False))
+            self.jq_v_sw = nn.Sequential(norm_cls(d), nn.Linear(d, jq_r, bias=False))
+            self.jq_opp_a = nn.Sequential(norm_cls(jq_r), nn.Linear(jq_r, 1))
+            nn.init.normal_(self.jq_opp_a[-1].weight, std=0.01)
+            nn.init.zeros_(self.jq_opp_a[-1].bias)
+        else:
+            self.jq_rank = 0
+            self.jq_u_mv = self.jq_u_sw = self.jq_v_mv = self.jq_v_sw = self.jq_opp_a = None
+
+        # Value head from global token (or 5*d multi-granularity side pool) with configurable trunk gradient scaling
+        val_in_d = (5 * d) if cfg.side_pool else d
+        hl_bins = int(cfg.hl_gauss_bins)
+        v_out_dim = (hl_bins + 1) if hl_bins > 1 else 3  # HL-Gauss: K win-value bins + 1 draw logit
+        vlayers, vw = [norm_cls(val_in_d)], val_in_d
         for _ in range(cfg.value_layers):
             vlayers += [nn.Linear(vw, cfg.value_hidden), nn.GELU()]
             vw = cfg.value_hidden
-        self.value_head = nn.Sequential(*vlayers, nn.Linear(vw, 3))
+        self.value_head = nn.Sequential(*vlayers, nn.Linear(vw, v_out_dim))
+        if hl_bins > 1:
+            centers = (torch.arange(hl_bins, dtype=torch.float32) + 0.5) / float(hl_bins)
+            self.register_buffer("_hl_centers", centers, persistent=False)
+        else:
+            self._hl_centers = None
         self.value_trunk_scale = 1.0
+        self.aux_trunk_scale = 1.0
         if cfg.mc_value_head:
             k_mc = max(1, int(cfg.mc_heads))
 
             def _make_mc_mlp():
-                ml, mw = [norm_cls(d)], d
+                ml, mw = [norm_cls(val_in_d)], val_in_d
                 for _ in range(cfg.value_layers):
                     ml += [nn.Linear(mw, cfg.value_hidden), nn.GELU()]
                     mw = cfg.value_hidden
@@ -420,7 +547,7 @@ class LoxiasModel(nn.Module):
                 if float(cfg.mc_prior_scale) > 0.0:
                     p_hid = min(128, cfg.value_hidden)
                     self.mc_prior_heads = nn.ModuleList([
-                        nn.Sequential(norm_cls(d), nn.Linear(d, p_hid), nn.GELU(), nn.Linear(p_hid, 3))
+                        nn.Sequential(norm_cls(val_in_d), nn.Linear(val_in_d, p_hid), nn.GELU(), nn.Linear(p_hid, 3))
                         for _ in range(k_mc)
                     ])
                     for p in self.mc_prior_heads.parameters():
@@ -454,6 +581,36 @@ class LoxiasModel(nn.Module):
             nn.init.zeros_(self.belief_sp_in.bias)
             nn.init.zeros_(self.belief_mv_in.weight)
             nn.init.zeros_(self.belief_mv_in.bias)
+            if v12f:
+                # v12: inject deterministic dual-POV Gen 1 role priors directly into belin@3
+                self.belief_prior_in = nn.Linear(9, d)
+                nn.init.zeros_(self.belief_prior_in.weight)
+                nn.init.zeros_(self.belief_prior_in.bias)
+            else:
+                self.belief_prior_in = None
+        else:
+            self.belief_prior_in = None
+
+        # v12 Zero-Inference-Cost Aux Heads (stripped/unused during eval & search!)
+        if cfg.v12_aux_heads:
+            self.pp_usage_head = nn.Sequential(norm_cls(d), nn.Linear(d, 2))       # per active move: [pp_used_frac, p_hits_0_pp]
+            self.pp_margin_head = nn.Sequential(norm_cls(val_in_d), nn.Linear(val_in_d, 3))  # [rec_pp_margin, p_struggle, p_low_pp]
+            self.turn_outcome_head = nn.Sequential(norm_cls(val_in_d), nn.Linear(val_in_d, 3))  # [dmg_dealt, ko_scored, hp_margin_delta]
+            self.volatility_head = nn.Sequential(norm_cls(val_in_d), nn.Linear(val_in_d, 1))    # E[|V_{t+1} - V_t|]
+            # Privileged Training-Only Critic V_priv(s_full): detached val_in + true opp private team (zero leakage into trunk!)
+            priv_mon_d = cfg.emb + 4 * cfg.emb + cfg.status_emb + 3
+            self.priv_mon_enc = nn.Sequential(nn.Linear(priv_mon_d, d // 2), nn.SiLU())
+            self.priv_critic = nn.Sequential(
+                norm_cls(val_in_d + d),
+                nn.Linear(val_in_d + d, cfg.value_hidden),
+                nn.GELU(),
+                nn.Linear(cfg.value_hidden, cfg.value_hidden),
+                nn.GELU(),
+                nn.Linear(cfg.value_hidden, 3),
+            )
+        else:
+            self.pp_usage_head = self.pp_margin_head = self.turn_outcome_head = self.volatility_head = None
+            self.priv_mon_enc = self.priv_critic = None
 
     def policy_weight_stds(self) -> tuple[float, float]:
         """Scale factors for Item 7 persistent opponent parameter noise (works for both linear/MoLE and Q.K heads)."""
@@ -462,6 +619,48 @@ class LoxiasModel(nn.Module):
         w_mv = float(self.move_head[1].weight.detach().float().std().clamp_min(1e-3))
         w_sw = float(self.switch_head[1].weight.detach().float().std().clamp_min(1e-3))
         return w_mv, w_sw
+
+    def _side_pool(
+        self,
+        x: torch.Tensor,
+        own_alive_b: torch.Tensor,
+        opp_alive_rev_b: torch.Tensor,
+        opp_act_norm: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute multi-granularity side pooling (returns v_in, opp_act_tok, mean_own_alive, mean_opp_alive).
+        Strictly S_5-invariant over own bench and S_6-invariant over opp team."""
+        dt = x.dtype
+        opp_act_tok = (x[:, 12:18] * opp_act_norm.to(dt).unsqueeze(-1)).sum(dim=1) if self.cfg.gen1_priors else x[:, 12]
+        if not self.cfg.side_pool:
+            return x[:, 0], opp_act_tok, x[:, 6], opp_act_tok
+        own_m = own_alive_b.to(dt).unsqueeze(-1)
+        opp_m = opp_alive_rev_b.to(dt).unsqueeze(-1)
+        mean_own = (x[:, 6:12] * own_m).sum(dim=1) / own_m.sum(dim=1).clamp_min(1.0)
+        mean_opp = (x[:, 12:18] * opp_m).sum(dim=1) / opp_m.sum(dim=1).clamp_min(1.0)
+        v_in = torch.cat([x[:, 0], x[:, 6], opp_act_tok, mean_own, mean_opp], dim=-1)  # [B, 5*d]
+        return v_in, opp_act_tok, mean_own, mean_opp
+
+    def value_from_global(self, v_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Compute (wdl_logits [B, 3], hl_logits [B, K] | None) from v_in ([B, d] or [B, 5*d]).
+        When hl_gauss_bins > 1, converts K win-value bin logits + 1 draw logit into exact 3-way WDL log-probs
+        so all downstream callers (evaluate, GAE, search, distillation) get a drop-in [B, 3] tensor."""
+        vx = grad_scale(v_in, self.value_trunk_scale)
+        raw = self.value_head(vx).float()
+        if self._hl_centers is not None:
+            hl_logits = raw[:, :-1]  # [B, K]
+            draw_logit = raw[:, -1]  # [B]
+            p_draw = torch.sigmoid(draw_logit) * 0.5  # draws bounded <= 0.5
+            hl_probs = torch.softmax(hl_logits, dim=-1)
+            ev = (hl_probs * self._hl_centers.to(hl_probs.dtype)).sum(dim=-1)  # expected win score in (0, 1)
+            # Clip p_draw so p_win = ev - 0.5*p_draw and p_loss = (1 - ev) - 0.5*p_draw stay strictly positive
+            max_draw = 2.0 * torch.minimum(ev, 1.0 - ev) * 0.98
+            p_draw_eff = torch.minimum(p_draw, max_draw).clamp(1e-5, 0.5)
+            p_win = (ev - 0.5 * p_draw_eff).clamp(1e-5, 1.0 - 1e-5)
+            p_loss = (1.0 - ev - 0.5 * p_draw_eff).clamp(1e-5, 1.0 - 1e-5)
+            tot = (p_win + p_loss + p_draw_eff).clamp_min(1e-5)
+            wdl = torch.log(torch.stack([p_win / tot, p_loss / tot, p_draw_eff / tot], dim=-1).clamp_min(1e-6))
+            return wdl, hl_logits
+        return raw, None
 
     def policy_logits_from_tokens(
         self,
@@ -474,13 +673,20 @@ class LoxiasModel(nn.Module):
         field_tok: torch.Tensor | None = None,
         own_act_tok: torch.Tensor | None = None,
         opp_act_tok: torch.Tensor | None = None,
+        mean_own_tok: torch.Tensor | None = None,
+        mean_opp_tok: torch.Tensor | None = None,
     ):
         """Compute policy logits [B, 9] from final trunk tokens (global [B,d], 4 moves [B,4,d], 5 switches [B,5,d]).
         Optional `policy_noise = (dW_move [B,K,d], db_move [B,K], dW_switch [B,K,d], db_switch [B,K])` applies
         exact per-example weight/query perturbations (v9 item 7)."""
         if self.pol_q is not None:
             assert field_tok is not None and own_act_tok is not None and opp_act_tok is not None
-            q = self.pol_q(torch.cat([g_tok, own_act_tok, opp_act_tok, field_tok], dim=-1)).float()  # [B, d]
+            if self.cfg.side_pool:
+                assert mean_own_tok is not None and mean_opp_tok is not None
+                q_in = torch.cat([g_tok, own_act_tok, opp_act_tok, field_tok, mean_own_tok, mean_opp_tok], dim=-1)
+            else:
+                q_in = torch.cat([g_tok, own_act_tok, opp_act_tok, field_tok], dim=-1)
+            q = self.pol_q(q_in).float()  # [B, d]
             km = self.pol_km(move_toks).float()    # [B, 4, d]
             ks = self.pol_ks(switch_toks).float()  # [B, 5, d]
             scale = self.cfg.d ** -0.5
@@ -551,37 +757,133 @@ class LoxiasModel(nn.Module):
     def has_sarsa_q(self) -> bool:
         return self.q_move is not None and self.q_switch is not None
 
-    def sarsa_q_all(self, x: torch.Tensor) -> torch.Tensor:
+    def sarsa_q_all(self, x: torch.Tensor, v_wdl: torch.Tensor | None = None) -> torch.Tensor:
         """Expected SARSA Q(s, a) win-probability logits [B, 9] for all 9 action slots from trunk tokens x."""
         assert self.q_move is not None and self.q_switch is not None, "sarsa_q_head is disabled in LoxiasConfig"
         g = x[:, 0:1]
+        sw_toks = x[:, self.sw_slice]
         if self.cfg.gen1_priors:
             # Dueling Q(s, a) = logit(V_det(s)) + A_q(g_det, act_tok) so action differences never collapse to V(s)
             with torch.no_grad():
-                vp = torch.softmax(self.value_head(x[:, 0]).float(), dim=-1)
+                if v_wdl is None:
+                    v_wdl, _ = self.value_from_global(x[:, 0])
+                vp = torch.softmax(v_wdl.detach().float(), dim=-1)
                 win_p = (vp[:, 0] + 0.5 * vp[:, 2]).clamp(1e-4, 1.0 - 1e-4)
                 v_logit = torch.log(win_p / (1.0 - win_p))  # [B]
             gd = g.detach()
             am = self.q_move(torch.cat([gd.expand(-1, 4, -1), x[:, 2:6]], dim=-1)).squeeze(-1).float()
-            asw = self.q_switch(torch.cat([gd.expand(-1, 5, -1), x[:, 7:12]], dim=-1)).squeeze(-1).float()
+            asw = self.q_switch(torch.cat([gd.expand(-1, 5, -1), sw_toks], dim=-1)).squeeze(-1).float()
             return v_logit[:, None] + torch.cat([am, asw], dim=-1)
         qm = self.q_move(g + x[:, 2:6]).squeeze(-1)     # [B, 4]
-        qs = self.q_switch(g + x[:, 7:12]).squeeze(-1)  # [B, 5]
+        qs = self.q_switch(g + sw_toks).squeeze(-1)     # [B, 5]
         return torch.cat([qm, qs], dim=-1).float()
 
-    def sarsa_q_taken(self, x: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+    def sarsa_q_taken(self, x: torch.Tensor, action: torch.Tensor, v_wdl: torch.Tensor | None = None) -> torch.Tensor:
         """Expected SARSA Q(s, a_taken) win-probability logit [B] (static shape, 0 Dynamo graph breaks)."""
-        q_all = self.sarsa_q_all(x)
+        q_all = self.sarsa_q_all(x, v_wdl=v_wdl)
         return q_all.gather(-1, action.long().unsqueeze(-1)).squeeze(-1)
+
+    def _opp_act_move_keys(self, opp_act_tok: torch.Tensor, opp_mv_ids: torch.Tensor, opp_act_norm: torch.Tensor) -> torch.Tensor:
+        """Build [B, 4, d + emb] keys for opponent's 4 active moves (strictly S_6-invariant over opp slots, S_4-equivariant over moves)."""
+        # Gather active opp's 4 move embeddings via weighted sum over opp slots (exact active slot when revealed)
+        mv_emb = self.moves(opp_mv_ids.long().clamp(0, self.cfg.n_moves - 1))  # [B, 6, 4, emb]
+        act_mv_emb = (mv_emb * opp_act_norm.to(mv_emb.dtype)[:, :, None, None]).sum(dim=1)  # [B, 4, emb]
+        return torch.cat([opp_act_tok.unsqueeze(1).expand(-1, 4, -1), act_mv_emb.to(opp_act_tok.dtype)], dim=-1)
+
+    def opp_policy_logits(
+        self,
+        x: torch.Tensor,
+        opp_mv_ids: torch.Tensor,
+        opp_act_norm: torch.Tensor,
+        opp_act_tok: torch.Tensor,
+        mean_own_tok: torch.Tensor,
+        mean_opp_tok: torch.Tensor,
+    ) -> torch.Tensor:
+        """Single-pass opponent policy logits [B, 10] = [4 opp active moves, 6 opp Pokemon slots].
+        Strictly S_4-equivariant over opp active moves and S_6-equivariant over opp Pokemon slots."""
+        assert self.opp_pol_q is not None
+        if self.cfg.side_pool:
+            oq_in = torch.cat([x[:, 0], opp_act_tok, x[:, 6], x[:, 1], mean_opp_tok, mean_own_tok], dim=-1)
+        else:
+            oq_in = torch.cat([x[:, 0], opp_act_tok, x[:, 6], x[:, 1]], dim=-1)
+        oq_in = grad_scale(oq_in, self.aux_trunk_scale)
+        q = self.opp_pol_q(oq_in).float()  # [B, d]
+        mv_in = grad_scale(self._opp_act_move_keys(opp_act_tok, opp_mv_ids, opp_act_norm), self.aux_trunk_scale)
+        sw_in = grad_scale(x[:, 12:18], self.aux_trunk_scale)
+        km = self.opp_pol_km(mv_in).float()  # [B, 4, d]
+        ks = self.opp_pol_ks(sw_in).float()  # [B, 6, d]
+        scale = self.cfg.d ** -0.5
+        mv_l = (q.unsqueeze(1) * km).sum(-1) * scale + self.opp_pol_bm.float()
+        sw_l = (q.unsqueeze(1) * ks).sum(-1) * scale + self.opp_pol_bs.float()
+        raw = torch.cat([mv_l, sw_l], dim=-1)  # [B, 10]
+        if self.cfg.softcap > 0.0:
+            raw = self.cfg.softcap * torch.tanh(raw / self.cfg.softcap)
+        return raw
+
+    def joint_q_matrix(
+        self,
+        x: torch.Tensor,
+        opp_mv_ids: torch.Tensor,
+        opp_act_norm: torch.Tensor,
+        opp_act_tok: torch.Tensor,
+        v_wdl: torch.Tensor,
+        q_us: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Pairwise rank-32 dueling bilinear joint action-value matrix Q(s, i, j) [B, 9, 10] (win-prob logit).
+        i in 0..8 (our 4 moves + 5 switches), j in 0..9 (opp 4 active moves + 6 opp slots)."""
+        assert self.jq_u_mv is not None
+        with torch.no_grad():
+            vp = torch.softmax(v_wdl.detach().float(), dim=-1)
+            win_p = (vp[:, 0] + 0.5 * vp[:, 2]).clamp(1e-4, 1.0 - 1e-4)
+            v_logit = torch.log(win_p / (1.0 - win_p))  # [B]
+        a_us = (q_us - v_logit[:, None]) if q_us is not None else torch.zeros((x.shape[0], 9), dtype=torch.float32, device=x.device)
+        u_mv = self.jq_u_mv(x[:, 2:6]).float()              # [B, 4, r]
+        u_sw = self.jq_u_sw(x[:, self.sw_slice]).float()    # [B, 5, r]
+        u = torch.cat([u_mv, u_sw], dim=1)                  # [B, 9, r]
+        mv_k = self._opp_act_move_keys(opp_act_tok, opp_mv_ids, opp_act_norm)
+        v_mv = self.jq_v_mv(mv_k).float()                   # [B, 4, r]
+        v_sw = self.jq_v_sw(x[:, 12:18]).float()            # [B, 6, r]
+        v = torch.cat([v_mv, v_sw], dim=1)                  # [B, 10, r]
+        a_opp = self.jq_opp_a(v).squeeze(-1).float()        # [B, 10]
+        inter = torch.bmm(u, v.transpose(1, 2)) * (float(self.jq_rank) ** -0.5)  # [B, 9, 10]
+        return v_logit[:, None, None] + a_us[:, :, None] + a_opp[:, None, :] + inter
+
+    def v12_aux_outputs(self, x_val: torch.Tensor, v_in: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Compute zero-inference-cost v12 auxiliary head predictions (training only)."""
+        assert self.pp_usage_head is not None
+        mv_h = grad_scale(x_val[:, 2:6], self.aux_trunk_scale)
+        vh = grad_scale(v_in, self.aux_trunk_scale)
+        return {
+            "pp_usage": self.pp_usage_head(mv_h).float(),          # [B, 4, 2]
+            "pp_margin": self.pp_margin_head(vh).float(),          # [B, 3]
+            "turn_outcome": self.turn_outcome_head(vh).float(),    # [B, 3]
+            "volatility": self.volatility_head(vh).float().squeeze(-1),  # [B]
+        }
+
+    def priv_value_logits(self, v_in: torch.Tensor, priv_ids: torch.Tensor, priv_floats: torch.Tensor) -> torch.Tensor:
+        """Training-only privileged critic V_priv(s_full) [B, 3] using DETACHED trunk state + true opp team.
+        Zero information leakage into the student trunk!"""
+        assert self.priv_critic is not None and self.priv_mon_enc is not None
+        b = v_in.shape[0]
+        pid = priv_ids.long().view(b, 6, 6)
+        pf = priv_floats.to(v_in.dtype).view(b, 6, 3)
+        sp_e = self.species(pid[..., 0].clamp(0, self.cfg.n_species - 1)).detach()
+        mv_e = self.moves(pid[..., 1:5].clamp(0, self.cfg.n_moves - 1)).detach().flatten(-2)
+        st_e = self.status(pid[..., 5].clamp(0, self.cfg.n_status - 1)).detach()
+        mon_h = self.priv_mon_enc(torch.cat([sp_e, mv_e, st_e, pf], dim=-1))  # [B, 6, d//2]
+        alive_m = (pid[..., 0] > 0).to(mon_h.dtype).unsqueeze(-1)
+        m_mean = (mon_h * alive_m).sum(dim=1) / alive_m.sum(dim=1).clamp_min(1.0)
+        m_w = torch.sigmoid(mon_h.float()) * alive_m.float()
+        m_pool = ((mon_h.float() * m_w).sum(dim=1) / m_w.sum(dim=1).clamp_min(1e-4)).to(mon_h.dtype)
+        priv_feat = torch.cat([v_in.detach(), m_mean, m_pool], dim=-1)  # [B, val_in_d + d]
+        return self.priv_critic(priv_feat).float()
 
     def has_mc_value(self) -> bool:
         return (self.mc_value_heads is not None) or (self.mc_value_head is not None)
 
     def mc_value_from_global(self, g_tok: torch.Tensor) -> torch.Tensor:
-        """Compute auxiliary Monte Carlo search critic logits [B, K, 3] from final global token [B, d]."""
-        vx = g_tok
-        if self.value_trunk_scale != 1.0:
-            vx = vx * self.value_trunk_scale + vx.detach() * (1.0 - self.value_trunk_scale)
+        """Compute auxiliary Monte Carlo search critic logits [B, K, 3] from value input ([B, d] or [B, 5*d])."""
+        vx = grad_scale(g_tok, self.value_trunk_scale)
         if self.mc_value_heads is not None:
             if self.mc_prior_heads is not None and float(self.cfg.mc_prior_scale) > 0.0:
                 beta = float(self.cfg.mc_prior_scale)
@@ -616,6 +918,10 @@ class LoxiasModel(nn.Module):
         opp_rev_b = f["opp"][..., 0] > 0.5
         opp_alive_rev_b = opp_rev_b & (f["opp"][..., 1] > 1e-6)
         gp = bool(self.cfg.gen1_priors)
+        v12f = bool(self.cfg.v12_features)
+        v12_raw = f["v12"]  # [B, 66] (zero-padded if older 526-float obs)
+        own_rev_mon = v12_raw[:, 0:6]                      # [B, 6]
+        own_rev_mv = v12_raw[:, 6:30].view(b, 6, 4)        # [B, 6, 4]
 
         # True opponent active mask (in rnative.zig, opp slots are sorted by species, NOT active-first!)
         opp_act_b = opp_rev_b & (f["opp"][..., 2] > 0.5)
@@ -713,10 +1019,44 @@ class LoxiasModel(nn.Module):
                 torch.ones_like(own_faster_mat),
                 torch.where(own_htk > opp_htk, torch.zeros_like(own_faster_mat), own_faster_mat + 0.5 * spe_tie_mat),
             ) * both_pair
+
+            if v12f:
+                # v12 Switch-in-aware 1v1 race & max damage before fainting (both POVs)
+                opp_htk_after_sw = opp_htk - 1.0
+                wins_sw_mat = torch.where(
+                    opp_htk_after_sw <= 0.0,
+                    torch.zeros_like(own_faster_mat),
+                    torch.where(
+                        own_htk < opp_htk_after_sw,
+                        torch.ones_like(own_faster_mat),
+                        torch.where(own_htk > opp_htk_after_sw, torch.zeros_like(own_faster_mat), own_faster_mat + 0.5 * spe_tie_mat),
+                    ),
+                ) * both_pair
+                own_htk_after_opp_sw = own_htk - 1.0
+                wins_sw_opp_mat = torch.where(
+                    own_htk_after_opp_sw <= 0.0,
+                    torch.ones_like(own_faster_mat),
+                    torch.where(
+                        own_htk_after_opp_sw < opp_htk,
+                        torch.ones_like(own_faster_mat),
+                        torch.where(own_htk_after_opp_sw > opp_htk, torch.zeros_like(own_faster_mat), own_faster_mat + 0.5 * spe_tie_mat),
+                    ),
+                ) * both_pair
+                n_hits_own = (opp_htk - (1.0 - own_faster_mat - 0.5 * spe_tie_mat)).clamp_min(0.0)
+                max_dmg_b4_faint_mat = (n_hits_own * own_best_ij).clamp(0.0, 1.5) * both_pair
+                sw_max_dmg_b4_faint_mat = ((n_hits_own - 1.0).clamp_min(0.0) * own_best_ij).clamp(0.0, 1.5) * both_pair
+                n_hits_opp = (own_htk - (1.0 - opp_faster_mat - 0.5 * spe_tie_mat)).clamp_min(0.0)
+                opp_max_dmg_b4_faint_mat = (n_hits_opp * opp_best_ij).clamp(0.0, 1.5) * both_pair
+                sw_2hit_margin_mat = (f["own"][..., 0][:, :, None] - 2.0 * opp_best_ij).clamp(-1.0, 1.0) * both_pair
+            else:
+                wins_sw_mat = wins_sw_opp_mat = max_dmg_b4_faint_mat = sw_max_dmg_b4_faint_mat = None
+                opp_max_dmg_b4_faint_mat = sw_2hit_margin_mat = None
         else:
             own_sp_st = opp_sp_st = own_mv_meta = opp_mv_meta = None
             own_faster_mat = spe_tie_mat = opp_faster_mat = opp_unrev_frac = pair_th_eff = None
             cond_roles = own_best_ij = opp_best_ij = own_inv_htk = opp_inv_htk = wins_1v1_mat = None
+            wins_sw_mat = wins_sw_opp_mat = max_dmg_b4_faint_mat = sw_max_dmg_b4_faint_mat = None
+            opp_max_dmg_b4_faint_mat = sw_2hit_margin_mat = None
 
         # Active move tokens [B, 4, d]
         act_mv_pp = own_pp[:, 0, :, None]  # [B, 4, 1]
@@ -843,6 +1183,23 @@ class LoxiasModel(nn.Module):
                 eff_para_p.unsqueeze(-1), eff_sleep_p.unsqueeze(-1), eff_freeze_p.unsqueeze(-1),
                 eff_burn_p.unsqueeze(-1), boom_val.unsqueeze(-1),
             ])
+        if v12f:
+            act_mv_rev = own_rev_mv[:, 0, :, None]  # [B, 4, 1]
+            pp_crit_low = ((own_pp[:, 0] <= 0.25) & own_mv_pres_b[:, 0]).to(dt).unsqueeze(-1)
+            if gp:
+                crit_boost_delta = (crit_max_dmg - dmg_vs_act).clamp(-1.0, 1.5).unsqueeze(-1)
+                hbeam_ko_skip = (act_meta[..., 4] * p_total_ko).unsqueeze(-1)
+                own_act_faster = ((own_faster_mat[:, 0, :] + 0.5 * spe_tie_mat[:, 0, :]) * opp_act_norm).sum(dim=1, keepdim=True)
+                trap_lock_bonus = (act_meta[..., 8] * own_act_faster * live_mv).unsqueeze(-1)
+                boost_ohko_1 = ((1.5 * dmg_vs_act >= opp_act_hp) & (dmg_vs_act < opp_act_hp) & (dmg_vs_act > 1e-4)).to(dt).unsqueeze(-1)
+                boost_2hko_1 = ((3.0 * dmg_vs_act >= opp_act_hp) & (2.0 * dmg_vs_act < opp_act_hp) & (dmg_vs_act > 1e-4)).to(dt).unsqueeze(-1)
+            else:
+                z4 = torch.zeros((b, 4, 1), dtype=dt, device=ids.device)
+                crit_boost_delta = hbeam_ko_skip = trap_lock_bonus = boost_ohko_1 = boost_2hko_1 = z4
+            move_parts.extend([
+                act_mv_rev, crit_boost_delta, hbeam_ko_skip, trap_lock_bonus,
+                boost_ohko_1, boost_2hko_1, pp_crit_low,
+            ])
         move_t = self.move_in(torch.cat(move_parts, dim=-1))
 
         # Pairwise damage tensor (sorted per 4 moves when equivariant_roles=True for exact move-slot invariance)
@@ -863,6 +1220,8 @@ class LoxiasModel(nn.Module):
                 mv_f.extend([own_pp_zero.unsqueeze(-1), own_pp_low.unsqueeze(-1)])
             if gp:
                 mv_f.append(own_mv_meta)
+            if v12f:
+                mv_f.append(own_rev_mv.unsqueeze(-1))
             mh = F.silu(self.own_mv_pool(torch.cat(mv_f, dim=-1)))
             pm_f = own_mv_pres_b.to(dt).unsqueeze(-1)
             mh_sum = (mh * pm_f).sum(dim=2)
@@ -933,6 +1292,43 @@ class LoxiasModel(nn.Module):
                 own_sp_st, own_rec_pp, own_outsp_act, own_frac_outsp, own_prior_in_act,
                 own_safe_sw, own_wins_act, own_walls_rec, own_p_wake, own_swp_ready, own_swp_ko,
             ])
+        if v12f:
+            own_alive_u = own_alive_b.to(dt).unsqueeze(-1)
+            own_n_pres = own_mv_pres_b.to(dt).sum(-1, keepdim=True).clamp_min(1.0)
+            own_unrev_mv_f = ((own_mv_pres_b.to(dt) * (1.0 - own_rev_mv)).sum(-1, keepdim=True) / own_n_pres) * own_alive_u
+            own_pp_for_min = torch.where(own_mv_pres_b, own_pp, torch.ones_like(own_pp))
+            own_pp_min = own_pp_for_min.amin(dim=-1, keepdim=True) * own_alive_u
+            own_pp_z_frac = ((own_mv_pres_b & (own_pp <= 1e-6)).to(dt).sum(-1, keepdim=True) / own_n_pres) * own_alive_u
+            if gp:
+                own_log_st = (torch.log(own_sp_st.clamp_min(1e-3)) / 3.0) * own_alive_u  # [B, 6, 6]
+                own_sw_safe_2hit = (f["own"][..., 0:1] - 2.0 * opp_best_vs_own_act).clamp(-1.0, 1.0) * own_alive_u
+                own_sw_race_wins = (wins_sw_mat * opp_act_norm[:, None, :]).sum(dim=2, keepdim=True)
+                own_sw_race_frac = wins_sw_mat.sum(dim=2, keepdim=True) / opp_alive_cnt
+                own_max_dmg_b4 = (max_dmg_b4_faint_mat * opp_act_norm[:, None, :]).sum(dim=2, keepdim=True)
+                own_sw_max_dmg_b4 = (sw_max_dmg_b4_faint_mat * opp_act_norm[:, None, :]).sum(dim=2, keepdim=True)
+                own_sp_ty = F.embedding(own_sp_c, self._g1_sp_types)  # [B, 6, 2]
+                own_is_norm = ((own_sp_ty[..., 0] == 0) | (own_sp_ty[..., 1] == 0))
+                own_is_ice = ((own_sp_ty[..., 0] == 13) | (own_sp_ty[..., 1] == 13))
+                own_norm_bslam_imm = (own_is_norm & own_alive_b).to(dt).unsqueeze(-1)
+                own_free_para_abs = (((i["own_status"] > 0) | own_is_norm) & own_alive_b).to(dt).unsqueeze(-1)
+                own_slp_cl_m = (f["extra"][:, 56:57] if self.cfg.extra_features else torch.zeros((b, 1), dtype=dt, device=ids.device)).unsqueeze(-1)
+                own_free_slp_abs = (((i["own_status"] > 0).to(dt).unsqueeze(-1) + (1.0 - own_slp_cl_m) * (1.0 - own_swp_ready) * (1.0 - f["own"][..., 0:1])) * own_alive_u).clamp(0.0, 1.0)
+                own_free_frz_abs = ((own_is_ice | (i["own_status"] > 0)) & own_alive_b).to(dt).unsqueeze(-1)
+                own_has_trap = (((own_mv_meta[..., 8] > 0.5) & (own_pp > 1e-6)).any(dim=-1, keepdim=True).to(dt)) * own_alive_u
+                own_has_boom = (((own_mv_meta[..., 3] > 0.5) & (own_pp > 1e-6)).any(dim=-1, keepdim=True).to(dt)) * own_alive_u
+                own_has_hbeam = (((own_mv_meta[..., 4] > 0.5) & (own_pp > 1e-6)).any(dim=-1, keepdim=True).to(dt)) * own_alive_u
+            else:
+                own_log_st = torch.zeros((b, 6, 6), dtype=dt, device=ids.device)
+                z6 = torch.zeros((b, 6, 1), dtype=dt, device=ids.device)
+                own_sw_safe_2hit = own_sw_race_wins = own_sw_race_frac = own_max_dmg_b4 = own_sw_max_dmg_b4 = z6
+                own_free_para_abs = own_free_slp_abs = own_free_frz_abs = own_norm_bslam_imm = z6
+                own_has_trap = own_has_boom = own_has_hbeam = z6
+            own_parts.extend([
+                own_log_st, own_rev_mon.unsqueeze(-1), own_unrev_mv_f,
+                own_sw_safe_2hit, own_sw_race_wins, own_sw_race_frac, own_max_dmg_b4, own_sw_max_dmg_b4,
+                own_free_para_abs, own_free_slp_abs, own_free_frz_abs, own_norm_bslam_imm,
+                own_has_trap, own_has_boom, own_has_hbeam, own_pp_min, own_pp_z_frac,
+            ])
         own_t = self.own_in(torch.cat(own_parts, dim=-1))
 
         # 6 opponent Pokemon tokens [B, 6, d]
@@ -982,6 +1378,7 @@ class LoxiasModel(nn.Module):
                 opp_has_atk = (opp_pp * opp_mv_pres_b.to(dt) > 1e-6).any(dim=-1, keepdim=True).to(dt)
                 opp_max_vs_act = torch.zeros((b, 6, 1), dtype=dt, device=ids.device)
             opp_parts.extend([opp_has_atk, opp_pp_mean, opp_max_vs_act])
+        opp_role_threat = None
         if gp:
             opp_is_rec = opp_mv_meta[..., 2]  # [B, 6, 4]
             opp_rec_pp = (opp_pp * opp_is_rec).sum(-1, keepdim=True) / opp_is_rec.sum(-1, keepdim=True).clamp_min(1.0)
@@ -1027,6 +1424,18 @@ class LoxiasModel(nn.Module):
                 opp_outsp_act, opp_frac_outsp, opp_prior_act, opp_role_threat,
                 opp_safe_sw, opp_wins_act, opp_walls_rec, opp_p_wake, opp_swp_ready, opp_swp_ko,
             ])
+        if v12f:
+            if gp:
+                opp_log_st = (torch.log(opp_sp_st.clamp_min(1e-3)) / 3.0) * opp_rev_b.to(dt).unsqueeze(-1)  # [B, 6, 6]
+                opp_sw_race_w = (1.0 - wins_sw_opp_mat[:, 0, :]).unsqueeze(-1) * (own_alive_b[:, 0:1] & opp_alive_rev_b).to(dt).unsqueeze(-1)
+                opp_max_dmg_b4 = opp_max_dmg_b4_faint_mat[:, 0, :].unsqueeze(-1)
+                opp_sp_ty = F.embedding(opp_sp_c, self._g1_sp_types)
+                opp_norm_bslam_imm = (((opp_sp_ty[..., 0] == 0) | (opp_sp_ty[..., 1] == 0)) & opp_alive_rev_b).to(dt).unsqueeze(-1)
+            else:
+                opp_log_st = torch.zeros((b, 6, 6), dtype=dt, device=ids.device)
+                z6 = torch.zeros((b, 6, 1), dtype=dt, device=ids.device)
+                opp_sw_race_w = opp_max_dmg_b4 = opp_norm_bslam_imm = z6
+            opp_parts.extend([opp_log_st, opp_sw_race_w, opp_max_dmg_b4, opp_norm_bslam_imm])
         opp_t = self.opp_in(torch.cat(opp_parts, dim=-1))
 
         # Field token [B, 1, d]
@@ -1072,107 +1481,164 @@ class LoxiasModel(nn.Module):
             slp_danger = (1.0 - own_slp_cl) * opp_has_slp
             slp_opp = (1.0 - opp_slp_cl_f) * own_has_slp
             field_parts.extend([own_tot_rec, opp_tot_rec, unseen_prior, slp_danger, slp_opp])
+        if v12f:
+            turns_since_prog = v12_raw[:, 30:31]
+            own_unrev_mon_f = v12_raw[:, 31:32]
+            pp_tot_diff = (own_alive_pp - opp_rev_alive_pp) if self.cfg.gen1_features else torch.zeros((b, 1), dtype=dt, device=ids.device)
+            rec_pp_diff = (own_tot_rec - opp_tot_rec) if gp else torch.zeros((b, 1), dtype=dt, device=ids.device)
+            own_low_pp_m = (((own_pp <= 0.25) & own_mv_pres_b).any(dim=-1) & own_alive_b).to(dt).mean(dim=-1, keepdim=True)
+            opp_low_pp_m = (((opp_pp <= 0.25) & opp_mv_pres_b).any(dim=-1) & opp_alive_rev_b).to(dt).mean(dim=-1, keepdim=True)
+            hist_depth = v12_raw[:, 65:66]
+            field_parts.extend([
+                turns_since_prog, own_unrev_mon_f, pp_tot_diff, rec_pp_diff,
+                own_low_pp_m, opp_low_pp_m, hist_depth,
+            ])
         field_t = self.field_in(torch.cat(field_parts, dim=-1))[:, None, :]
 
-        # Assemble 18 (or 19 with last_token) tokens: [global, field, 4 moves, 6 own, 6 opp(, last)]
+        # Assemble 18 (or 19 with last_token, or 24 with switch_tokens) tokens: [global, field, 4 moves, 6 own, 6 opp(, last)(, 5 switches)]
         tokens = [self.global_token.expand(b, 1, -1), field_t, move_t, own_t, opp_t]
         if self.last_in is not None:
             li = i["last"]
-            last_in = torch.cat([
+            last_parts = [
                 mv(li[:, 0:2].clamp(0, self.cfg.n_moves - 1)).flatten(-2),
                 sp(li[:, 2:4].clamp(0, self.cfg.n_species - 1)).flatten(-2),
                 st(li[:, 4:6].clamp(0, self.cfg.n_status - 1)).flatten(-2),
                 f["last"],
-            ], dim=-1)
-            tokens.append(self.last_in(last_in)[:, None, :])
+            ]
+            if v12f:
+                last_parts.append(v12_raw[:, 32:66])  # 3-update public ring buffer (33) + hist_depth (1) = 34
+            tokens.append(self.last_in(torch.cat(last_parts, dim=-1))[:, None, :])
+        if self.switch_tok_in is not None:
+            opp_act_init = (opp_t * opp_act_norm.to(opp_t.dtype).unsqueeze(-1)).sum(dim=1)  # [B, d]
+            sw_in = torch.cat([own_t[:, 1:6], opp_act_init.unsqueeze(1).expand(-1, 5, -1)], dim=-1)  # [B, 5, 2*d]
+            tokens.append(self.switch_tok_in(sw_in))
         role_emb = F.embedding(self._role_idx, self.role_types) if self.role_types is not None else self.role
         x = torch.cat(tokens, dim=1) + role_emb
 
         attn_bias = None
         if self.pair_bias is not None and dm_for_mon is not None:
             if gp:
-                pb_in = torch.cat([
+                pb_parts = [
                     dm_for_mon, pair_th_eff, own_faster_mat.unsqueeze(-1), spe_tie_mat.unsqueeze(-1),
                     own_inv_htk.unsqueeze(-1), opp_inv_htk.unsqueeze(-1), wins_1v1_mat.unsqueeze(-1),
-                ], dim=-1)
+                ]
+                if v12f:
+                    pb_parts.extend([
+                        wins_sw_mat.unsqueeze(-1), max_dmg_b4_faint_mat.unsqueeze(-1),
+                        sw_max_dmg_b4_faint_mat.unsqueeze(-1), opp_max_dmg_b4_faint_mat.unsqueeze(-1),
+                        sw_2hit_margin_mat.unsqueeze(-1),
+                    ])
+                pb_in = torch.cat(pb_parts, dim=-1)
             else:
                 pb_in = dm_for_mon
             pb = self.pair_bias(pb_in).permute(0, 3, 1, 2)  # [B, H, 6, 6]
             attn_bias = pb.new_zeros(b, self.cfg.heads, self.n_tokens, self.n_tokens)
             attn_bias[:, :, 6:12, 12:18] = pb
             attn_bias[:, :, 12:18, 6:12] = pb.transpose(-2, -1)
+            if self.switch_tok_in is not None:
+                # Mirror bench-vs-opp pairwise biases directly onto the 5 dedicated switch action tokens
+                sw0, sw1 = self.sw_start, self.sw_start + 5
+                attn_bias[:, :, sw0:sw1, 12:18] = pb[:, :, 1:6, :]
+                attn_bias[:, :, 12:18, sw0:sw1] = pb[:, :, 1:6, :].transpose(-2, -1)
 
-        return i, x, attn_bias, opp_act_norm
+        belin_prior = None
+        if v12f and gp and self.belief_prior_in is not None and opp_role_threat is not None:
+            belin_prior = torch.cat([opp_role_threat, opp_unrev_frac.unsqueeze(-1)], dim=-1)  # [B, 6, 9]
+
+        meta = {
+            "opp_act_norm": opp_act_norm,
+            "own_alive_b": own_alive_b,
+            "opp_alive_rev_b": opp_alive_rev_b,
+            "belin_prior": belin_prior,
+        }
+        return i, x, attn_bias, meta
 
     def _run_trunk(
         self,
         i: dict,
         x: torch.Tensor,
         attn_bias: torch.Tensor | None,
+        meta: dict,
         belief_true: tuple[torch.Tensor, torch.Tensor] | None = None,
         belief_mix: torch.Tensor | float = 0.0,
         cls_only_last: bool = False,
     ):
-        """Run transformer blocks (with optional closed-info belin feedback). If cls_only_last=True, returns (cls [B,d], mid_belief)."""
+        """Run transformer blocks with optional belin@3 feedback and v12 policy-layers-after-value split.
+        Returns (x_pol_or_cls, x_val_or_cls, mid_belief)."""
         b = x.shape[0]
         mid_belief = None
-        if self.cfg.belief_input:
-            split_idx = max(1, min(self.cfg.belief_layer, len(self.blocks) - 1))
-            for block in self.blocks[:split_idx]:
-                x = block(x, attn_bias)
-            mid_sp_logits = self.belief_species(x[:, 0])        # [B, n_species]
-            mid_mv_logits = self.belief_moves(x[:, 12:18])      # [B, 6, n_moves]
-            mid_belief = (mid_sp_logits, mid_mv_logits)
+        bel_idx = max(1, min(self.cfg.belief_layer, len(self.blocks) - 1)) if self.cfg.belief_input else -1
+        val_idx = self.val_split  # 0 means disabled; >0 means tap value/MC/aux after block val_idx-1
+        x_val = None
 
-            with torch.no_grad():
-                opp_sp = i["opp_species"].clamp(0, self.cfg.n_species - 1)
-                opp_mv = i["opp_moves"].clamp(0, self.cfg.n_moves - 1)
-                rev_sp = torch.zeros((b, self.cfg.n_species), dtype=torch.float32, device=x.device)
-                rev_sp.scatter_(1, opp_sp, (opp_sp > 0).float())
-                rev_sp[:, 0] = 1.0
-                any_unrev = (opp_sp == 0).any(dim=-1, keepdim=True).float()
-                sp_use = torch.sigmoid(mid_sp_logits.detach().float()) * (1.0 - rev_sp) * any_unrev
+        # Fast early-exit count when value-only leaf evaluation is requested
+        n_run = val_idx if (cls_only_last and val_idx > 0) else len(self.blocks)
+        for bi in range(n_run):
+            is_last_fast = cls_only_last and (bi == n_run - 1) and (not self.cfg.side_pool)
+            if is_last_fast:
+                x = self.blocks[bi].forward_cls_only(x, attn_bias)
+                norm = self.val_norm if (val_idx > 0 and n_run == val_idx) else self.final_norm
+                cls = norm(x)
+                return cls, cls, mid_belief
+            x = self.blocks[bi](x, attn_bias)
 
-                rev_mv = torch.zeros((b, 6, self.cfg.n_moves), dtype=torch.float32, device=x.device)
-                rev_mv.scatter_(2, opp_mv, (opp_mv > 0).float())
-                rev_mv[..., 0] = 0.0
-                rev_slot_f = (opp_sp > 0).float().unsqueeze(-1)
-                mv_p = torch.sigmoid(mid_mv_logits.detach().float())
-                mv_p = torch.where(rev_mv > 0.5, torch.ones_like(mv_p), mv_p)
-                mv_p[..., 0] = 0.0
-                mv_use = mv_p * rev_slot_f
+            if (bi + 1) == bel_idx:
+                mid_sp_logits = self.belief_species(x[:, 0])        # [B, n_species]
+                mid_mv_logits = self.belief_moves(x[:, 12:18])      # [B, 6, n_moves]
+                mid_belief = (mid_sp_logits, mid_mv_logits)
 
-                if belief_true is not None:
-                    true_sp, true_mv = belief_true
-                    sp_use = sp_use + belief_mix * (true_sp - sp_use)
-                    mv_use = mv_use + belief_mix * (true_mv - mv_use)
-                unrev_slot = (opp_sp == 0).to(x.dtype).unsqueeze(-1)
-                rev_slot = (opp_sp > 0).to(x.dtype).unsqueeze(-1)
+                with torch.no_grad():
+                    opp_sp = i["opp_species"].clamp(0, self.cfg.n_species - 1)
+                    opp_mv = i["opp_moves"].clamp(0, self.cfg.n_moves - 1)
+                    rev_sp = torch.zeros((b, self.cfg.n_species), dtype=torch.float32, device=x.device)
+                    rev_sp.scatter_(1, opp_sp, (opp_sp > 0).float())
+                    rev_sp[:, 0] = 1.0
+                    any_unrev = (opp_sp == 0).any(dim=-1, keepdim=True).float()
+                    sp_use = torch.sigmoid(mid_sp_logits.detach().float()) * (1.0 - rev_sp) * any_unrev
 
-            sp_emb = self.belief_sp_in(sp_use.to(x.dtype))
-            mv_emb = self.belief_mv_in(mv_use.to(x.dtype))
-            g_tok = x[:, 0:1] + sp_emb.unsqueeze(1)
-            opp_tok = x[:, 12:18] + unrev_slot * sp_emb.unsqueeze(1) + rev_slot * mv_emb
-            if x.shape[1] > 18:
-                x = torch.cat([g_tok, x[:, 1:12], opp_tok, x[:, 18:]], dim=1)
-            else:
-                x = torch.cat([g_tok, x[:, 1:12], opp_tok], dim=1)
+                    rev_mv = torch.zeros((b, 6, self.cfg.n_moves), dtype=torch.float32, device=x.device)
+                    rev_mv.scatter_(2, opp_mv, (opp_mv > 0).float())
+                    rev_mv[..., 0] = 0.0
+                    rev_slot_f = (opp_sp > 0).float().unsqueeze(-1)
+                    mv_p = torch.sigmoid(mid_mv_logits.detach().float())
+                    mv_p = torch.where(rev_mv > 0.5, torch.ones_like(mv_p), mv_p)
+                    mv_p[..., 0] = 0.0
+                    mv_use = mv_p * rev_slot_f
 
-            rem = self.blocks[split_idx:]
-            if cls_only_last and len(rem) >= 1:
-                for block in rem[:-1]:
-                    x = block(x, attn_bias)
-                return self.final_norm(rem[-1].forward_cls_only(x, attn_bias)), mid_belief
-            for block in rem:
-                x = block(x, attn_bias)
-        else:
-            if cls_only_last and len(self.blocks) >= 1:
-                for block in self.blocks[:-1]:
-                    x = block(x, attn_bias)
-                return self.final_norm(self.blocks[-1].forward_cls_only(x, attn_bias)), mid_belief
-            for block in self.blocks:
-                x = block(x, attn_bias)
-        return self.final_norm(x), mid_belief
+                    if belief_true is not None:
+                        true_sp, true_mv = belief_true
+                        sp_use = sp_use + belief_mix * (true_sp - sp_use)
+                        mv_use = mv_use + belief_mix * (true_mv - mv_use)
+                    unrev_slot = (opp_sp == 0).to(x.dtype).unsqueeze(-1)
+                    rev_slot = (opp_sp > 0).to(x.dtype).unsqueeze(-1)
+
+                sp_emb = self.belief_sp_in(sp_use.to(x.dtype))
+                mv_emb = self.belief_mv_in(mv_use.to(x.dtype))
+                g_tok = x[:, 0:1] + sp_emb.unsqueeze(1)
+                opp_tok = x[:, 12:18] + unrev_slot * sp_emb.unsqueeze(1) + rev_slot * mv_emb
+                if self.belief_prior_in is not None and meta.get("belin_prior") is not None:
+                    opp_tok = opp_tok + self.belief_prior_in(meta["belin_prior"].to(x.dtype))
+                if x.shape[1] > 18:
+                    x = torch.cat([g_tok, x[:, 1:12], opp_tok, x[:, 18:]], dim=1)
+                else:
+                    x = torch.cat([g_tok, x[:, 1:12], opp_tok], dim=1)
+
+            if val_idx > 0 and (bi + 1) == val_idx:
+                x_val = self.val_norm(x)
+                if cls_only_last:
+                    # Value-only early exit (saves remaining policy layers on EMA/search leaves!)
+                    return x_val, x_val, mid_belief
+                # Stop-grad value-to-policy feedback onto global token before policy layers
+                v_in_tmp, _, _, _ = self._side_pool(x_val, meta["own_alive_b"], meta["opp_alive_rev_b"], meta["opp_act_norm"])
+                v_wdl_tmp, _ = self.value_from_global(v_in_tmp)
+                vp_det = torch.softmax(v_wdl_tmp.detach().float(), dim=-1).to(x.dtype)
+                pol_fb = self.val_to_pol(torch.cat([x_val[:, 0].detach(), vp_det], dim=-1))
+                x = torch.cat([x[:, 0:1] + pol_fb.unsqueeze(1), x[:, 1:]], dim=1)
+
+        x_pol = self.final_norm(x)
+        if x_val is None:
+            x_val = x_pol
+        return x_pol, x_val, mid_belief
 
     def forward_value(
         self,
@@ -1181,17 +1647,68 @@ class LoxiasModel(nn.Module):
         legal: torch.Tensor,
         include_mc: bool = False,
     ):
-        """Fast value-only leaf evaluation using CLS-only final transformer layer (returns value [B,3] or (value, mc [B,K,3]))."""
-        i, x, attn_bias, _ = self._encode_tokens(ids, floats)
-        cls, _ = self._run_trunk(i, x, attn_bias, cls_only_last=True)
-        vx = cls
-        if self.value_trunk_scale != 1.0:
-            vx = vx * self.value_trunk_scale + vx.detach() * (1.0 - self.value_trunk_scale)
-        value = self.value_head(vx).float()
+        """Fast value-only leaf evaluation (stops at val_layer when split, or CLS-only last layer otherwise).
+        Returns value [B, 3] or (value [B, 3], mc [B, K, 3])."""
+        i, x, attn_bias, meta = self._encode_tokens(ids, floats)
+        _, xv, _ = self._run_trunk(i, x, attn_bias, meta, cls_only_last=True)
+        if xv.ndim == 2:
+            v_in = xv
+        else:
+            v_in, _, _, _ = self._side_pool(xv, meta["own_alive_b"], meta["opp_alive_rev_b"], meta["opp_act_norm"])
+        value, _ = self.value_from_global(v_in)
         if include_mc:
-            mc = self.mc_value_from_global(cls) if self.has_mc_value() else value.unsqueeze(1)
+            mc = self.mc_value_from_global(v_in) if self.has_mc_value() else value.unsqueeze(1)
             return value, mc
         return value
+
+    def forward_v12(
+        self,
+        ids: torch.Tensor,
+        floats: torch.Tensor,
+        legal: torch.Tensor,
+        belief_true: tuple[torch.Tensor, torch.Tensor] | None = None,
+        belief_mix: torch.Tensor | float = 0.0,
+        policy_noise: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> dict[str, torch.Tensor | tuple | None]:
+        """Full v12 single-pass forward returning policy, value, HL-Gauss logits, SARSA Q, opp_pol_10,
+        joint_q [B, 9, 10], v12 aux heads, x_pol, x_val, v_in, mid_belief, and meta."""
+        i, x, attn_bias, meta = self._encode_tokens(ids, floats)
+        x_pol, x_val, mid_belief = self._run_trunk(i, x, attn_bias, meta, belief_true=belief_true, belief_mix=belief_mix)
+        v_in, opp_act_val, _, _ = self._side_pool(x_val, meta["own_alive_b"], meta["opp_alive_rev_b"], meta["opp_act_norm"])
+        _, opp_act_pol, mean_own_pol, mean_opp_pol = self._side_pool(x_pol, meta["own_alive_b"], meta["opp_alive_rev_b"], meta["opp_act_norm"])
+
+        logits = self.policy_logits_from_tokens(
+            x_pol[:, 0], x_pol[:, 2:6], x_pol[:, self.sw_slice], legal,
+            policy_noise=policy_noise,
+            field_tok=x_pol[:, 1], own_act_tok=x_pol[:, 6], opp_act_tok=opp_act_pol,
+            mean_own_tok=mean_own_pol, mean_opp_tok=mean_opp_pol,
+        )
+        value, hl_logits = self.value_from_global(v_in)
+        q_all = self.sarsa_q_all(x_pol, v_wdl=value) if self.has_sarsa_q() else None
+        opp_pol = (
+            self.opp_policy_logits(x_pol, i["opp_moves"], meta["opp_act_norm"], opp_act_pol, mean_own_pol, mean_opp_pol)
+            if self.opp_pol_q is not None else None
+        )
+        joint_q = (
+            self.joint_q_matrix(x_pol, i["opp_moves"], meta["opp_act_norm"], opp_act_pol, value, q_us=q_all)
+            if self.jq_u_mv is not None else None
+        )
+        aux = self.v12_aux_outputs(x_val, v_in) if self.pp_usage_head is not None else None
+        return {
+            "logits": logits,
+            "value": value,
+            "hl_logits": hl_logits,
+            "q_all": q_all,
+            "opp_pol": opp_pol,
+            "joint_q": joint_q,
+            "aux": aux,
+            "x_pol": x_pol,
+            "x_val": x_val,
+            "v_in": v_in,
+            "mid_belief": mid_belief,
+            "meta": meta,
+            "ids_split": i,
+        }
 
     def forward(
         self,
@@ -1210,27 +1727,26 @@ class LoxiasModel(nn.Module):
         if value_only and not features and not return_belief and not policy_only:
             return None, self.forward_value(ids, floats, legal, include_mc=False)
 
-        i, x, attn_bias, opp_act_norm = self._encode_tokens(ids, floats)
-        x, mid_belief = self._run_trunk(i, x, attn_bias, belief_true=belief_true, belief_mix=belief_mix, cls_only_last=False)
+        i, x, attn_bias, meta = self._encode_tokens(ids, floats)
+        x_pol, x_val, mid_belief = self._run_trunk(i, x, attn_bias, meta, belief_true=belief_true, belief_mix=belief_mix, cls_only_last=False)
 
-        opp_act_tok = (x[:, 12:18] * opp_act_norm.to(x.dtype).unsqueeze(-1)).sum(dim=1) if self.cfg.gen1_priors else x[:, 12]
+        _, opp_act_pol, mean_own_pol, mean_opp_pol = self._side_pool(x_pol, meta["own_alive_b"], meta["opp_alive_rev_b"], meta["opp_act_norm"])
         logits = self.policy_logits_from_tokens(
-            x[:, 0], x[:, 2:6], x[:, 7:12], legal,
+            x_pol[:, 0], x_pol[:, 2:6], x_pol[:, self.sw_slice], legal,
             policy_noise=policy_noise,
-            field_tok=x[:, 1], own_act_tok=x[:, 6], opp_act_tok=opp_act_tok,
+            field_tok=x_pol[:, 1], own_act_tok=x_pol[:, 6], opp_act_tok=opp_act_pol,
+            mean_own_tok=mean_own_pol, mean_opp_tok=mean_opp_pol,
         )
         if policy_only and not features and not return_belief:
             return logits, None
 
-        vx = x[:, 0]
-        if self.value_trunk_scale != 1.0:
-            vx = vx * self.value_trunk_scale + vx.detach() * (1.0 - self.value_trunk_scale)
-        value = self.value_head(vx).float()
+        v_in, _, _, _ = self._side_pool(x_val, meta["own_alive_b"], meta["opp_alive_rev_b"], meta["opp_act_norm"])
+        value, _ = self.value_from_global(v_in)
 
         if features and return_belief:
-            return logits, value, x, mid_belief
+            return logits, value, x_pol, mid_belief
         if features:
-            return logits, value, x
+            return logits, value, x_pol
         if return_belief:
             return logits, value, mid_belief
         return logits, value
@@ -1294,7 +1810,63 @@ def zero_init_policy_mlp_residual(model: LoxiasModel) -> None:
 
 
 def policy_head_param_names() -> tuple[str, ...]:
-    return ("move_head.", "switch_head.", "move_mlp.", "switch_mlp.", "policy_gate.", "pol_q.", "pol_km.", "pol_ks.", "pol_bm", "pol_bs")
+    return (
+        "move_head.", "switch_head.", "move_mlp.", "switch_mlp.", "policy_gate.",
+        "pol_q.", "pol_km.", "pol_ks.", "pol_bm", "pol_bs",
+        "opp_pol_q.", "opp_pol_km.", "opp_pol_ks.", "opp_pol_bm", "opp_pol_bs",
+    )
+
+
+def opp_action_slot_targets(
+    ids: torch.Tensor,
+    floats: torch.Tensor,
+    oppact: torch.Tensor,
+    n_moves: int = 168,
+) -> torch.Tensor:
+    """Map opponent action class `oppact` (0..n_moves-1 = move ID, n_moves + sp_id = switch species, -1 = invalid)
+    into the 10-slot equivariant opp policy/joint-Q index:
+      0..3 = opponent active move slot (if unrevealed, first empty move slot 0..3; else -1)
+      4..9 = opponent Pokemon slot 0..5 (if unrevealed species, first unrevealed slot; else -1)
+    Returns int64 tensor [B] with -1 for unmapped/invalid rows."""
+    with torch.no_grad():
+        i, f = split_ids(ids), split_floats(floats)
+        b = ids.shape[0]
+        dev = ids.device
+        oa = oppact.long()
+        valid = oa >= 0
+        is_mv = valid & (oa < n_moves)
+        is_sw = valid & (oa >= n_moves)
+
+        # Find opp active slot index
+        opp_rev = f["opp"][..., 0] > 0.5
+        opp_act_b = opp_rev & (f["opp"][..., 2] > 0.5)
+        has_act = opp_act_b.any(dim=1)
+        act_idx = opp_act_b.to(torch.int8).argmax(dim=1)  # [B]
+        opp_act_mvs = i["opp_moves"].gather(1, act_idx[:, None, None].expand(b, 1, 4)).squeeze(1).long()  # [B, 4]
+
+        mv_match = (opp_act_mvs == oa[:, None]) & (oa[:, None] > 0)
+        mv_found = mv_match.any(dim=1)
+        mv_slot_exact = mv_match.to(torch.int8).argmax(dim=1)
+        empty_mv = opp_act_mvs == 0
+        has_empty_mv = empty_mv.any(dim=1)
+        mv_slot_empty = empty_mv.to(torch.int8).argmax(dim=1)
+        mv_slot = torch.where(mv_found, mv_slot_exact, torch.where(has_empty_mv, mv_slot_empty, torch.full_like(oa, -1)))
+        mv_slot = torch.where(has_act, mv_slot, torch.full_like(oa, -1))
+
+        sp_id = (oa - n_moves).clamp_min(0)
+        opp_sp = i["opp_species"].long()  # [B, 6]
+        sw_match = (opp_sp == sp_id[:, None]) & (sp_id[:, None] > 0)
+        sw_found = sw_match.any(dim=1)
+        sw_slot_exact = sw_match.to(torch.int8).argmax(dim=1) + 4
+        unrev_sp = opp_sp == 0
+        has_unrev_sp = unrev_sp.any(dim=1)
+        sw_slot_unrev = unrev_sp.to(torch.int8).argmax(dim=1) + 4
+        sw_slot = torch.where(sw_found, sw_slot_exact, torch.where(has_unrev_sp, sw_slot_unrev, torch.full_like(oa, -1)))
+
+        out = torch.full((b,), -1, dtype=torch.long, device=dev)
+        out = torch.where(is_mv, mv_slot, out)
+        out = torch.where(is_sw, sw_slot, out)
+        return out
 
 
 def belief_targets(

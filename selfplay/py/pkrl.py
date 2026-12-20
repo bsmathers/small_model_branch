@@ -66,6 +66,12 @@ def _load(path: Path) -> ctypes.CDLL:
     lib.pkrl_set_team_det.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     lib.pkrl_set_scenario_frac.argtypes = [ctypes.c_void_p, ctypes.c_float]
     lib.pkrl_set_scenario_frac.restype = ctypes.c_int32
+    if hasattr(lib, "pkrl_set_random_lead_frac"):
+        lib.pkrl_set_random_lead_frac.argtypes = [ctypes.c_void_p, ctypes.c_float]
+        lib.pkrl_set_random_lead_frac.restype = None
+    if hasattr(lib, "pkrl_set_turn_offset_frac"):
+        lib.pkrl_set_turn_offset_frac.argtypes = [ctypes.c_void_p, ctypes.c_float]
+        lib.pkrl_set_turn_offset_frac.restype = None
     lib.pkrl_rescore_1v1.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
     lib.pkrl_rescore_1v1.restype = ctypes.c_uint32
     lib.pkrl_solve_1v1_nodes.argtypes = [
@@ -187,6 +193,16 @@ class Env:
         """Enable v6.5 mid/endgame scenario reservoir (0.0 disables)."""
         if self.lib.pkrl_set_scenario_frac(self.handle, float(frac)) != 0:
             raise RuntimeError(self.lib.pkrl_error().decode())
+
+    def set_random_lead_frac(self, frac: float) -> None:
+        """v12: Randomly permute lead slot 0 with a bench slot on `frac` of non-paired games."""
+        if hasattr(self.lib, "pkrl_set_random_lead_frac"):
+            self.lib.pkrl_set_random_lead_frac(self.handle, float(frac))
+
+    def set_turn_offset_frac(self, frac: float) -> None:
+        """v12: Randomly add visual turn offset 500..850 to turn/100 obs float on `frac` of non-paired games."""
+        if hasattr(self.lib, "pkrl_set_turn_offset_frac"):
+            self.lib.pkrl_set_turn_offset_frac(self.handle, float(frac))
 
     def rescore_1v1(self, max_positions: int = 32, node_budget: int = 8000) -> tuple[torch.Tensor, torch.Tensor]:
         """Solve up to `max_positions` active 1v1 games via simultaneous-move expectimax/Nash in Zig.

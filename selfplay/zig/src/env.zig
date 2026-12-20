@@ -59,7 +59,17 @@ pub const DAMAGE_W = rnative.DAMAGE_W;
 /// elapsed, rest flag), field (15: own/opp confusion, bind/thrash/bide, disable elapsed ticks; own/opp effective speed;
 /// own/opp non-Rest sleep clause, own/opp freeze clause, turn/100, own_faster speed comparison, opp_unseen_frac).
 pub const EXTRA_W = 6 * 2 + 6 * 6 + 15;
-pub const FLOATS = BOARD_FLOATS + DAMAGE_W + EXTRA_W;
+pub const V12_HIST = 3;
+pub const V12_HIST_DIM = 11;
+/// v12 public symmetry + progress clock + compact 3-update non-action ring buffer:
+///   [0..6)   own_revealed_mon[6]     (opponent has seen our slot s)
+///   [6..30)  own_revealed_move[6,4]  (opponent has seen our move j on slot s)
+///   [30]     turns_since_progress / 32.0 (capped at 1.0)
+///   [31]     own_unrevealed_frac     ((6 - own_seen_n) / 6.0)
+///   [32..65) 3 recent public updates x 11 features (most recent first)
+///   [65]     hist_depth / 3.0
+pub const V12_W = 6 + 24 + 2 + V12_HIST * V12_HIST_DIM + 1;
+pub const FLOATS = BOARD_FLOATS + DAMAGE_W + EXTRA_W + V12_W;
 
 const N_SPECIES_ENUM = blk: {
     var top: usize = 0;
@@ -198,7 +208,79 @@ const WorkerPool = struct {
     }
 };
 
-fn extraFeatures(env: *const Env, tables: *const rnative.Tables, battle: *const Battle, k: *const know.Knowledge, el: *const Elapsed, p: usize, x: *const rmodel.Input) [EXTRA_W]f32 {
+fn isStatusOrSetupMove(m: pkmn.gen1.Move) bool {
+    if (m == .None or m == .SKIP_TURN) return false;
+    return pkmn.gen1.Move.get(m).bp == 0 and !isDamagingMove(m);
+}
+
+fn isRecoveryMove(m: pkmn.gen1.Move) bool {
+    return switch (m) {
+        .Recover, .SoftBoiled, .Rest => true,
+        else => false,
+    };
+}
+
+fn recordPublicHistory(before: *const Battle, after: *const Battle, c0: pkmn.Choice, c1: pkmn.Choice, game: *Game) void {
+    const acts = [2]pkmn.gen1.Move{
+        rnative.actOf(before, after, 0, c0).executed,
+        rnative.actOf(before, after, 1, c1).executed,
+    };
+    var hp_delta: [2]f32 = .{ 0.0, 0.0 };
+    var switched: [2]f32 = .{ 0.0, 0.0 };
+    var acted: [2]f32 = .{ 0.0, 0.0 };
+    var status_mv: [2]f32 = .{ 0.0, 0.0 };
+    var rec_mv: [2]f32 = .{ 0.0, 0.0 };
+    var progress = false;
+    var ev_flag: f32 = 0.0;
+    for (0..2) |s| {
+        const sb = &before.sides[s];
+        const sa = &after.sides[s];
+        const ord_b = sb.order[0];
+        const ord_a = sa.order[0];
+        if (ord_b != ord_a and ord_b != 0 and ord_a != 0) switched[s] = 1.0;
+        if (acts[s] != .None and acts[s] != .SKIP_TURN) {
+            acted[s] = 1.0;
+            if (isRecoveryMove(acts[s])) rec_mv[s] = 1.0 else if (isStatusOrSetupMove(acts[s])) status_mv[s] = 1.0;
+        }
+        if (ord_b != 0) {
+            const slot = ord_b - 1;
+            const mb = &sb.pokemon[slot];
+            const ma = &sa.pokemon[slot];
+            const pb = @as(i32, @intCast(events.publicPct(mb.hp, mb.stats.hp)));
+            const pa = @as(i32, @intCast(events.publicPct(ma.hp, ma.stats.hp)));
+            hp_delta[s] = @as(f32, @floatFromInt(pa - pb)) / 100.0;
+            if (pa == 0 and pb > 0) {
+                progress = true;
+                ev_flag = 1.0;
+            }
+            if (mb.status != ma.status) {
+                progress = true;
+                ev_flag = 1.0;
+            }
+            if (pb - pa >= 15) progress = true;
+        }
+    }
+    if (progress) {
+        game.turns_since_progress = 0;
+    } else if (after.turn > before.turn) {
+        game.turns_since_progress +|= 1;
+    }
+    for (0..2) |p| {
+        const q = 1 - p;
+        var k: usize = V12_HIST - 1;
+        while (k > 0) : (k -= 1) {
+            game.hist[p][k] = game.hist[p][k - 1];
+        }
+        game.hist[p][0] = .{
+            acted[p], switched[p], status_mv[p], rec_mv[p], hp_delta[p],
+            acted[q], switched[q], status_mv[q], rec_mv[q], hp_delta[q],
+            ev_flag,
+        };
+    }
+    if (game.hist_len < V12_HIST) game.hist_len += 1;
+}
+
+fn extraFeatures(env: *const Env, tables: *const rnative.Tables, battle: *const Battle, k: *const know.Knowledge, el: *const Elapsed, turn_offset: u16, p: usize, x: *const rmodel.Input) [EXTRA_W]f32 {
     var out: [EXTRA_W]f32 = @splat(0);
     const q = 1 - p;
     const own_side = &battle.sides[p];
@@ -296,13 +378,55 @@ fn extraFeatures(env: *const Env, tables: *const rnative.Tables, battle: *const 
     out[57] = if (opp_slp) 1.0 else 0.0;
     out[58] = if (own_frz) 1.0 else 0.0;
     out[59] = if (opp_frz) 1.0 else 0.0;
-    out[60] = @min(1.0, @as(f32, @floatFromInt(battle.turn)) / 100.0);
+    out[60] = @min(1.0, @as(f32, @floatFromInt(@as(u32, battle.turn) + @as(u32, turn_offset))) / 100.0);
     out[61] = if (own_spe == 0 or opp_spe == 0) 0.0 else if (own_spe > opp_spe) 1.0 else if (own_spe == opp_spe) 0.5 else 0.0;
     out[62] = @as(f32, @floatFromInt(6 -| opp_seen_n)) / 6.0;
     return out;
 }
 
-fn flatten(x: *const rmodel.Input, damage: *const [DAMAGE_W]f32, extra: *const [EXTRA_W]f32, ids: []i16, floats: []f32) void {
+fn v12Features(tables: *const rnative.Tables, battle: *const Battle, k: *const know.Knowledge, turns_since_progress: u16, hist: *const [V12_HIST][V12_HIST_DIM]f32, hist_len: u8, p: usize, x: *const rmodel.Input) [V12_W]f32 {
+    var out: [V12_W]f32 = @splat(0);
+    const own_side = &battle.sides[p];
+    var own_seen_n: u8 = 0;
+    for (0..6) |m| {
+        if (k.seen[p][m]) own_seen_n += 1;
+    }
+    for (0..6) |slot| {
+        const sp_id = x.own_species[slot];
+        if (sp_id == 0) continue;
+        for (0..6) |m| {
+            const mon = &own_side.pokemon[m];
+            if (mon.species == .None or tables.species_id[@intFromEnum(mon.species)] != sp_id) continue;
+            if (k.seen[p][m]) {
+                out[slot] = 1.0;
+                for (0..4) |j| {
+                    const mv_id = x.own_moves[slot][j];
+                    if (mv_id == 0) continue;
+                    for (k.moves[p][m]) |km| {
+                        if (km != .None and tables.move_id[@intFromEnum(km)] == mv_id) {
+                            out[6 + slot * 4 + j] = 1.0;
+                            break;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+    out[30] = @min(1.0, @as(f32, @floatFromInt(turns_since_progress)) / 32.0);
+    out[31] = @as(f32, @floatFromInt(6 -| own_seen_n)) / 6.0;
+    var o: usize = 32;
+    for (0..V12_HIST) |u| {
+        for (0..V12_HIST_DIM) |d_i| {
+            out[o] = hist[u][d_i];
+            o += 1;
+        }
+    }
+    out[65] = @as(f32, @floatFromInt(@min(hist_len, V12_HIST))) / @as(f32, @floatFromInt(V12_HIST));
+    return out;
+}
+
+fn flatten(x: *const rmodel.Input, damage: *const [DAMAGE_W]f32, extra: *const [EXTRA_W]f32, v12: *const [V12_W]f32, ids: []i16, floats: []f32) void {
     var i: usize = 0;
     for (x.own_species) |v| put(ids, &i, v);
     for (x.own_status) |v| put(ids, &i, v);
@@ -332,6 +456,7 @@ fn flatten(x: *const rmodel.Input, damage: *const [DAMAGE_W]f32, extra: *const [
     std.debug.assert(j == BOARD_FLOATS);
     @memcpy(floats[BOARD_FLOATS..][0..DAMAGE_W], damage);
     @memcpy(floats[BOARD_FLOATS + DAMAGE_W ..][0..EXTRA_W], extra);
+    @memcpy(floats[BOARD_FLOATS + DAMAGE_W + EXTRA_W ..][0..V12_W], v12);
 }
 
 fn put(ids: []i16, i: *usize, v: u32) void {
@@ -415,6 +540,10 @@ const Game = struct {
     elapsed: Elapsed = .{},
     public_damage: [2]u16 = .{ 0, 0 },
     start_turn: u16 = 0,
+    turn_offset: u16 = 0,
+    turns_since_progress: u16 = 0,
+    hist: [2][V12_HIST][V12_HIST_DIM]f32 = std.mem.zeroes([2][V12_HIST][V12_HIST_DIM]f32),
+    hist_len: u8 = 0,
     team_ids: [2]i32 = .{ -1, -1 },
     team_probs: [2]f32 = .{ 0.0, 0.0 },
     rng: std.Random.DefaultPrng = undefined,
@@ -431,6 +560,9 @@ const EndgameSnap = struct {
     knowledge: know.Knowledge = .{},
     elapsed: Elapsed = .{},
     public_damage: [2]u16 = .{ 0, 0 },
+    turns_since_progress: u16 = 0,
+    hist: [2][V12_HIST][V12_HIST_DIM]f32 = std.mem.zeroes([2][V12_HIST][V12_HIST_DIM]f32),
+    hist_len: u8 = 0,
 };
 
 const SnapShard = struct {
@@ -554,6 +686,10 @@ pub const Env = struct {
     std_spe: [N_SPECIES_ENUM]u16 = @splat(0),
     /// Optional stateless fast-path: skip protocol log serialization & event decoding (off by default)
     skip_events: bool = false,
+    /// v12: probability of swapping a random bench slot into lead slot 0 on non-paired game starts
+    random_lead_frac: f32 = 0.0,
+    /// v12: probability of adding a random visual turn offset (500..850) to extra[60] (turn-count anti-shortcut)
+    turn_offset_frac: f32 = 0.0,
 };
 
 var last_error: [256:0]u8 = @splat(0);
@@ -716,6 +852,16 @@ pub export fn pkrl_set_paired(env: *Env, on: u32) void {
 /// Skip battle protocol logging and event decoding (safe for stateless LoxiasModel with no recurrent opponent).
 pub export fn pkrl_set_skip_events(env: *Env, on: u32) void {
     env.skip_events = on != 0;
+}
+
+/// v12: Randomly permute lead slot 0 with a bench slot on `frac` of non-paired games (anti-collapse lead diversity).
+pub export fn pkrl_set_random_lead_frac(env: *Env, frac: f32) void {
+    env.random_lead_frac = std.math.clamp(frac, 0.0, 1.0);
+}
+
+/// v12: Randomly add visual turn offset 500..850 to `turn/100` obs float on `frac` of non-paired games (anti-shortcut).
+pub export fn pkrl_set_turn_offset_frac(env: *Env, frac: f32) void {
+    env.turn_offset_frac = std.math.clamp(frac, 0.0, 1.0);
 }
 
 /// Enable v6.5 mid/endgame scenario reservoir (0.0 disables). Allocates per-thread ring buffers lazily.
@@ -1144,6 +1290,7 @@ fn stepGame(job: *Job, g: usize) !void {
     game.result = result;
     for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
+    recordPublicHistory(&before, &game.battle, c[0], c[1], game);
     if (result.type != .None) {
         const outcome: i8 = switch (result.type) {
             .Win => 1,
@@ -1169,6 +1316,9 @@ fn stepGame(job: *Job, g: usize) !void {
                 .knowledge = game.knowledge,
                 .elapsed = game.elapsed,
                 .public_damage = game.public_damage,
+                .turns_since_progress = game.turns_since_progress,
+                .hist = game.hist,
+                .hist_len = game.hist_len,
             };
             sh.head = (sh.head + 1) % SNAP_PER_SHARD;
             if (sh.count < SNAP_PER_SHARD) sh.count += 1;
@@ -1260,6 +1410,10 @@ fn startGame(job: *Job, game: *Game, g: usize) !void {
             game.elapsed = snap.elapsed;
             game.public_damage = snap.public_damage;
             game.start_turn = game.battle.turn;
+            game.turn_offset = if (!env.paired and env.turn_offset_frac > 0 and r.float(f32) < env.turn_offset_frac) 500 + r.uintLessThan(u16, 350) else 0;
+            game.turns_since_progress = snap.turns_since_progress;
+            game.hist = snap.hist;
+            game.hist_len = snap.hist_len;
             game.team_ids = .{ -1, -1 };
             game.team_probs = .{ 0.0, 0.0 };
             game.players = .{ .{}, .{} };
@@ -1279,8 +1433,32 @@ fn startGame(job: *Job, game: *Game, g: usize) !void {
     env.starts[g] +%= 1;
     game.team_ids = .{ a.id, b.id };
     game.team_probs = .{ a.prob, b.prob };
-    game.battle = pkmn.gen1.helpers.Battle.init(r.int(u64), a.mons, b.mons);
+    var a_buf: [6]pkmn.gen1.helpers.Pokemon = undefined;
+    var b_buf: [6]pkmn.gen1.helpers.Pokemon = undefined;
+    var a_mons: []const pkmn.gen1.helpers.Pokemon = a.mons;
+    var b_mons: []const pkmn.gen1.helpers.Pokemon = b.mons;
+    if (!env.paired and env.random_lead_frac > 0) {
+        if (a.mons.len > 1 and r.float(f32) < env.random_lead_frac) {
+            const n = @min(a.mons.len, 6);
+            @memcpy(a_buf[0..n], a.mons[0..n]);
+            const k = 1 + r.uintLessThan(usize, n - 1);
+            if (a_buf[k].species != .None) std.mem.swap(pkmn.gen1.helpers.Pokemon, &a_buf[0], &a_buf[k]);
+            a_mons = a_buf[0..n];
+        }
+        if (b.mons.len > 1 and r.float(f32) < env.random_lead_frac) {
+            const n = @min(b.mons.len, 6);
+            @memcpy(b_buf[0..n], b.mons[0..n]);
+            const k = 1 + r.uintLessThan(usize, n - 1);
+            if (b_buf[k].species != .None) std.mem.swap(pkmn.gen1.helpers.Pokemon, &b_buf[0], &b_buf[k]);
+            b_mons = b_buf[0..n];
+        }
+    }
+    game.battle = pkmn.gen1.helpers.Battle.init(r.int(u64), a_mons, b_mons);
     game.players = .{ .{}, .{} };
+    game.turn_offset = if (!env.paired and env.turn_offset_frac > 0 and r.float(f32) < env.turn_offset_frac) 500 + r.uintLessThan(u16, 350) else 0;
+    game.turns_since_progress = 0;
+    game.hist = std.mem.zeroes([2][V12_HIST][V12_HIST_DIM]f32);
+    game.hist_len = 0;
     if (env.skip_events) {
         var options = pkmn.battle.options(pkmn.protocol.NULL, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
         game.result = try game.battle.update(.{}, .{}, &options);
@@ -1380,8 +1558,9 @@ fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [
     bufs.forced[r] = @intFromBool(pl.forced);
     bufs.first[r] = @intFromBool(pl.first);
     pl.first = false;
-    const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, p, &input);
-    flatten(&input, &damage, &extra, bufs.ids[r * IDS ..][0..IDS], bufs.floats[r * FLOATS ..][0..FLOATS]);
+    const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, game.turn_offset, p, &input);
+    const v12 = v12Features(env.tables, &game.battle, &game.knowledge, game.turns_since_progress, &game.hist[p], game.hist_len, p, &input);
+    flatten(&input, &damage, &extra, &v12, bufs.ids[r * IDS ..][0..IDS], bufs.floats[r * FLOATS ..][0..FLOATS]);
     if (env.skip_events) {
         bufs.n_events[r] = 0;
         pl.n_pending = 0;
@@ -1831,8 +2010,9 @@ fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool) !bool {
         bufs.forced[i] = @intFromBool(pl.forced);
         bufs.first[i] = 0;
         bufs.n_events[i] = 0;
-        const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, q, &input);
-        flatten(&input, &damage, &extra, bufs.ids[i * IDS ..][0..IDS], bufs.floats[i * FLOATS ..][0..FLOATS]);
+        const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, game.turn_offset, q, &input);
+        const v12 = v12Features(env.tables, &game.battle, &game.knowledge, game.turns_since_progress, &game.hist[q], game.hist_len, q, &input);
+        flatten(&input, &damage, &extra, &v12, bufs.ids[i * IDS ..][0..IDS], bufs.floats[i * FLOATS ..][0..FLOATS]);
     }
     return true;
 }
@@ -1979,6 +2159,7 @@ fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8
     game.result = result;
     for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
+    recordPublicHistory(&before, &game.battle, c[0], c[1], &game);
     readLog(job, &game, writer.buffer[0..writer.pos]);
     bufs.turn[i] = @intCast(@min(game.battle.turn, 65535));
     if (result.type != .None) {
@@ -2158,6 +2339,7 @@ fn treeStep(tj: *TreeJob, i: usize) !void {
     game.result = result;
     for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
+    recordPublicHistory(&before, &game.battle, c[0], c[1], game);
     if (result.type != .None or game.battle.turn > env.max_turns) {
         bufs.ended[i] = 1;
         bufs.outcome[i] = switch (result.type) {
@@ -2302,8 +2484,11 @@ pub fn hiddenInfoCheck(env: *Env, g: usize, p: usize, r: std.Random, control: bo
     if (da != db or a.snap.n_legal != b.snap.n_legal) return false;
     if (!std.mem.eql(u8, std.mem.asBytes(&xa), std.mem.asBytes(&xb))) return false;
     if (!std.mem.eql(u8, std.mem.asBytes(&ma), std.mem.asBytes(&mb))) return false;
-    const ea = extraFeatures(env, env.tables, &game.battle, &k, &game.elapsed, p, &xa);
-    const eb = extraFeatures(env, env.tables, &altered, &k, &game.elapsed, p, &xb);
+    const ea = extraFeatures(env, env.tables, &game.battle, &k, &game.elapsed, game.turn_offset, p, &xa);
+    const eb = extraFeatures(env, env.tables, &altered, &k, &game.elapsed, game.turn_offset, p, &xb);
     if (!std.mem.eql(u8, std.mem.asBytes(&ea), std.mem.asBytes(&eb))) return false;
+    const va = v12Features(env.tables, &game.battle, &k, game.turns_since_progress, &game.hist[p], game.hist_len, p, &xa);
+    const vb = v12Features(env.tables, &altered, &k, game.turns_since_progress, &game.hist[p], game.hist_len, p, &xb);
+    if (!std.mem.eql(u8, std.mem.asBytes(&va), std.mem.asBytes(&vb))) return false;
     return std.mem.eql(u8, std.mem.sliceAsBytes(sa[0..a.snap.n_legal]), std.mem.sliceAsBytes(sb[0..b.snap.n_legal]));
 }

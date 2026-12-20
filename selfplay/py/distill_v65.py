@@ -36,6 +36,8 @@ from loxias_model import (  # noqa: E402
     LoxiasModel,
     belief_loss_from_logits,
     belief_targets,
+    hl_gauss_targets,
+    opp_action_slot_targets,
 )
 from model import count_parameters, katago_step_loss, katago_targets, trim_events  # noqa: E402
 from muon import MuonAdamW, set_optimizer_lr, split_muon_param_groups  # noqa: E402
@@ -221,48 +223,79 @@ def flat_distill_step_v65(
     belief_mix: torch.Tensor,
     amp: bool, value_weight: float, oppact_weight: float, katago_weight: float, belief_weight: float,
 ):
-    """Single compiled forward + loss over a flat batch of B valid decisions with v6.5 belin + softcap."""
+    """Single compiled forward + loss over a flat batch of B valid decisions with v6.5/v10/v11/v12 support."""
     use_opp = oppact_weight > 0 and hasattr(student, "oppact")
     use_kt = katago_weight > 0 and hasattr(student, "katago_own")
     use_bel = belief_weight > 0 and hasattr(student, "belief_species")
     use_belin = student.cfg.belief_input
+    use_v12 = bool(
+        student.cfg.hl_gauss_bins > 1 or student.cfg.side_pool or student.cfg.opp_pol_head
+        or student.cfg.val_layer > 0 or student.cfg.switch_tokens or student.cfg.joint_q_head
+    )
     need_feat = use_opp or use_kt or use_bel
     bel_sp = bel_mv = bel_slot = None
     if use_bel or use_belin:
         bel_sp, bel_mv, bel_slot = belief_targets(ids, priv_ids, priv_floats, student.cfg.n_species, student.cfg.n_moves)
+    hl_logits = opp_pol_logits = None
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
-        if use_belin:
-            out = student(
+        if use_v12:
+            v12o = student.forward_v12(
                 ids, floats.float(), legal_u8,
-                features=need_feat, return_belief=True,
-                belief_true=(bel_sp, bel_mv), belief_mix=belief_mix,
+                belief_true=(bel_sp, bel_mv) if use_belin else None,
+                belief_mix=belief_mix,
             )
+            logits = v12o["logits"].float()
+            value = v12o["value"].float()
+            hl_logits = v12o["hl_logits"]
+            opp_pol_logits = v12o["opp_pol"]
+            x_feat = v12o["x_val"].float()
+            mid_belief = v12o["mid_belief"]
         else:
-            out = student(ids, floats.float(), legal_u8, features=need_feat)
-    logits, value = out[0].float(), out[1].float()
+            if use_belin:
+                out = student(
+                    ids, floats.float(), legal_u8,
+                    features=need_feat, return_belief=True,
+                    belief_true=(bel_sp, bel_mv), belief_mix=belief_mix,
+                )
+            else:
+                out = student(ids, floats.float(), legal_u8, features=need_feat)
+            logits, value = out[0].float(), out[1].float()
+            x_feat = out[2].float() if need_feat else None
+            mid_belief = out[3] if (need_feat and use_belin) else None
     legal = legal_u8 > 0
     sel = (~forced).float()
     s_logp = torch.log_softmax(logits.masked_fill(~legal, NEG), -1)
     tp = t_logp.exp().masked_fill(~legal, 0.0)
     kl = (tp * (t_logp - s_logp)).masked_fill(~legal, 0.0).sum(-1)
     pol_loss = (kl * sel).sum() / sel.sum().clamp_min(1.0)
-    val_loss = -(t_probs.float() * torch.log_softmax(value, -1)).sum(-1).mean()
+    wdl_ce = -(t_probs.float() * torch.log_softmax(value, -1)).sum(-1).mean()
+    if hl_logits is not None:
+        t_ev = (t_probs.float()[:, 0] + 0.5 * t_probs.float()[:, 2]).clamp(0.0, 1.0)
+        hl_tgt = hl_gauss_targets(t_ev, hl_logits.shape[-1])
+        hl_ce = -(hl_tgt * torch.log_softmax(hl_logits.float(), -1)).sum(-1).mean()
+        val_loss = hl_ce + 0.25 * wdl_ce
+    else:
+        val_loss = wdl_ce
     loss = pol_loss + value_weight * val_loss
     opp_loss = torch.zeros((), device=ids.device)
     kt_loss = torch.zeros((), device=ids.device)
     bel_loss = torch.zeros((), device=ids.device)
-    if need_feat:
-        x = out[2].float()
-        mid_belief = out[3] if use_belin else None
+    if opp_pol_logits is not None and oppact_weight > 0:
+        oslot = opp_action_slot_targets(ids, floats.float(), oppact, student.cfg.n_moves)
+        ook = (oslot >= 0)
+        oce = F.cross_entropy(opp_pol_logits.float(), oslot.clamp_min(0), reduction="none")
+        opp_pol_loss = (oce * ook.float()).sum() / ook.float().sum().clamp_min(1.0)
+        loss = loss + oppact_weight * opp_pol_loss
+    if need_feat and x_feat is not None:
         if use_opp:
             none_cls = student.cfg.n_oppact - 1
             lab = oppact.long()
             ok = lab < none_cls
-            ce = F.cross_entropy(student.oppact(x[:, 0]).float(), lab, reduction="none")
+            ce = F.cross_entropy(student.oppact(x_feat[:, 0]).float(), lab, reduction="none")
             opp_loss = (ce * ok.float()).sum() / ok.float().sum().clamp_min(1.0)
             loss = loss + oppact_weight * opp_loss
         if use_kt:
-            ks, kn = katago_step_loss(student, x, {
+            ks, kn = katago_step_loss(student, x_feat, {
                 "kt_own": kt_own, "kt_own_m": kt_own_m,
                 "kt_opp": kt_opp, "kt_opp_m": kt_opp_m,
                 "kt_margin": kt_margin, "kt_ok": kt_ok,
@@ -270,8 +303,8 @@ def flat_distill_step_v65(
             kt_loss = ks / kn.clamp_min(1.0)
             loss = loss + katago_weight * kt_loss
         if use_bel:
-            ls = student.belief_species(x[:, student.VAL_IDX]).float()
-            lm = student.belief_moves(x[:, student.OPP_SLICE]).float()
+            ls = student.belief_species(x_feat[:, student.VAL_IDX]).float()
+            lm = student.belief_moves(x_feat[:, student.OPP_SLICE]).float()
             fin_bel = belief_loss_from_logits(ls, lm, bel_sp, bel_mv, bel_slot)
             if mid_belief is not None:
                 mid_bel = belief_loss_from_logits(mid_belief[0], mid_belief[1], bel_sp, bel_mv, bel_slot)
@@ -317,6 +350,16 @@ def main() -> None:
     ap.add_argument("--qk-policy", action="store_true", help="v10: matchup-query Q.K policy head")
     ap.add_argument("--sarsa-q", action="store_true", help="v10: attach Expected SARSA Q(s,a) head")
     ap.add_argument("--gen1-priors", action="store_true", help="v11: true opp_act_mask fix + static Gen 1 move/stat/speed/crit + RBY OU set-guess priors + dueling Q")
+    ap.add_argument("--manual-attn", action="store_true", help="v12: explicit Q@K^T manual attention (faster than SDPA on small L=19..24 sequences)")
+    ap.add_argument("--v12-features", action="store_true", help="v12: ABI v12 features + log-stats + switch-in 1v1 races + 2-hit safety + Gen 1 mechanics")
+    ap.add_argument("--side-pool", action="store_true", help="v12: multi-granularity 5*d value / 6*d policy side pooling")
+    ap.add_argument("--val-layer", type=int, default=0, help="v12: tap value/MC/aux after layer val_layer; remaining blocks dedicated to policy/Q")
+    ap.add_argument("--switch-tokens", action="store_true", help="v12: 5 dedicated S_5-equivariant switch action tokens")
+    ap.add_argument("--opp-pol-head", action="store_true", help="v12: single-pass 10-slot equivariant opponent policy head")
+    ap.add_argument("--hl-gauss-bins", type=int, default=0, help="v12: HL-Gauss distributional value head bins (e.g. 51; 0=standard 3-way WDL)")
+    ap.add_argument("--joint-q-head", action="store_true", help="v12: pairwise rank-32 dueling bilinear Q(s, i, j) matrix head")
+    ap.add_argument("--v12-aux-heads", action="store_true", help="v12: training-only PP/turn-outcome/volatility/privileged-critic heads")
+    ap.add_argument("--aux-trunk-scale", type=float, default=0.35, help="v12: gradient scale from aux heads into trunk")
     ap.add_argument("--belief-mix-start", type=float, default=0.30, help="initial teacher-forcing blend for belin (anneals to end)")
     ap.add_argument("--belief-mix-end", type=float, default=0.0)
     ap.add_argument("--belief-mix-iters", type=int, default=100)
@@ -391,9 +434,19 @@ def main() -> None:
             qk_policy=bool(args.qk_policy),
             sarsa_q_head=bool(args.sarsa_q),
             gen1_priors=bool(args.gen1_priors),
+            manual_attn=bool(args.manual_attn),
+            v12_features=bool(args.v12_features),
+            side_pool=bool(args.side_pool),
+            val_layer=int(args.val_layer),
+            switch_tokens=bool(args.switch_tokens),
+            opp_pol_head=bool(args.opp_pol_head),
+            hl_gauss_bins=int(args.hl_gauss_bins),
+            joint_q_head=bool(args.joint_q_head),
+            v12_aux_heads=bool(args.v12_aux_heads),
         )
     student = LoxiasModel(cfg).to(device)
     student.value_trunk_scale = args.value_trunk_scale
+    student.aux_trunk_scale = args.aux_trunk_scale
     if ck is None and args.init_student:
         ick = torch.load(args.init_student, map_location=device, weights_only=False)
         missing, unexpected = student.load_state_dict(ick.get("ema") or ick["model"], strict=False)

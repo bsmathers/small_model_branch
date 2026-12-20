@@ -65,14 +65,18 @@ def _is_muon_param(name: str, p: torch.Tensor) -> bool:
     # Exclude final output projections (keep AdamW for calibrated logits / pointer / aux heads)
     if name in ("query.weight", "switch_key.weight", "move_key.2.weight"):
         return False
-    if name.startswith(("belief_", "oppact.", "katago_", "move_head.", "switch_head.", "pair_bias.", "pol_q.", "pol_km.", "pol_ks.")):
+    if name.startswith((
+        "belief_", "oppact.", "katago_", "move_head.", "switch_head.", "pair_bias.",
+        "pol_q.", "pol_km.", "pol_ks.", "opp_pol_q.", "opp_pol_km.", "opp_pol_ks.",
+        "jq_u_", "jq_v_", "jq_opp_a.", "val_to_pol.",
+        "pp_usage_head.", "pp_margin_head.", "turn_outcome_head.", "volatility_head.",
+    )):
         return False
     if name.startswith(("move_mlp.", "switch_mlp.", "policy_gate.", "q_move.", "q_switch.")) and p.shape[0] <= 16:
         return False
-    # Final linear layer of value_head / mc_value_head(s) / cumulant / critic
-    if name.startswith(("value_head.", "mc_value_head.", "mc_value_heads.")) and name.endswith(".weight"):
-        # e.g. value_head.{1,3,5}.weight are hidden, last Linear (3 x width) is final output
-        if p.shape[0] <= 16:
+    # Final linear layer of value_head (3 or 52 HL-Gauss bins) / mc_value_head(s) / priv_critic / cumulant / critic
+    if name.startswith(("value_head.", "mc_value_head.", "mc_value_heads.", "priv_critic.")) and name.endswith(".weight"):
+        if p.shape[0] <= 64:
             return False
     if name.startswith("cumulant.") and p.shape[0] <= 16:
         return False
@@ -102,16 +106,24 @@ def split_muon_param_groups(
     betas: tuple[float, float] = (0.9, 0.999),
     eps: float = 1e-8,
     policy_lr_mult: float = 1.0,
+    emb_lr_mult: float = 1.0,
 ) -> list[dict]:
     """Build parameter groups for MuonAdamW from a SelfPlayModel / LoxiasModel."""
-    pol_pfx = ("move_head.", "switch_head.", "move_mlp.", "switch_mlp.", "policy_gate.", "pol_q.", "pol_km.", "pol_ks.", "pol_bm", "pol_bs")
+    pol_pfx = (
+        "move_head.", "switch_head.", "move_mlp.", "switch_mlp.", "policy_gate.",
+        "pol_q.", "pol_km.", "pol_ks.", "pol_bm", "pol_bs",
+        "opp_pol_q.", "opp_pol_km.", "opp_pol_ks.", "opp_pol_bm", "opp_pol_bs",
+    )
     use_pol_mult = abs(policy_lr_mult - 1.0) > 1e-6
+    use_emb_mult = abs(emb_lr_mult - 1.0) > 1e-6
     muon_std, muon_qkv, muon_w12, adam_decay, adam_nodecay = [], [], [], [], []
     pol_muon, pol_adam_d, pol_adam_nd = [], [], []
+    emb_adam_nd = []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         is_pol = use_pol_mult and name.startswith(pol_pfx)
+        is_emb = any(tok in name for tok in ("species.", "moves.", "status.", "log.tables.", ".act.")) or name in ("role", "role_types", "log.pos") or name.endswith((".role", ".role_types", ".pos"))
         if _is_muon_param(name, p):
             if is_pol:
                 pol_muon.append(p)
@@ -121,8 +133,10 @@ def split_muon_param_groups(
                 muon_w12.append(p)
             else:
                 muon_std.append(p)
-        elif p.ndim >= 2 and not (any(tok in name for tok in ("species.", "moves.", "status.", "log.tables.", ".act.")) or name in ("role", "role_types", "log.pos") or name.endswith((".role", ".role_types", ".pos"))):
+        elif p.ndim >= 2 and not is_emb:
             (pol_adam_d if is_pol else adam_decay).append(p)
+        elif is_emb and use_emb_mult:
+            emb_adam_nd.append(p)
         else:
             (pol_adam_nd if is_pol else adam_nodecay).append(p)
 
@@ -165,6 +179,12 @@ def split_muon_param_groups(
         groups.append({
             "params": adam_nodecay, "use_muon": False,
             "lr": lr, "lr_ratio": 1.0,
+            "betas": betas, "eps": eps, "weight_decay": 0.0,
+        })
+    if emb_adam_nd:
+        groups.append({
+            "params": emb_adam_nd, "use_muon": False,
+            "lr": lr * emb_lr_mult, "lr_ratio": emb_lr_mult,
             "betas": betas, "eps": eps, "weight_decay": 0.0,
         })
     if pol_adam_d:

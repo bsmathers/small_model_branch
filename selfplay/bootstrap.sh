@@ -89,7 +89,7 @@ import pkrl, model
 lib = pkrl._load(pkrl.DEFAULT_LIB)
 lay = pkrl._Layout()
 lib.pkrl_layout(pkrl.ctypes.byref(lay))
-want = model.BOARD_FLOATS + model.DAMAGE_FLOATS + model.EXTRA_FLOATS
+want = model.BOARD_FLOATS + model.DAMAGE_FLOATS + model.EXTRA_FLOATS + model.V12_FLOATS
 assert lay.floats == want, f"libpkrl FLOATS={lay.floats}, expected {want}"
 print(f"libpkrl ready: {pkrl.DEFAULT_LIB} (FLOATS={lay.floats})", flush=True)
 PY

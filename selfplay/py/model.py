@@ -42,8 +42,9 @@ import torch.nn.functional as F
 ID_SPLITS = (("own_species", 6), ("own_status", 6), ("own_moves", 24), ("opp_species", 6), ("opp_status", 6), ("opp_moves", 24), ("last", 6))
 DAMAGE_FLOATS = 288
 EXTRA_FLOATS = 63
-FLOAT_SPLITS = (("own", 60), ("opp", 42), ("last", 34), ("field", 39), ("damage", DAMAGE_FLOATS), ("extra", EXTRA_FLOATS))
-BOARD_FLOATS = 175  # (the 1.3M model's board floats; then damageMatrix [288] and extraFeatures [63] in env.zig)
+V12_FLOATS = 66
+FLOAT_SPLITS = (("own", 60), ("opp", 42), ("last", 34), ("field", 39), ("damage", DAMAGE_FLOATS), ("extra", EXTRA_FLOATS), ("v12", V12_FLOATS))
+BOARD_FLOATS = 175  # (the 1.3M model's board floats; then damageMatrix [288], extraFeatures [63], and v12Features [66] in env.zig)
 N_EVENT_FIELDS = 12
 MAX_EVENTS = 32
 # event fields (events.zig F): which embedding table each uses
@@ -102,7 +103,7 @@ def split_floats(x: torch.Tensor) -> dict:
         if i + n <= total:
             out[name] = x[..., i:i + n]
             i += n
-        elif name in ("damage", "extra"):
+        elif name in ("damage", "extra", "v12"):
             out[name] = x.new_zeros(*x.shape[:-1], n)
     out["own"] = out["own"].unflatten(-1, (6, 10))
     out["opp"] = out["opp"].unflatten(-1, (6, 7))

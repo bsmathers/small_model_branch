@@ -59,6 +59,8 @@ from loxias_model import (  # noqa: E402
     LoxiasModel,
     belief_loss_from_logits,
     belief_targets,
+    hl_gauss_targets,
+    opp_action_slot_targets,
     upgrade_policy_state_dict_to_mole,
     zero_init_policy_mlp_residual,
 )
@@ -90,7 +92,7 @@ def _act_forward(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, le
 def _act_forward_q(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor, amp: bool):
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
         logits, value, x = model(ids, floats.bfloat16() if amp else floats, legal, features=True)
-        q_logits = model.sarsa_q_all(x)
+        q_logits = model.sarsa_q_all(x, v_wdl=value)
         return logits, value, q_logits
 
 
@@ -240,7 +242,43 @@ def solve_matrix_qre_blend(
 # --------------------------------------------------------------------------- #
 
 class LeagueOpponentPool(V5OpponentPool):
-    """Historical + external opponent pool supporting BOTH uniform and exploitability-prioritized (PFSP) sampling."""
+    """Historical + Hall-of-Fame + external opponent pool supporting uniform and PFSP sampling."""
+
+    def __init__(self, out_dir: Path, max_size: int = 16, seed: int = 0, hof_size: int = 0):
+        super().__init__(out_dir, max_size=max_size, seed=seed)
+        self.hof_size = max(0, int(hof_size))
+
+    def add(self, it: int, ema_model: LoxiasModel) -> None:
+        if self.hof_size <= 0:
+            super().add(it, ema_model)
+            return
+        path = self.dir / f"snap_{it}.pt"
+        sd = {k: v.detach().cpu().clone() for k, v in ema_model.state_dict().items()}
+        torch.save(sd, path.with_suffix(".tmp"))
+        os.replace(path.with_suffix(".tmp"), path)
+        self._cache[str(path)] = sd
+        self.entries.append({"iter": int(it), "path": str(path), "wr": 0.5, "games": 0})
+        if len(self.entries) > self.max_size:
+            keep_recent = max(4, min(12, max(1, (self.max_size - self.hof_size) // 2)))
+            hi = len(self.entries) - keep_recent
+            protected = {0} | set(range(max(1, hi), len(self.entries)))
+            # Protect top-hof_size hardest interior snapshots (lowest learner WR with >= 500 games)
+            rated = [k for k in range(1, max(1, hi)) if self.entries[k]["games"] >= 500]
+            rated.sort(key=lambda k: float(self.entries[k]["wr"]))
+            for k in rated[:self.hof_size]:
+                protected.add(k)
+            cands = [k for k in range(1, max(1, hi)) if k not in protected]
+            if not cands:
+                cands = [k for k in range(1, len(self.entries) - 1)]
+            # Drop candidate with highest learner WR (easiest) or smallest log-span when unrated
+            best_k, best_score = cands[0], -1e9
+            for k in cands:
+                span = math.log((self.entries[k + 1]["iter"] + 100.0) / (self.entries[k - 1]["iter"] + 100.0))
+                sc = float(self.entries[k]["wr"]) - 0.15 * span
+                if sc > best_score:
+                    best_score, best_k = sc, k
+            dropped = self.entries.pop(best_k)
+            self._cache.pop(dropped["path"], None)
 
     def _load_entry_into(self, entry: dict, target_model: LoxiasModel):
         """Load `entry` into `target_model` if compatible LoxiasModel, else return external player."""
@@ -293,13 +331,19 @@ class LeagueOpponentPool(V5OpponentPool):
 # --------------------------------------------------------------------------- #
 
 @torch.no_grad()
-def targets_v9(b: dict, boot: dict, lam_adv: float, lam_val: float, probs_key: str = "probs") -> tuple[torch.Tensor, torch.Tensor]:
-    """GAE advantages [T, R] and lambda-return value targets [T, R, 3] (gamma=1) with clean truncation at T=3 random bursts.
+def targets_v9(
+    b: dict,
+    boot: dict,
+    lam_adv: float,
+    lam_val: float,
+    probs_key: str = "probs",
+    gamma: float = 1.0,
+    timeout_loss: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """GAE advantages [T, R] and lambda-return value targets [T, R, 3] with clean truncation at T=3 random bursts.
 
-    When a game enters an `in_mc_rand` (T=3 random perturbation) window mid-game at turn t0:
-      - Decisions AFTER the window (`mc_post`) receive full uncontaminated GAE + terminal outcomes.
-      - Decisions BEFORE the window (`t < t0`) bootstrap cleanly from V(s_t0) (the state reached right before
-        the first T=3 random move) with next_a = 0, so zero T=3 chaos leaks backward into ordinary turns.
+    Supports optional slight discounting (`gamma=0.9998`) to prevent stall loops and `timeout_loss=True` to treat
+    turn-cap stall draws (where >1 own mon is still alive) as -1 loss for both sides during training.
     """
     T, R = b["valid"].shape
     dev = b["valid"].device
@@ -315,6 +359,11 @@ def targets_v9(b: dict, boot: dict, lam_adv: float, lam_val: float, probs_key: s
     ended_all = b["ended"][:, game]
     o_all = b["outcome"][:, game]
     mine_all = torch.where(player_is_p1[None, :], o_all, -o_all)
+    if timeout_loss:
+        # Own HP slots live at offsets 0, 10, 20, 30, 40, 50 in b["floats"]
+        own_hp_alive = (b["floats"][..., 0:60:10] > 1e-4).sum(dim=-1)
+        stall_draw = ended_all & (o_all == 0) & (own_hp_alive > 1)
+        mine_all = torch.where(stall_draw, torch.full_like(mine_all, -1), mine_all)
     mine_f_all = mine_all.float()
     onehot_all = torch.stack([(mine_all == 1), (mine_all == -1), (mine_all == 0)], -1).float()
     in_rand_all = b["in_mc_rand"]
@@ -330,6 +379,8 @@ def targets_v9(b: dict, boot: dict, lam_adv: float, lam_val: float, probs_key: s
     next_g = next_p.clone()
     zero_r = torch.zeros(R, device=dev)
     next_a = zero_r
+    g_f = float(gamma)
+    half_wdl = torch.tensor([0.5, 0.5, 0.0], dtype=torch.float32, device=dev)
 
     for t in range(T - 1, -1, -1):
         ended = ended_all[t]
@@ -347,16 +398,20 @@ def targets_v9(b: dict, boot: dict, lam_adv: float, lam_val: float, probs_key: s
         pt = probs[t]
 
         nv = torch.where(torch.isnan(next_v), vt, next_v)
-        a_t = (nv - vt) + lam_adv * next_a
+        # Discount non-terminal transitions by gamma; terminal rewards are undiscounted at the final step
+        step_g = torch.where(ended, torch.ones_like(vt), torch.full_like(vt, g_f))
+        a_t = (step_g * nv - vt) + (step_g * lam_adv) * next_a
         np_ = torch.where(torch.isnan(next_p), pt, next_p)
         ng = torch.where(torch.isnan(next_g), pt, next_g)
+        if g_f < 1.0:
+            sg2 = step_g[:, None]
+            np_ = sg2 * np_ + (1.0 - sg2) * half_wdl
+            ng = sg2 * ng + (1.0 - sg2) * half_wdl
         g_t = (1.0 - lam_val) * np_ + lam_val * ng
 
         adv[t] = torch.where(ord_valid, a_t, zero_r)
         tgt[t] = torch.where(ord_valid[:, None], g_t, 0.0)
 
-        # At ordinary valid turns: normal GAE backward step
-        # At in_mc_rand turns: truncate backward GAE and bootstrap preceding turn cleanly from V(s_t) with next_a = 0
         next_v = torch.where(valid, vt, next_v)
         next_p = torch.where(valid[:, None], pt, next_p)
         next_g = torch.where(ord_valid[:, None], g_t, torch.where(rand_t[:, None], pt, next_g))
@@ -536,14 +591,16 @@ def compute_consistency_targets(
 
 
 @torch.no_grad()
-def compute_sarsa_targets(b: dict, boot: dict) -> tuple[torch.Tensor, torch.Tensor]:
-    """1-step Expected SARSA targets q_tgt [T, R] in [0, 1] and validity mask q_ok [T, R].
+def compute_sarsa_targets(
+    b: dict,
+    boot: dict,
+    tgt_v: torch.Tensor | None = None,
+    td_mix: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expected SARSA targets q_tgt [T, R] in [0, 1] and validity mask q_ok [T, R].
 
-    For each ordinary learner decision s_t:
-      - If the game ends before the next decision: exact terminal outcome 0.5 * (mine + 1) in {0, 0.5, 1}.
-      - Else if the game enters a T=3 random burst (`in_mc_rand`) or continues normally: next decision's
-        Expected SARSA value Q_bar(s_{t+1}) = sum_a pi(a|s_{t+1}) Q(s_{t+1}, a).
-      - Strictly respects `ended` and `first` boundaries (zero cross-episode leakage).
+    When `td_mix > 0` and `tgt_v` is supplied (v12), mixes 1-step Expected SARSA with multi-step TD(lam) win prob
+    so Q(s,a) learns crisp action discrimination without self-bootstrapping collapse.
     """
     T, R = b["valid"].shape
     dev = b["valid"].device
@@ -579,12 +636,130 @@ def compute_sarsa_targets(b: dict, boot: dict) -> tuple[torch.Tensor, torch.Tens
         q_tgt[t] = torch.where(ok_t, next_q, torch.zeros_like(next_q))
         q_ok[t] = ok_t
 
-        # Bootstrap preceding turns from q_exp[t] (even at T=3 burst entry so pre-burst turns stay clean)
         next_q = torch.where(valid, q_exp[t], next_q)
         has_next = torch.where(valid, torch.ones_like(has_next), has_next)
-        # Never carry across episode start
         has_next = torch.where(first_all[t], torch.zeros_like(has_next), has_next)
+
+    if td_mix > 0.0 and tgt_v is not None:
+        v_ev = (tgt_v[..., 0].float() + 0.5 * tgt_v[..., 2].float()).clamp(0.0, 1.0)
+        q_tgt = torch.where(q_ok, (1.0 - float(td_mix)) * q_tgt + float(td_mix) * v_ev, q_tgt)
     return q_tgt, q_ok
+
+
+@torch.no_grad()
+def compute_v12_aux_targets(b: dict, boot: dict) -> dict[str, torch.Tensor]:
+    """Compute training-only targets for v12 auxiliary heads (PP usage/margin, next-turn outcome, value volatility)."""
+    T, R = b["valid"].shape
+    dev = b["valid"].device
+    fl = b["floats"].float()  # [T, R, F]
+    ids = b["ids"]
+    valid = b["valid"]
+    in_rand = b["in_mc_rand"]
+    first = b["first"]
+    rows_ar = torch.arange(R, device=dev)
+    player_is_p1 = (rows_ar & 1) == 0
+    game = rows_ar // 2
+    ended_all = b["ended"][:, game]
+    o_all = b["outcome"][:, game]
+    mine_f_all = torch.where(player_is_p1[None, :], o_all, -o_all).float()
+
+    # Own active 4 move PP live at fl[..., 6:10]; own team HPs at 0:60:10; opp rev/hp at 60:102:7 / 61:102:7
+    act_pp = fl[..., 6:10]  # [T, R, 4]
+    own_sp0 = ids[..., 0]   # [T, R] own active species
+    own_hp_sum = fl[..., 0:60:10].sum(dim=-1)               # [T, R] in [0, 6]
+    opp_rev = (fl[..., 60:102:7] > 0.5).float()
+    opp_hp = fl[..., 61:102:7] * opp_rev
+    opp_hp_sum = opp_hp.sum(dim=-1) + (1.0 - opp_rev).sum(dim=-1)  # unrevealed assumed full HP=1.0
+    opp_fainted = ((opp_rev > 0.5) & (fl[..., 61:102:7] <= 1e-4)).float().sum(dim=-1)
+
+    # 1) Next-turn outcome & value volatility (comparing t -> t+1 within same episode)
+    v_cur = b["probs"].float()[..., 0] - b["probs"].float()[..., 1]
+    boot_v = boot["probs"].float()[..., 0] - boot["probs"].float()[..., 1]
+
+    turn_tgt = torch.zeros(T, R, 3, dtype=torch.float32, device=dev)
+    turn_ok = torch.zeros(T, R, dtype=torch.bool, device=dev)
+    vol_tgt = torch.zeros(T, R, dtype=torch.float32, device=dev)
+    vol_ok = torch.zeros(T, R, dtype=torch.bool, device=dev)
+
+    # Also track future min PP of active mon & whether any active move hits 0 PP before switch/end
+    pp_usage_tgt = torch.zeros(T, R, 4, 2, dtype=torch.float32, device=dev)
+    pp_margin_tgt = torch.zeros(T, R, 3, dtype=torch.float32, device=dev)
+    pp_ok = torch.zeros(T, R, dtype=torch.bool, device=dev)
+
+    # Forward/backward pass over the T-turn chunk
+    fut_pp_min = act_pp[-1].clone()   # [R, 4] min PP seen on active mon while staying in
+    fut_sp = own_sp0[-1].clone()
+    fut_zero_any = torch.zeros(R, dtype=torch.float32, device=dev)
+    fut_low_any = torch.zeros(R, dtype=torch.float32, device=dev)
+    fut_min_all = torch.ones(R, dtype=torch.float32, device=dev)
+    has_fut = torch.zeros(R, dtype=torch.bool, device=dev)
+
+    next_own_hp = boot["floats"].float()[..., 0:60:10].sum(dim=-1)
+    b_opp_rev = (boot["floats"].float()[..., 60:102:7] > 0.5).float()
+    next_opp_hp = (boot["floats"].float()[..., 61:102:7] * b_opp_rev).sum(dim=-1) + (1.0 - b_opp_rev).sum(dim=-1)
+    next_opp_fnt = ((b_opp_rev > 0.5) & (boot["floats"].float()[..., 61:102:7] <= 1e-4)).float().sum(dim=-1)
+    next_v = boot_v
+    next_ok = boot["valid"] & (~boot["first"])
+
+    for t in range(T - 1, -1, -1):
+        ended = ended_all[t]
+        ord_t = valid[t] & (~in_rand[t])
+
+        # Volatility target |V_{t+1} - V_t|
+        nv = torch.where(ended, mine_f_all[t], next_v)
+        v_ok_t = ord_t & (ended | next_ok)
+        vol_tgt[t] = torch.where(v_ok_t, (nv - v_cur[t]).abs().clamp(0.0, 2.0), torch.zeros_like(nv))
+        vol_ok[t] = v_ok_t
+
+        # Next-turn outcome target: [opp_hp_drop, opp_ko_scored, hp_margin_delta]
+        t_ok_t = ord_t & (~ended) & next_ok
+        opp_dmg = (opp_hp_sum[t] - next_opp_hp).clamp(0.0, 1.5)
+        opp_ko = (next_opp_fnt - opp_fainted[t]).clamp(0.0, 1.0)
+        hp_delta = ((next_own_hp - next_opp_hp) - (own_hp_sum[t] - opp_hp_sum[t])).clamp(-1.5, 1.5)
+        turn_tgt[t] = torch.where(t_ok_t[:, None], torch.stack([opp_dmg, opp_ko, hp_delta], dim=-1), 0.0)
+        turn_ok[t] = t_ok_t
+
+        # PP targets: reset future trackers on episode end or active species change
+        same_mon = (~ended) & has_fut & (own_sp0[t] == fut_sp) & (own_sp0[t] > 0)
+        cur_pp = act_pp[t]
+        cur_pres = ids[t, :, 12:16] > 0
+        min_pp_here = torch.where(same_mon[:, None], torch.minimum(cur_pp, fut_pp_min), cur_pp)
+        pp_drop = (cur_pp - min_pp_here).clamp(0.0, 1.0) * cur_pres.float()
+        hits_zero = ((min_pp_here <= 1e-4) & cur_pres).float()
+        pp_usage_tgt[t] = torch.stack([pp_drop, hits_zero], dim=-1)
+
+        cur_min_all = torch.where(cur_pres, cur_pp, torch.ones_like(cur_pp)).amin(dim=-1)
+        cur_zero_any = ((cur_pp <= 1e-4) & cur_pres).any(dim=-1).float()
+        cur_low_any = ((cur_pp <= 0.25) & cur_pres).any(dim=-1).float()
+        f_min = torch.where(ended | (~has_fut), cur_min_all, torch.minimum(cur_min_all, fut_min_all))
+        f_zero = torch.where(ended | (~has_fut), cur_zero_any, torch.maximum(cur_zero_any, fut_zero_any))
+        f_low = torch.where(ended | (~has_fut), cur_low_any, torch.maximum(cur_low_any, fut_low_any))
+        pp_margin_tgt[t] = torch.stack([f_min, f_zero, f_low], dim=-1)
+        pp_ok[t] = ord_t & (ended | has_fut)
+
+        # Propagate backward
+        fut_pp_min = torch.where(first[t][:, None], cur_pp, min_pp_here)
+        fut_sp = own_sp0[t]
+        fut_min_all = torch.where(first[t], torch.ones_like(f_min), f_min)
+        fut_zero_any = torch.where(first[t], torch.zeros_like(f_zero), f_zero)
+        fut_low_any = torch.where(first[t], torch.zeros_like(f_low), f_low)
+        has_fut = torch.where(first[t], torch.zeros_like(has_fut), torch.ones_like(has_fut))
+
+        next_own_hp = own_hp_sum[t]
+        next_opp_hp = opp_hp_sum[t]
+        next_opp_fnt = opp_fainted[t]
+        next_v = v_cur[t]
+        next_ok = valid[t] & (~first[t])
+
+    return {
+        "pp_usage": pp_usage_tgt,
+        "pp_margin": pp_margin_tgt,
+        "pp_ok": pp_ok,
+        "turn_outcome": turn_tgt,
+        "turn_ok": turn_ok,
+        "volatility": vol_tgt,
+        "vol_ok": vol_ok,
+    }
 
 
 class TeamExp3:
@@ -694,6 +869,7 @@ class CollectorV9:
         act_q_fn=None,
         act_pol_fn=None,
         act_pol_noisy_fn=None,
+        ema_val_fn=None,
         collect_priv: bool = True,
         track_teams: bool = False,
         unif_frac: float = 0.40,
@@ -712,6 +888,7 @@ class CollectorV9:
         cf_frac: float = 0.015,
         cf_max_per_step: int = 32,
         cf_k: int = 4,
+        cf_every: int = 1,
         exit_game_frac: float = 0.0,
         exit_worlds: int = 2,
         exit_skip_prior: float = 0.96,
@@ -721,6 +898,8 @@ class CollectorV9:
         eg_rescore: int = 10000,
         ovo_per_step: int = 32,
         forced_skip: bool = False,
+        resign_thresh: float = 0.0,
+        resign_keep_frac: float = 0.20,
         n_bufs: int = 1,
         seed: int = 0,
     ):
@@ -733,10 +912,14 @@ class CollectorV9:
         self.act_q_fn = act_q_fn or _act_forward_q
         self.act_pol_fn = act_pol_fn or (act_fn if act_fn is not None else _act_policy_only)
         self.act_pol_noisy_fn = act_pol_noisy_fn or _act_policy_noisy
+        self.ema_val_fn = ema_val_fn or _ema_values_forward
         self.collect_priv = collect_priv
         self.track_teams = bool(track_teams)
         self.use_sarsa_q = bool(cfg.sarsa_q_head)
         self.forced_skip = bool(forced_skip)
+        self.cf_every = max(1, int(cf_every))
+        self.resign_thresh = float(resign_thresh)
+        self.resign_keep_frac = float(resign_keep_frac)
         self.n_bufs = max(1, int(n_bufs))
 
         assert unif_frac >= 0.0 and pfsp_frac >= 0.0 and (unif_frac + pfsp_frac) <= 1.0 + 1e-6
@@ -866,6 +1049,10 @@ class CollectorV9:
 
         self.game_temp = torch.ones(G, dtype=torch.float32, device=device)
         self.opp_drop = torch.zeros(G, dtype=torch.bool, device=device)
+        self.no_resign_cpu = torch.zeros(G, dtype=torch.bool)
+        self.no_resign = torch.zeros(G, dtype=torch.bool, device=device)
+        self.resign_streak = torch.zeros(R, dtype=torch.int16, device=device)
+        self.resigned_total = 0
 
         # Item 7: Persistent per-game opponent policy-head weight perturbations [G, k_out, d]
         k_out = int(cfg.policy_experts) if int(cfg.policy_experts) > 1 else 1
@@ -1022,6 +1209,14 @@ class CollectorV9:
             else:
                 d_new = torch.zeros(k, dtype=torch.bool)
             self.opp_drop_cpu[glob_idx] = d_new
+
+            # v12: Early resignation no-resign safeguard (20% of games never resign so crit/hax comebacks stay represented)
+            if self.resign_thresh > 0.0:
+                nr_new = torch.rand(k, generator=self._cpu_gen) < self.resign_keep_frac
+                self.no_resign_cpu[glob_idx] = nr_new
+                self.no_resign[glob_idx.to(self.device)] = nr_new.to(self.device)
+                r_rst = torch.stack([2 * glob_idx, 2 * glob_idx + 1], dim=-1).reshape(-1).to(self.device)
+                self.resign_streak[r_rst] = 0
 
             # Item 5: MC random T=3 burst at a random point throughout the game (20% of PPO games, 4..10 turns inclusive)
             if self.mc_rand_frac > 0.0 and self.mc_rand_max >= self.mc_rand_min > 0:
@@ -1265,8 +1460,8 @@ class CollectorV9:
                 cf = fl_c[sl].to(self.device, non_blocking=True)
                 cl = leg_c[sl].to(self.device, non_blocking=True)
                 cl[cl.sum(-1) == 0, 0] = 1
-                # Use calibrated EMA value_head (never pollute 1-ply teacher with noisy randomized-prior MC heads)
-                v_gae, _ = _ema_values_forward(ema_model, ci, cf, cl, amp)
+                # Use calibrated EMA value_head (compiled when available; never pollute 1-ply teacher with noisy MC heads)
+                v_gae, _ = self.ema_val_fn(ema_model, ci, cf, cl, amp)
                 out_v[sl] = v_gae
             return out_v
 
@@ -1350,13 +1545,14 @@ class CollectorV9:
                 if ex_idx.numel() > 0:
                     sel_parts.append(ex_idx)
 
-        # 2) Sampled PPO counterfactual states (~1.5% of PPO decisions)
+        # 2) Sampled PPO counterfactual states (scaled by cf_every so total CF samples/iter stays constant with fewer syncs)
         if self.cf_max_per_lane > 0:
             ppo_elig = base_elig & (~exit_row_l)
             ppo_idx = torch.nonzero(ppo_elig, as_tuple=False).squeeze(1)
             n_el = int(ppo_idx.numel())
             if n_el > 0:
-                m_want = min(self.cf_max_per_lane, max(1, round(n_el * self.cf_frac)))
+                m_cap = self.cf_max_per_lane * self.cf_every
+                m_want = min(m_cap, max(1, round(n_el * self.cf_frac * self.cf_every)))
                 if m_want < n_el:
                     perm = torch.randperm(n_el, generator=self._cpu_gen)[:m_want].to(self.device)
                     ppo_idx = ppo_idx[perm]
@@ -1502,7 +1698,8 @@ class CollectorV9:
 
                 # v9.5 Option 2B: Unified 1-ply QRE backup on Active ExIt searched games + PPO counterfactuals
                 cf_rows = cf_pis = cf_vals = None
-                if (self.cf_max_per_lane > 0 or self.exit_game_frac > 0.0) and ema_model is not None:
+                run_cf_now = (self.exit_game_frac > 0.0) or ((self.cf_max_per_lane > 0) and (t % self.cf_every == 0))
+                if run_cf_now and ema_model is not None:
                     cf_rows, cf_pis, cf_vals = self._run_1ply_cf(
                         env, raw_i, r0, r1, logits, legal_m, train_valid, forced, in_rand_r, ema_model, amp,
                     )
@@ -1547,12 +1744,26 @@ class CollectorV9:
                     env.set_skip_events(want_skip)
                     self._lane_skip[i] = want_skip
 
+                probs_f = torch.softmax(value, -1)
+                resign_host = None
+                if self.resign_thresh > 0.0:
+                    wp_l = probs_f[:, 0] + 0.5 * probs_f[:, 2]
+                    nr_r = self.no_resign[g0:g1].repeat_interleave(2)
+                    can_res = train_valid & (~forced) & (~in_rand_r) & (~nr_r) & (wp_l < self.resign_thresh)
+                    st_l = self.resign_streak[r0:r1]
+                    st_new = torch.where(can_res, st_l + 1, torch.zeros_like(st_l))
+                    self.resign_streak[r0:r1] = st_new
+                    do_res = can_res & (st_new >= 2)
+                    if bool(do_res.any()):
+                        self.resigned_total += int(do_res.sum())
+                        resign_host = do_res.to(torch.uint8).cpu()
+
                 pre_fn = (lambda e=env, m=self.ovo_per_lane, nb=self.eg_rescore: e.rescore_1v1(m, nb)) if self.ovo_per_lane > 0 else None
-                self._workers[i].submit(act_host, resign=None, pre=pre_fn)
+                self._workers[i].submit(act_host, resign=resign_host, pre=pre_fn)
                 pending[i] = True
 
                 opp_cls = oppact_classes(ids, valid, action, self.n_moves, self.n_species)
-                probs = torch.softmax(value, -1).half()
+                probs = probs_f.half()
 
                 b["oppact"][t, r0:r1] = opp_cls.to(torch.int16)
                 b["ids"][t, r0:r1] = ids
@@ -1709,6 +1920,55 @@ def ht_subsample(
     return kept_idx, row_w
 
 
+def q_spread_subsample(
+    q_spread: torch.Tensor,
+    eligible: torch.Tensor,
+    must_keep: torch.Tensor | None,
+    keep_frac: float,
+    floor_frac: float,
+    iteration: int,
+    warmup: int = 15,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """oak-style pre-transition Q-spread row subsampling (unbiased for Policy + V + Q, ZERO IPS weights).
+
+    Ranks states solely by pre-transition decision sensitivity S_1(s_t) = 2 * sum_a pi(a|s_t) |Q(s_t,a) - Q_bar(s_t)|
+    (independent of the sampled action a_t and transition outcome), keeping:
+      - During warmup (iteration <= warmup): `keep_frac` uniformly at random without replacement (+ `must_keep`).
+      - After warmup: top `keep_frac - floor_frac` eligible rows by S_1(s_t) (+ `must_keep`), plus `floor_frac`
+        uniformly at random without replacement from the remainder.
+    Drops unselected rows BEFORE learner forward/backward (giving ~1/keep_frac learner speedup) with unit weights w=1.
+    """
+    n = int(q_spread.numel())
+    dev = q_spread.device
+    if n == 0 or keep_frac <= 0.0 or keep_frac >= 1.0:
+        return torch.arange(n, dtype=torch.long, device=dev), torch.ones(n, dtype=torch.float32, device=dev)
+
+    n_keep = max(1, min(n, round(float(keep_frac) * n)))
+    in_det = torch.zeros(n, dtype=torch.bool, device=dev)
+    if must_keep is not None:
+        in_det |= must_keep.bool()
+
+    if iteration > warmup and float(keep_frac) > float(floor_frac):
+        n_top = max(0, min(n_keep, round(float(keep_frac - floor_frac) * n)))
+        if n_top > 0:
+            score = torch.where(eligible, q_spread.float(), torch.full_like(q_spread, -1.0, dtype=torch.float32))
+            top_idx = torch.topk(score, min(n_top, n), largest=True, sorted=False).indices
+            in_det[top_idx] = True
+
+    det_idx = torch.nonzero(in_det, as_tuple=False).squeeze(1)
+    rem_pool = torch.nonzero(~in_det, as_tuple=False).squeeze(1)
+    n_rem = int(rem_pool.numel())
+    n_rand = max(0, min(n_rem, n_keep - int(det_idx.numel())))
+    if n_rand > 0:
+        perm_rem = torch.randperm(n_rem, generator=generator, device=dev)[:n_rand]
+        rand_idx = rem_pool[perm_rem]
+        kept_idx = torch.cat([det_idx, rand_idx], dim=0)
+    else:
+        kept_idx = det_idx
+    return kept_idx, torch.ones(int(kept_idx.numel()), dtype=torch.float32, device=dev)
+
+
 # --------------------------------------------------------------------------- #
 # Compiled Flat Training Step (Items 1, 3, 5, 6 + Aux Heads)
 # --------------------------------------------------------------------------- #
@@ -1746,53 +2006,108 @@ def flat_ppo_step_v9(
     q_weight: float = 0.0,
     as_magnet_w: float = 0.0,
     row_w=None,
+    opp_pol_weight: float = 0.0,
+    joint_q_weight: float = 0.0,
+    v12_aux_weight: float = 0.0,
+    priv_critic_weight: float = 0.0,
+    pp_usage_tgt=None,
+    pp_margin_tgt=None,
+    pp_ok=None,
+    turn_tgt=None,
+    turn_ok=None,
+    vol_tgt=None,
+    vol_ok=None,
+    teacher_logp=None,
+    teacher_kl_w=None,
 ):
-    """Single compiled flat-batch v9.5/v10/v11 PPO + Expected SARSA + HT-weighted step with zero Dynamo graph breaks."""
+    """Single compiled flat-batch v9.5/v10/v11/v12 PPO + Expected SARSA + HL-Gauss + Joint-Q + v12 Aux step."""
     use_opp = oppact_weight > 0 and hasattr(model, "oppact")
     use_kt = katago_weight > 0 and hasattr(model, "katago_own")
     use_bel = belief_weight > 0 and hasattr(model, "belief_species")
     use_mc = (mc_weight > 0 or cf_weight > 0) and model.has_mc_value()
     use_q = (q_weight > 0.0) and model.has_sarsa_q() and (q_tgt is not None) and (q_ok is not None)
     use_belin = model.cfg.belief_input
-    need_feat = use_opp or use_kt or use_bel or use_mc or use_q
+    use_v12 = bool(
+        model.cfg.side_pool or model.cfg.val_layer > 0 or model.cfg.switch_tokens
+        or model.cfg.opp_pol_head or model.cfg.hl_gauss_bins > 1
+        or model.cfg.joint_q_head or model.cfg.v12_aux_heads
+    )
+    need_feat = use_opp or use_kt or use_bel or use_mc or use_q or use_v12
     rw = torch.ones((ids.shape[0],), dtype=torch.float32, device=ids.device) if row_w is None else row_w.float()
 
     bel_sp = bel_mv = bel_slot = None
     if use_bel or (use_belin and use_bel_mix):
         bel_sp, bel_mv, bel_slot = belief_targets(ids, priv_ids, priv_floats, model.cfg.n_species, model.cfg.n_moves)
 
+    hl_logits = opp_pol_logits = joint_q_mat = v12_aux = priv_v_logits = None
+    opp_logits = bel_sp_logits = bel_mv_logits = mc_logits = q_pred = None
+    kt_out = None
+    mid_belief = None
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
         fl_in = floats.bfloat16() if amp else floats.float()
-        if use_belin:
-            out = model(
+        if use_v12:
+            v12o = model.forward_v12(
                 ids, fl_in, legal_u8,
-                features=need_feat, return_belief=True,
-                belief_true=(bel_sp, bel_mv) if use_bel_mix else None,
+                belief_true=(bel_sp, bel_mv) if (use_belin and use_bel_mix) else None,
                 belief_mix=belief_mix,
             )
-        else:
-            out = model(ids, fl_in, legal_u8, features=need_feat)
-        opp_logits = bel_sp_logits = bel_mv_logits = mc_logits = q_pred = None
-        kt_out = None
-        if need_feat:
-            x = out[2]
+            logits = v12o["logits"].float()
+            value = v12o["value"].float()
+            hl_logits = v12o["hl_logits"]
+            opp_pol_logits = v12o["opp_pol"]
+            joint_q_mat = v12o["joint_q"]
+            v12_aux = v12o["aux"]
+            x_pol = v12o["x_pol"]
+            x_val = v12o["x_val"]
+            v_in = v12o["v_in"]
+            mid_belief = v12o["mid_belief"]
             if use_mc:
-                mc_logits = model.mc_value_from_global(x[:, 0])
-            if use_q:
-                q_pred = model.sarsa_q_taken(x, action)
+                mc_logits = model.mc_value_from_global(v_in)
+            if use_q and v12o["q_all"] is not None:
+                q_pred = v12o["q_all"].gather(-1, action.long().unsqueeze(-1)).squeeze(-1)
             if use_opp:
-                opp_logits = model.oppact(x[:, 0])
+                opp_logits = model.oppact(x_val[:, 0])
             if use_kt:
-                kt_out = katago_step_loss(model, x, {
+                kt_out = katago_step_loss(model, x_val, {
                     "kt_own": kt_own, "kt_own_m": kt_own_m,
                     "kt_opp": kt_opp, "kt_opp_m": kt_opp_m,
                     "kt_margin": kt_margin, "kt_ok": kt_ok,
                 }, row_w=rw)
             if use_bel:
-                bel_sp_logits = model.belief_species(x[:, model.VAL_IDX])
-                bel_mv_logits = model.belief_moves(x[:, model.OPP_SLICE])
+                bel_sp_logits = model.belief_species(x_val[:, model.VAL_IDX])
+                bel_mv_logits = model.belief_moves(x_val[:, model.OPP_SLICE])
+            if priv_critic_weight > 0.0 and model.priv_critic is not None:
+                priv_v_logits = model.priv_value_logits(v_in, priv_ids, priv_floats)
+        else:
+            if use_belin:
+                out = model(
+                    ids, fl_in, legal_u8,
+                    features=need_feat, return_belief=True,
+                    belief_true=(bel_sp, bel_mv) if use_bel_mix else None,
+                    belief_mix=belief_mix,
+                )
+            else:
+                out = model(ids, fl_in, legal_u8, features=need_feat)
+            logits, value = out[0].float(), out[1].float()
+            if need_feat:
+                x = out[2]
+                mid_belief = out[3] if use_belin else None
+                if use_mc:
+                    mc_logits = model.mc_value_from_global(x[:, 0])
+                if use_q:
+                    q_pred = model.sarsa_q_taken(x, action, v_wdl=value)
+                if use_opp:
+                    opp_logits = model.oppact(x[:, 0])
+                if use_kt:
+                    kt_out = katago_step_loss(model, x, {
+                        "kt_own": kt_own, "kt_own_m": kt_own_m,
+                        "kt_opp": kt_opp, "kt_opp_m": kt_opp_m,
+                        "kt_margin": kt_margin, "kt_ok": kt_ok,
+                    }, row_w=rw)
+                if use_bel:
+                    bel_sp_logits = model.belief_species(x[:, model.VAL_IDX])
+                    bel_mv_logits = model.belief_moves(x[:, model.OPP_SLICE])
 
-    logits, value = out[0].float(), out[1].float()
     legal = legal_u8 > 0
     inv_t = (1.0 / temp.float().clamp_min(0.1))[:, None]
 
@@ -1843,8 +2158,15 @@ def flat_ppo_step_v9(
     )
     ent_loss = ent_floor_w * F.relu(ent_floor - h_norm_mean)
 
-    # Main GAE critic CE loss (exact HT weighted mean: sum(raw_w * ce) / (N * bs / M))
-    val_loss = (-(tgt_v.float() * torch.log_softmax(value, -1)).sum(-1) * rw).mean()
+    # Main GAE critic CE loss (HL-Gauss + WDL draw logit when hl_gauss_bins > 1, else 3-way WDL CE)
+    wdl_ce = (-(tgt_v.float() * torch.log_softmax(value, -1)).sum(-1) * rw).mean()
+    if hl_logits is not None:
+        tgt_ev = (tgt_v.float()[:, 0] + 0.5 * tgt_v.float()[:, 2]).clamp(0.0, 1.0)
+        hl_t = hl_gauss_targets(tgt_ev, hl_logits.shape[-1])
+        hl_ce = (-(hl_t * torch.log_softmax(hl_logits.float(), -1)).sum(-1) * rw).mean()
+        val_loss = hl_ce + 0.25 * wdl_ce
+    else:
+        val_loss = wdl_ce
 
     # Item 6: Multistep EMA value consistency loss
     v_probs = torch.softmax(value, -1)
@@ -1907,12 +2229,16 @@ def flat_ppo_step_v9(
         qm = q_ok.float() * rw
         q_loss = (q_bce * qm).sum() / qm.sum().clamp_min(1.0)
 
-    # Optional reference / MMD KL
+    # Optional reference / MMD KL (+ optional decaying teacher KL anchor after half-hearted up-distill)
     kl_r = (p_t1 * (logp_t1 - ref_logp.float())).masked_fill(~legal, 0.0).sum(-1)
     ref_kl_val = (kl_r * sel).sum() / n_pol
+    tkl_term = torch.zeros((), device=ids.device)
+    if teacher_logp is not None and teacher_kl_w is not None:
+        kl_t = (p_t1 * (logp_t1 - teacher_logp.float())).masked_fill(~legal, 0.0).sum(-1)
+        tkl_term = teacher_kl_w * ((kl_t * sel).sum() / n_pol)
 
     loss = (
-        policy_weight * (pol_term + exit_pi_weight * exit_pi_scaled + ent_loss + as_magnet_w * as_mag_loss + ref_kl_weight * ref_kl_val)
+        policy_weight * (pol_term + exit_pi_weight * exit_pi_scaled + ent_loss + as_magnet_w * as_mag_loss + ref_kl_weight * ref_kl_val + tkl_term)
         + value_weight * val_loss
         + q_weight * q_loss
         + cons_weight * cons_loss
@@ -1920,11 +2246,56 @@ def flat_ppo_step_v9(
         + cf_weight * cf_loss
     )
 
+    # v12: Single-pass opp_pol_10 CE, pairwise joint Q(s, i, j) BCE, training-only aux heads, & detached priv_critic
+    if (opp_pol_logits is not None and opp_pol_weight > 0.0) or (joint_q_mat is not None and joint_q_weight > 0.0 and use_q):
+        oslot = opp_action_slot_targets(ids, floats.float(), oppact, model.cfg.n_moves)
+        ook = (oslot >= 0)
+        if opp_pol_logits is not None and opp_pol_weight > 0.0:
+            oce = F.cross_entropy(opp_pol_logits.float(), oslot.clamp_min(0), reduction="none")
+            om = ook.float() * rw
+            loss = loss + opp_pol_weight * ((oce * om).sum() / om.sum().clamp_min(1.0))
+        if joint_q_mat is not None and joint_q_weight > 0.0 and use_q:
+            # Index realized (action_us, oslot_opp) entry from [B, 9, 10]
+            b_ar = torch.arange(ids.shape[0], device=ids.device)
+            jq_pred = joint_q_mat[b_ar, action.long(), oslot.clamp_min(0)].float()
+            jq_bce = F.binary_cross_entropy_with_logits(jq_pred, q_tgt.float(), reduction="none")
+            jqm = (q_ok & ook).float() * rw
+            loss = loss + joint_q_weight * ((jq_bce * jqm).sum() / jqm.sum().clamp_min(1.0))
+
+    if v12_aux is not None and v12_aux_weight > 0.0:
+        aux_l = torch.zeros((), device=ids.device)
+        if pp_usage_tgt is not None and pp_ok is not None:
+            pm = pp_ok.float() * rw
+            pu_pred = v12_aux["pp_usage"]
+            pu_l1 = F.smooth_l1_loss(torch.sigmoid(pu_pred[..., 0]), pp_usage_tgt[..., 0].float(), reduction="none").mean(-1)
+            pu_bce = F.binary_cross_entropy_with_logits(pu_pred[..., 1], pp_usage_tgt[..., 1].float(), reduction="none").mean(-1)
+            aux_l = aux_l + ((pu_l1 + pu_bce) * pm).sum() / pm.sum().clamp_min(1.0)
+        if pp_margin_tgt is not None and pp_ok is not None:
+            pm = pp_ok.float() * rw
+            pm_pred = v12_aux["pp_margin"]
+            pm_l1 = F.smooth_l1_loss(torch.sigmoid(pm_pred[:, 0]), pp_margin_tgt[:, 0].float(), reduction="none")
+            pm_b = F.binary_cross_entropy_with_logits(pm_pred[:, 1:3], pp_margin_tgt[:, 1:3].float(), reduction="none").mean(-1)
+            aux_l = aux_l + ((pm_l1 + pm_b) * pm).sum() / pm.sum().clamp_min(1.0)
+        if turn_tgt is not None and turn_ok is not None:
+            tm = turn_ok.float() * rw
+            tp = v12_aux["turn_outcome"]
+            t_l1 = F.smooth_l1_loss(tp[:, 0], turn_tgt[:, 0].float(), reduction="none") + F.smooth_l1_loss(tp[:, 2], turn_tgt[:, 2].float(), reduction="none")
+            t_ko = F.binary_cross_entropy_with_logits(tp[:, 1], turn_tgt[:, 1].float(), reduction="none")
+            aux_l = aux_l + ((t_l1 + t_ko) * tm).sum() / tm.sum().clamp_min(1.0)
+        if vol_tgt is not None and vol_ok is not None:
+            vm = vol_ok.float() * rw
+            vl = F.smooth_l1_loss(F.softplus(v12_aux["volatility"]), vol_tgt.float(), reduction="none")
+            aux_l = aux_l + (vl * vm).sum() / vm.sum().clamp_min(1.0)
+        loss = loss + v12_aux_weight * aux_l
+
+    if priv_v_logits is not None and priv_critic_weight > 0.0:
+        priv_ce = (-(tgt_v.float() * torch.log_softmax(priv_v_logits.float(), -1)).sum(-1) * rw).mean()
+        loss = loss + priv_critic_weight * priv_ce
+
     opp_val = torch.zeros((), device=ids.device)
     kt_val = torch.zeros((), device=ids.device)
     bel_val = torch.zeros((), device=ids.device)
     if need_feat:
-        mid_belief = out[3] if use_belin else None
         if use_opp and opp_logits is not None:
             none_cls = model.cfg.n_oppact - 1
             lab = oppact.long()
@@ -1973,6 +2344,192 @@ def flat_ppo_step_v9(
     )
 
 
+def _critic_head_params(model: LoxiasModel) -> list[torch.nn.Parameter]:
+    """Collect critic/Q head parameters for decoupled head-only minibatch updates on detached trunk features."""
+    mods = [model.value_head]
+    for nm in ("mc_value_head", "mc_value_heads", "q_move", "q_switch", "jq_u_mv", "jq_u_sw", "jq_v_mv", "jq_v_sw", "jq_opp_a", "priv_mon_enc", "priv_critic"):
+        m = getattr(model, nm, None)
+        if m is not None:
+            mods.append(m)
+    seen, out = set(), []
+    for m in mods:
+        for p in m.parameters():
+            if p.requires_grad and id(p) not in seen:
+                seen.add(id(p))
+                out.append(p)
+    return out
+
+
+def run_decoupled_critic_steps(
+    model: LoxiasModel,
+    critic_opt: torch.optim.Optimizer,
+    critic_params: list[torch.nn.Parameter],
+    f_ids: torch.Tensor,
+    f_fl: torch.Tensor,
+    f_leg: torch.Tensor,
+    f_act: torch.Tensor,
+    f_tgt_v: torch.Tensor,
+    f_q_tgt: torch.Tensor,
+    f_q_ok: torch.Tensor,
+    f_mc_tgt: torch.Tensor,
+    f_mc_w: torch.Tensor,
+    f_opp: torch.Tensor,
+    f_pid: torch.Tensor,
+    f_pfl: torch.Tensor,
+    f_rw: torch.Tensor,
+    *,
+    amp: bool,
+    critic_steps: int,
+    critic_bs: int,
+    grad_clip: float,
+    value_weight: float,
+    q_weight: float,
+    joint_q_weight: float,
+    mc_weight: float,
+    mc_boot_prob: float,
+    priv_critic_weight: float,
+) -> int:
+    """Fast decoupled critic/Q minibatch passes on DETACHED trunk features (0 trunk backprop; ~8x more Q/V updates/iter)."""
+    n = int(f_ids.shape[0])
+    if critic_steps <= 0 or n < 32 or not critic_params:
+        return 0
+    dev = f_ids.device
+    chunk_bs = max(critic_bs, 4096)
+    x_pol_l, v_in_l, opp_act_l, opp_norm_l = [], [], [], []
+    model.eval()
+    with torch.no_grad():
+        for j in range(0, n, chunk_bs):
+            sl = slice(j, min(j + chunk_bs, n))
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+                fl_in = f_fl[sl].bfloat16() if amp else f_fl[sl].float()
+                i_s, x_s, ab_s, meta_s = model._encode_tokens(f_ids[sl], fl_in)
+                xp_s, xv_s, _ = model._run_trunk(i_s, x_s, ab_s, meta_s)
+                vin_s, _, _, _ = model._side_pool(xv_s, meta_s["own_alive_b"], meta_s["opp_alive_rev_b"], meta_s["opp_act_norm"])
+                _, oact_s, _, _ = model._side_pool(xp_s, meta_s["own_alive_b"], meta_s["opp_alive_rev_b"], meta_s["opp_act_norm"])
+            x_pol_l.append(xp_s.detach())
+            v_in_l.append(vin_s.detach())
+            opp_act_l.append(oact_s.detach())
+            opp_norm_l.append(meta_s["opp_act_norm"].detach())
+    x_pol_all = torch.cat(x_pol_l, dim=0)
+    v_in_all = torch.cat(v_in_l, dim=0)
+    opp_act_all = torch.cat(opp_act_l, dim=0)
+    opp_norm_all = torch.cat(opp_norm_l, dim=0)
+    opp_mv_all = f_ids[:, 48:72].long().view(n, 6, 4)
+    oslot_all = opp_action_slot_targets(f_ids, f_fl.float(), f_opp, model.cfg.n_moves) if (model.jq_u_mv is not None and joint_q_weight > 0.0) else None
+
+    model.train()
+    bs = min(critic_bs, n)
+    done = 0
+    for _ in range(critic_steps):
+        perm = torch.randperm(n, device=dev)
+        n_mb = max(1, n // bs)
+        for s in range(n_mb):
+            ix = perm[s * bs:(s + 1) * bs]
+            critic_opt.zero_grad(set_to_none=True)
+            rw = f_rw[ix].float()
+            vin = v_in_all[ix]
+            xp = x_pol_all[ix]
+            tgt_v = f_tgt_v[ix].float()
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+                val_wdl, hl_lg = model.value_from_global(vin)
+            wdl_ce = (-(tgt_v * torch.log_softmax(val_wdl.float(), -1)).sum(-1) * rw).mean()
+            if hl_lg is not None:
+                tgt_ev = (tgt_v[:, 0] + 0.5 * tgt_v[:, 2]).clamp(0.0, 1.0)
+                hl_t = hl_gauss_targets(tgt_ev, hl_lg.shape[-1])
+                v_l = (-(hl_t * torch.log_softmax(hl_lg.float(), -1)).sum(-1) * rw).mean() + 0.25 * wdl_ce
+            else:
+                v_l = wdl_ce
+            loss = value_weight * v_l
+
+            q_all = None
+            if model.has_sarsa_q() and q_weight > 0.0:
+                with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+                    q_all = model.sarsa_q_all(xp, v_wdl=val_wdl.detach())
+                qp = q_all.gather(-1, f_act[ix].long().unsqueeze(-1)).squeeze(-1).float()
+                qm = f_q_ok[ix].float() * rw
+                q_l = (F.binary_cross_entropy_with_logits(qp, f_q_tgt[ix].float(), reduction="none") * qm).sum() / qm.sum().clamp_min(1.0)
+                loss = loss + q_weight * q_l
+
+            if model.jq_u_mv is not None and joint_q_weight > 0.0 and oslot_all is not None:
+                with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+                    jq = model.joint_q_matrix(xp, opp_mv_all[ix], opp_norm_all[ix], opp_act_all[ix], val_wdl.detach(), q_us=q_all)
+                os_mb = oslot_all[ix]
+                b_ar = torch.arange(ix.shape[0], device=dev)
+                jq_p = jq[b_ar, f_act[ix].long(), os_mb.clamp_min(0)].float()
+                jqm = (f_q_ok[ix] & (os_mb >= 0)).float() * rw
+                jq_l = (F.binary_cross_entropy_with_logits(jq_p, f_q_tgt[ix].float(), reduction="none") * jqm).sum() / jqm.sum().clamp_min(1.0)
+                loss = loss + joint_q_weight * jq_l
+
+            if model.has_mc_value() and mc_weight > 0.0:
+                with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+                    mc_lg = model.mc_value_from_global(vin)
+                mc_lp = torch.log_softmax(mc_lg.float(), dim=-1)
+                k_mc = mc_lg.shape[1]
+                bm = (torch.rand((ix.shape[0], k_mc), device=dev) < mc_boot_prob).float() if (k_mc > 1 and mc_boot_prob < 1.0) else torch.ones((ix.shape[0], k_mc), device=dev)
+                mc_ce = -(f_mc_tgt[ix][:, None, :].float() * mc_lp).sum(-1)
+                mw = (f_mc_w[ix].float() * rw)[:, None] * bm
+                loss = loss + mc_weight * ((mc_ce * mw).sum() / mw.sum().clamp_min(1.0))
+
+            if model.priv_critic is not None and priv_critic_weight > 0.0:
+                with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+                    pv_lg = model.priv_value_logits(vin, f_pid[ix], f_pfl[ix])
+                pv_l = (-(tgt_v * torch.log_softmax(pv_lg.float(), -1)).sum(-1) * rw).mean()
+                loss = loss + priv_critic_weight * pv_l
+
+            loss.backward()
+            gn = torch.nn.utils.clip_grad_norm_(critic_params, grad_clip)
+            if bool(torch.isfinite(gn)) and bool(torch.isfinite(loss.detach())):
+                critic_opt.step()
+                done += 1
+    return done
+
+
+def measure_trunk_grad_split(
+    model: LoxiasModel,
+    ids: torch.Tensor,
+    floats: torch.Tensor,
+    legal_u8: torch.Tensor,
+    action: torch.Tensor,
+    adv: torch.Tensor,
+    tgt_v: torch.Tensor,
+    oppact: torch.Tensor,
+    amp: bool,
+) -> tuple[float, float, float]:
+    """Measure ||grad_trunk L_pol||, ||grad_trunk L_val||, ||grad_trunk L_aux|| on a small probe batch."""
+    trunk_p = [p for p in model.blocks.parameters() if p.requires_grad]
+    if not trunk_p:
+        return 0.0, 0.0, 0.0
+    model.train()
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        fl_in = floats.bfloat16() if amp else floats.float()
+        v12o = model.forward_v12(ids, fl_in, legal_u8)
+    legal = legal_u8 > 0
+    lp = torch.log_softmax(v12o["logits"].float().masked_fill(~legal, NEG), -1)
+    l_pol = -(lp.gather(-1, action.long()[:, None]).squeeze(-1) * adv.float()).mean()
+    l_val = -(tgt_v.float() * torch.log_softmax(v12o["value"].float(), -1)).sum(-1).mean()
+    l_aux = torch.zeros((), device=ids.device)
+    if hasattr(model, "oppact"):
+        lab = oppact.long().clamp(0, model.cfg.n_oppact - 1)
+        l_aux = l_aux + F.cross_entropy(model.oppact(v12o["x_val"][:, 0]).float(), lab)
+    if v12o["opp_pol"] is not None:
+        oslot = opp_action_slot_targets(ids, floats.float(), oppact, model.cfg.n_moves)
+        ok = oslot >= 0
+        if bool(ok.any()):
+            l_aux = l_aux + F.cross_entropy(v12o["opp_pol"][ok].float(), oslot[ok])
+
+    def _gn(loss_t: torch.Tensor, retain: bool) -> float:
+        if not loss_t.requires_grad:
+            return 0.0
+        gs = torch.autograd.grad(loss_t, trunk_p, retain_graph=retain, allow_unused=True)
+        sq = sum(float(g.detach().float().pow(2).sum()) for g in gs if g is not None)
+        return math.sqrt(max(sq, 0.0))
+
+    gp = _gn(l_pol, True)
+    gv = _gn(l_val, l_aux.requires_grad)
+    ga = _gn(l_aux, False)
+    return gp, gv, ga
+
+
 # --------------------------------------------------------------------------- #
 # Main Training Loop
 # --------------------------------------------------------------------------- #
@@ -2016,12 +2573,51 @@ def main() -> None:
     ap.add_argument("--policy-experts", type=int, default=0)
     ap.add_argument("--policy-hidden", type=int, default=0)
     ap.add_argument("--policy-lr-mult", type=float, default=1.0)
+    ap.add_argument("--emb-lr-mult", type=float, default=1.0, help="v12: AdamW LR multiplier on embedding/role tables")
     ap.add_argument("--swiglu", action="store_true", help="v10: Pre-RMSNorm + bias-free SwiGLU transformer blocks")
     ap.add_argument("--equivariant-roles", action="store_true", help="v10: exact S_4 x S_5 x S_5 slot permutation equivariance")
     ap.add_argument("--gen1-features", action="store_true", help="v10: zero-ABI Gen 1 PP=0 cliff, 0-PP-masked damage, OHKO/2HKO/50pct, Counter signals")
     ap.add_argument("--qk-policy", action="store_true", help="v10: matchup-query Q.K policy head over [global, own_act, opp_act, field]")
     ap.add_argument("--sarsa-q", action="store_true", help="v10: 9-slot Expected SARSA Q(s,a) head")
     ap.add_argument("--gen1-priors", action="store_true", help="v11: true opp_act_mask fix + static Gen 1 move/stat/speed/crit + RBY OU set-guess priors + dueling Q")
+    # v12 architecture & features
+    ap.add_argument("--manual-attn", action="store_true", help="v12: explicit Q@K^T manual attention (faster than SDPA on small L=19..24 sequences)")
+    ap.add_argument("--v12-features", action="store_true", help="v12: ABI v12 features + log-stats + switch-in 1v1 races + 2-hit safety + Gen 1 mechanics")
+    ap.add_argument("--side-pool", action="store_true", help="v12: multi-granularity 5*d value / 6*d policy side pooling")
+    ap.add_argument("--val-layer", type=int, default=0, help="v12: tap value/MC/aux after layer val_layer; remaining blocks dedicated to policy/Q")
+    ap.add_argument("--switch-tokens", action="store_true", help="v12: 5 dedicated S_5-equivariant switch action tokens")
+    ap.add_argument("--opp-pol-head", action="store_true", help="v12: single-pass 10-slot equivariant opponent policy head")
+    ap.add_argument("--hl-gauss-bins", type=int, default=0, help="v12: HL-Gauss distributional value head bins (e.g. 51; 0=3-way WDL)")
+    ap.add_argument("--joint-q-head", action="store_true", help="v12: pairwise rank-32 dueling bilinear Q(s, i, j) matrix head")
+    ap.add_argument("--v12-aux-heads", action="store_true", help="v12: training-only PP/turn-outcome/volatility/privileged-critic heads")
+    ap.add_argument("--aux-trunk-scale", type=float, default=0.35, help="v12: gradient scale from aux heads into trunk")
+    ap.add_argument("--opp-pol-weight", type=float, default=0.15, help="v12: loss weight on single-pass opp_pol_10 CE")
+    ap.add_argument("--joint-q-weight", type=float, default=0.25, help="v12: loss weight on pairwise joint Q(s,i,j) BCE")
+    ap.add_argument("--v12-aux-weight", type=float, default=0.10, help="v12: loss weight on PP/turn-outcome/volatility aux heads")
+    ap.add_argument("--priv-critic-weight", type=float, default=0.5, help="v12: loss weight on detached privileged critic V_priv(s_full)")
+    ap.add_argument("--use-priv-gae", action="store_true", help="v12: use detached privileged critic baseline for lower-variance GAE advantages")
+    ap.add_argument("--q-td-mix", type=float, default=0.0, help="v12: blend weight of TD(lam) win-prob into Expected SARSA Q targets (e.g. 0.5)")
+    # v12 oak q_spread row subsampling (unbiased, zero IPS weights) + decoupled critic/Q minibatches
+    ap.add_argument("--q-spread-keep", type=float, default=0.0, help="v12 oak q_spread row keep fraction (0=off, e.g. 0.50 -> 2x faster learner)")
+    ap.add_argument("--q-spread-floor", type=float, default=0.12, help="v12 oak q_spread uniform random slice without replacement (e.g. 0.12)")
+    ap.add_argument("--q-spread-warmup", type=int, default=15, help="v12 oak q_spread uniform warmup iterations before top-S1 selection")
+    ap.add_argument("--critic-steps", type=int, default=0, help="v12: extra decoupled critic/Q epochs per iter on detached trunk features (e.g. 2)")
+    ap.add_argument("--critic-bs", type=int, default=2048, help="v12: minibatch size for decoupled critic/Q updates")
+    ap.add_argument("--critic-lr-mult", type=float, default=2.0, help="v12: AdamW LR multiplier for decoupled critic/Q head optimizer")
+    # v12 RL stability, curriculum, & speedups
+    ap.add_argument("--gamma", type=float, default=1.0, help="v12: discount factor (e.g. 0.9998 discourages stall loops)")
+    ap.add_argument("--timeout-loss", action="store_true", help="v12: treat training turn-cap stall draws (>1 mon alive) as -1 loss for both sides")
+    ap.add_argument("--adv-winsor", type=float, default=0.0, help="v12: post-normalization advantage Winsorization clip (0=off, e.g. 3.0)")
+    ap.add_argument("--hof-size", type=int, default=0, help="v12: Hall-of-Fame protected hardest snapshots in league pool (e.g. 12)")
+    ap.add_argument("--cf-every", type=int, default=1, help="v12: run batched 1-ply CF every N turns (e.g. 4 cuts lane sync stalls 4x)")
+    ap.add_argument("--resign-thresh", type=float, default=0.0, help="v12: early resignation win-prob threshold after 2 turns (0=off, e.g. 0.03)")
+    ap.add_argument("--resign-keep-frac", type=float, default=0.20, help="v12: fraction of games immune to early resignation (crit/hax safeguard)")
+    ap.add_argument("--random-lead-frac", type=float, default=0.0, help="v12: fraction of training games shuffling lead Pokemon (e.g. 0.15)")
+    ap.add_argument("--turn-offset-frac", type=float, default=0.0, help="v12: fraction of training games applying visual late-turn offset (e.g. 0.10)")
+    ap.add_argument("--teacher-ckpt", default="", help="v12: optional frozen teacher checkpoint for decaying KL anchor after half-hearted distill")
+    ap.add_argument("--teacher-kl", type=float, default=0.0, help="v12: initial KL(pi || pi_teacher) anchor weight (e.g. 0.02)")
+    ap.add_argument("--teacher-kl-iters", type=int, default=200, help="v12: linear decay horizon for teacher KL anchor")
+    ap.add_argument("--log-grad-split-every", type=int, default=0, help="v12: log ||g_pol||/||g_val||/||g_aux|| trunk grad split every N iters")
     ap.add_argument("--ht-top-frac", type=float, default=0.0, help="v11: Horvitz-Thompson deterministic top-|adv| fraction (0=off, e.g. 0.35)")
     ap.add_argument("--ht-low-frac", type=float, default=0.25, help="v11: Horvitz-Thompson random sample fraction of remaining rows (e.g. 0.25)")
     ap.add_argument("--forced-skip", action="store_true", help="v11: bit-exact skip of invalid & forced-single-action rows in actor inference")
@@ -2193,6 +2789,15 @@ def main() -> None:
             "mc_prior_scale": float(args.mc_prior_scale),
             "sarsa_q_head": init_ck["cfg"].get("sarsa_q_head", False) or bool(args.sarsa_q),
             "gen1_priors": init_ck["cfg"].get("gen1_priors", False) or bool(args.gen1_priors),
+            "manual_attn": init_ck["cfg"].get("manual_attn", False) or bool(args.manual_attn),
+            "v12_features": init_ck["cfg"].get("v12_features", False) or bool(args.v12_features),
+            "side_pool": init_ck["cfg"].get("side_pool", False) or bool(args.side_pool),
+            "val_layer": int(init_ck["cfg"].get("val_layer", 0)) or int(args.val_layer),
+            "switch_tokens": init_ck["cfg"].get("switch_tokens", False) or bool(args.switch_tokens),
+            "opp_pol_head": init_ck["cfg"].get("opp_pol_head", False) or bool(args.opp_pol_head),
+            "hl_gauss_bins": int(init_ck["cfg"].get("hl_gauss_bins", 0)) or int(args.hl_gauss_bins),
+            "joint_q_head": init_ck["cfg"].get("joint_q_head", False) or bool(args.joint_q_head),
+            "v12_aux_heads": init_ck["cfg"].get("v12_aux_heads", False) or bool(args.v12_aux_heads),
         })
     else:
         use_belin = not args.no_belief_input
@@ -2218,10 +2823,20 @@ def main() -> None:
             qk_policy=bool(args.qk_policy),
             sarsa_q_head=bool(args.sarsa_q),
             gen1_priors=bool(args.gen1_priors),
+            manual_attn=bool(args.manual_attn),
+            v12_features=bool(args.v12_features),
+            side_pool=bool(args.side_pool),
+            val_layer=int(args.val_layer),
+            switch_tokens=bool(args.switch_tokens),
+            opp_pol_head=bool(args.opp_pol_head),
+            hl_gauss_bins=int(args.hl_gauss_bins),
+            joint_q_head=bool(args.joint_q_head),
+            v12_aux_heads=bool(args.v12_aux_heads),
         )
 
     model = LoxiasModel(cfg).to(device)
     model.value_trunk_scale = args.value_trunk_scale
+    model.aux_trunk_scale = args.aux_trunk_scale
     if init_ck is not None:
         init_sd = init_ck.get("ema") or init_ck["model"]
         src_exp = int(init_ck["cfg"].get("policy_experts", 0))
@@ -2232,11 +2847,12 @@ def main() -> None:
         missing, unexpected = model.load_state_dict(init_sd, strict=False)
         if cfg.policy_hidden > 0 and src_phid == 0:
             zero_init_policy_mlp_residual(model)
-        # Warm-start mc_value_head(s) from value_head (+ diversity noise when upgrading or newly adding randomized priors)
+        # Warm-start mc_value_head(s) from value_head ONLY when shapes match (not when value_head is HL-Gauss!)
         newly_added_priors = (cfg.mc_prior_scale > 0.0) and (src_prior <= 0.0)
-        if model.mc_value_head is not None and any(k.startswith("mc_value_head.") for k in missing):
+        can_copy_vh = (cfg.hl_gauss_bins <= 1)
+        if can_copy_vh and model.mc_value_head is not None and any(k.startswith("mc_value_head.") for k in missing):
             model.mc_value_head.load_state_dict(model.value_head.state_dict())
-        elif model.mc_value_heads is not None and (any(k.startswith("mc_value_heads.") for k in missing) or newly_added_priors):
+        elif can_copy_vh and model.mc_value_heads is not None and (any(k.startswith("mc_value_heads.") for k in missing) or newly_added_priors):
             vh_sd = model.value_head.state_dict()
             div_gen = torch.Generator(device="cpu").manual_seed(args.seed + 777)
             noise_mult = 0.15 if cfg.mc_prior_scale > 0.0 else 0.05
@@ -2265,7 +2881,7 @@ def main() -> None:
         opt = MuonAdamW(split_muon_param_groups(
             model, lr=1e-4, weight_decay=args.weight_decay,
             muon_lr_ratio=args.muon_lr_ratio, muon_momentum=args.muon_momentum,
-            policy_lr_mult=args.policy_lr_mult,
+            policy_lr_mult=args.policy_lr_mult, emb_lr_mult=args.emb_lr_mult,
         ))
         opt_params = [p for g in opt.param_groups for p in g["params"]]
     else:
@@ -2276,6 +2892,12 @@ def main() -> None:
             {"params": nodecay_p, "weight_decay": 0.0},
         ], lr=1e-4, fused=fused)
         opt_params = decay_p + nodecay_p
+    critic_params = _critic_head_params(model) if args.critic_steps > 0 else []
+    critic_opt = torch.optim.AdamW(critic_params, lr=1e-4, weight_decay=args.weight_decay) if critic_params else None
+    teacher_anchor = None
+    if args.teacher_ckpt and args.teacher_kl > 0.0:
+        teacher_anchor = evalmod.load_selfplay(os.path.expanduser(args.teacher_ckpt), device).eval().requires_grad_(False)
+        log(out, f"loaded decaying teacher KL anchor {args.teacher_ckpt} (w={args.teacher_kl:g} -> 0 over {args.teacher_kl_iters} iters)")
     found_inf = torch.zeros((), device=device)
     if fused:
         opt.found_inf = found_inf
@@ -2308,6 +2930,7 @@ def main() -> None:
     act_pol_noisy_fn = _act_policy_noisy
     ref_logp_fn = _ref_logp_forward
     ema_val_fn = _ema_values_forward
+    ema_val_cf_fn = _ema_values_forward
     if use_compile:
         try:
             torch._dynamo.config.recompile_limit = 64
@@ -2320,6 +2943,7 @@ def main() -> None:
             act_pol_noisy_fn = torch.compile(_act_policy_noisy, dynamic=act_dyn)
             ref_logp_fn = torch.compile(_ref_logp_forward, dynamic=False)
             ema_val_fn = torch.compile(_ema_values_forward, dynamic=False)
+            ema_val_cf_fn = torch.compile(_ema_values_forward, dynamic=True)
         except Exception as e:  # noqa: BLE001
             log(out, f"torch.compile unavailable ({type(e).__name__}): eager")
 
@@ -2328,6 +2952,12 @@ def main() -> None:
         lanes=args.lanes, shares=team_shares, max_turns=args.max_turns,
         scenario_frac=args.scenario_frac,
     )
+    if args.random_lead_frac > 0.0:
+        for e in envs:
+            e.set_random_lead_frac(args.random_lead_frac)
+    if args.turn_offset_frac > 0.0:
+        for e in envs:
+            e.set_turn_offset_frac(args.turn_offset_frac)
     pool_sz = envs[0].pool_sizes_multi()
     team_exp3 = None
     if args.team_exp3:
@@ -2344,7 +2974,8 @@ def main() -> None:
     collector = CollectorV9(
         envs, device, args.turns, cfg,
         act_fn=act_fn, act_q_fn=act_q_fn, act_pol_fn=act_pol_fn, act_pol_noisy_fn=act_pol_noisy_fn,
-        collect_priv=(cfg.belief_heads or cfg.belief_input),
+        ema_val_fn=ema_val_cf_fn,
+        collect_priv=(cfg.belief_heads or cfg.belief_input or cfg.v12_aux_heads),
         track_teams=(team_exp3 is not None),
         unif_frac=args.unif_frac, pfsp_frac=args.pfsp_frac,
         temp_min=args.temp_min, temp_max=args.temp_max,
@@ -2354,12 +2985,13 @@ def main() -> None:
         mc_rand_min=args.mc_rand_min,
         mc_rand_max=args.mc_rand_max, mc_rand_temp=args.mc_rand_temp,
         opp_param_noise=args.opp_param_noise,
-        cf_frac=args.cf_frac, cf_max_per_step=args.cf_max_per_step, cf_k=args.cf_k,
+        cf_frac=args.cf_frac, cf_max_per_step=args.cf_max_per_step, cf_k=args.cf_k, cf_every=args.cf_every,
         exit_game_frac=args.exit_game_frac, exit_worlds=args.exit_worlds,
         exit_skip_prior=args.exit_skip_prior, exit_act_temp=args.exit_act_temp,
         exit_qre_alpha=args.exit_qre_alpha, exit_value_scale=args.exit_value_scale,
         eg_rescore=args.eg_rescore, ovo_per_step=args.ovo_per_step,
         forced_skip=bool(args.forced_skip),
+        resign_thresh=args.resign_thresh, resign_keep_frac=args.resign_keep_frac,
         n_bufs=2 if args.async_collect else 1,
         seed=args.seed,
     )
@@ -2370,7 +3002,7 @@ def main() -> None:
     pool_iters_left = 0
     has_recurrent_pool = False
     if args.unif_frac > 0 or args.pfsp_frac > 0:
-        pool = LeagueOpponentPool(out, max_size=args.pool_size, seed=args.seed)
+        pool = LeagueOpponentPool(out, max_size=args.pool_size, seed=args.seed, hof_size=args.hof_size)
         if ck is not None and "pool" in ck:
             pool.load_state_dict(ck["pool"])
         if not pool.entries:
@@ -2448,8 +3080,10 @@ def main() -> None:
         val_head_ids |= {id(p) for p in model.q_move.parameters()}
     if model.q_switch is not None:
         val_head_ids |= {id(p) for p in model.q_switch.parameters()}
-    for nm in ("oppact", "katago_own", "katago_opp", "katago_margin", "belief_species", "belief_moves"):
-        if hasattr(model, nm):
+    for nm in ("oppact", "katago_own", "katago_opp", "katago_margin", "belief_species", "belief_moves",
+               "jq_u_mv", "jq_u_sw", "jq_v_mv", "jq_v_sw", "jq_opp_a",
+               "pp_usage_head", "pp_margin_head", "turn_outcome_head", "volatility_head", "priv_mon_enc", "priv_critic"):
+        if hasattr(model, nm) and getattr(model, nm) is not None:
             val_head_ids |= {id(p) for p in getattr(model, nm).parameters()}
 
     gen = torch.Generator(device=device).manual_seed(args.seed)
@@ -2636,8 +3270,39 @@ def main() -> None:
                 pending_fut = _launch_collect(next_slot)
                 next_slot = (next_slot + 1) % collector.n_bufs
 
-            # GAE advantages & value targets (gamma = 1, cleanly truncated at mid-game T=3 random bursts)
-            adv_v, tgt_v = targets_v9(b, boot, args.lambda_adv, args.lambda_value, probs_key="probs")
+            # GAE advantages & value targets (optional gamma=0.9998 + timeout-as-loss + detached privileged critic baseline)
+            probs_key_gae = "probs"
+            if args.use_priv_gae and model.priv_critic is not None and collector.collect_priv and it > max(5, args.value_warmup):
+                # Compute detached privileged baseline probabilities for lower-variance GAE advantages
+                with torch.no_grad():
+                    T_p, R_p = b["valid"].shape
+                    p_probs = b["probs"].float().clone()
+                    p_mask = b["valid"] & (~b["in_mc_rand"])
+                    p_idx = torch.nonzero(p_mask.reshape(-1), as_tuple=False).squeeze(1)
+                    if p_idx.numel() > 0:
+                        f_i_p = b["ids"].reshape(-1, b["ids"].shape[-1])
+                        f_f_p = b["floats"].reshape(-1, b["floats"].shape[-1])
+                        f_pi_p = b["priv_ids"].reshape(-1, b["priv_ids"].shape[-1])
+                        f_pf_p = b["priv_floats"].reshape(-1, b["priv_floats"].shape[-1])
+                        p_flat = p_probs.reshape(-1, 3)
+                        pbs = max(args.batch_size, 4096)
+                        ema.eval()
+                        for j in range(0, int(p_idx.numel()), pbs):
+                            ix_p = p_idx[j:j + pbs]
+                            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                                fl_p = f_f_p[ix_p].bfloat16() if amp else f_f_p[ix_p].float()
+                                i_p, x_p, ab_p, m_p = ema._encode_tokens(f_i_p[ix_p], fl_p)
+                                _, xv_p, _ = ema._run_trunk(i_p, x_p, ab_p, m_p, cls_only_last=True)
+                                vin_p = xv_p if xv_p.ndim == 2 else ema._side_pool(xv_p, m_p["own_alive_b"], m_p["opp_alive_rev_b"], m_p["opp_act_norm"])[0]
+                                pv_lg = ema.priv_value_logits(vin_p, f_pi_p[ix_p], f_pf_p[ix_p])
+                            p_flat[ix_p] = torch.softmax(pv_lg.float(), dim=-1)
+                    b["priv_probs"] = p_probs.half()
+                    boot["priv_probs"] = boot["probs"]
+                    probs_key_gae = "priv_probs"
+            adv_v, tgt_v = targets_v9(
+                b, boot, args.lambda_adv, args.lambda_value,
+                probs_key=probs_key_gae, gamma=args.gamma, timeout_loss=bool(args.timeout_loss),
+            )
             eg_mask = b["eg_ok"] & b["valid"] & (~b["in_mc_rand"])
             eg_count = int(eg_mask.sum())
             if eg_count > 0:
@@ -2651,7 +3316,7 @@ def main() -> None:
             T_len, R_tot = b["valid"].shape
             v_ema = torch.zeros(T_len, R_tot, dtype=torch.float32, device=device)
             ema.eval()
-            ema_bs = max(args.batch_size, 4096)
+            ema_bs = max(args.batch_size, 8192 if device.type == "cuda" else 4096)
 
             def _run_ema_padded(ids_in: torch.Tensor, fl_in: torch.Tensor, leg_in: torch.Tensor):
                 n_in = ids_in.shape[0]
@@ -2694,12 +3359,13 @@ def main() -> None:
             )
             # Item 6: Multistep EMA consistency targets (k in {1, 2, 4}, terminal when reached)
             cons_tgt, cons_ok = compute_consistency_targets(v_ema, v_ema_boot, b, boot, generator=cons_gen, ks=cons_ks)
-            # v10: 1-step Expected SARSA targets Q_tgt in [0, 1]
+            # v10/v12: Expected SARSA targets Q_tgt in [0, 1] (optionally mixed with TD(lam) win-prob in v12)
             if cfg.sarsa_q_head:
-                q_tgt, q_ok = compute_sarsa_targets(b, boot)
+                q_tgt, q_ok = compute_sarsa_targets(b, boot, tgt_v=tgt_v, td_mix=args.q_td_mix)
             else:
                 q_tgt = torch.zeros_like(cons_tgt)
                 q_ok = torch.zeros_like(cons_ok)
+            v12_aux_tgt = compute_v12_aux_targets(b, boot) if cfg.v12_aux_heads else None
             t_ema = time.time() - t_ema0
 
             # Exclude T=3 random prefix turns from PPO/value training; exclude Active ExIt searched games from PPO surrogate
@@ -2709,6 +3375,8 @@ def main() -> None:
                 adv_v, eligible, args.adv_cap_quantile, args.filter_quantile, args.filter_min,
                 "rms", adv_norm=args.adv_norm, adv_z_clip=args.adv_z_clip, adv_target_rms=args.adv_target_rms,
             )
+            if args.adv_winsor > 0.0:
+                adv = adv.clamp(-float(args.adv_winsor), float(args.adv_winsor))
             q_corr = 0.0
             q_sp_mean = 0.0
             if cfg.sarsa_q_head and bool(eligible.any()):
@@ -2721,8 +3389,8 @@ def main() -> None:
                     av_c = av_el - av_el.mean()
                     denom = (qa_c.norm() * av_c.norm()).clamp_min(1e-8)
                     q_corr = float((qa_c * av_c).sum() / denom)
-                # v10: Unbiased pre-transition Q-spread filtering S_1(s_t) + uniform random floor
-                if args.q_filter_keep > 0.0 and args.q_filter_keep < 1.0 and it > args.q_filter_warmup:
+                # v10: legacy PPO-mask Q-spread filtering (used only if oak row subsampling --q-spread-keep is off)
+                if args.q_spread_keep <= 0.0 and args.q_filter_keep > 0.0 and args.q_filter_keep < 1.0 and it > args.q_filter_warmup:
                     thr = torch.quantile(qs_el, 1.0 - float(args.q_filter_keep))
                     u_fl = torch.rand(keep.shape, generator=gen, device=device) < float(args.q_filter_floor)
                     keep = keep & ((b["q_spread"].float() >= thr) | u_fl)
@@ -2737,9 +3405,23 @@ def main() -> None:
             if n_dec == 0:
                 continue
 
-            # v11: Optional unbiased 1/p Horvitz-Thompson advantage subsampling (35% top |adv| + 25% random rest)
-            # Advantages are ALREADY normalized once over full rollout above (never per-microbatch!)
-            if args.ht_top_frac > 0.0:
+            # v12: oak-style pre-transition Q-spread row subsampling (unbiased for Policy+V+Q, zero IPS weights, 2x faster learner!)
+            # OR v11 Horvitz-Thompson stratified |adv| subsampling when --ht-top-frac > 0
+            if args.q_spread_keep > 0.0 and cfg.sarsa_q_head:
+                qsp_all = b["q_spread"].reshape(-1).index_select(0, v_idx).float()
+                elig_all = eligible.reshape(-1).index_select(0, v_idx)
+                must_all = (b["cf_ok"] | b["exit_pi_ok"]).reshape(-1).index_select(0, v_idx)
+                qs_loc, qs_rw = q_spread_subsample(
+                    qsp_all, elig_all, must_all,
+                    keep_frac=args.q_spread_keep, floor_frac=args.q_spread_floor,
+                    iteration=it, warmup=args.q_spread_warmup, generator=ht_gen,
+                )
+                v_idx = v_idx.index_select(0, qs_loc)
+                n_train = int(v_idx.numel())
+                perm0 = torch.randperm(n_train, device=device)
+                v_idx = v_idx.index_select(0, perm0)
+                f_rw = qs_rw.index_select(0, perm0)
+            elif args.ht_top_frac > 0.0:
                 adv_abs_all = adv.reshape(-1).index_select(0, v_idx).abs()
                 elig_all = eligible.reshape(-1).index_select(0, v_idx)
                 must_all = (b["cf_ok"] | b["exit_pi_ok"]).reshape(-1).index_select(0, v_idx)
@@ -2801,6 +3483,16 @@ def main() -> None:
             else:
                 z = torch.zeros(n_train, device=device)
                 f_ko = f_kom = f_kp = f_kpm = f_km = f_kok = z
+            if v12_aux_tgt is not None:
+                f_pp_u = _sel(v12_aux_tgt["pp_usage"])
+                f_pp_m = _sel(v12_aux_tgt["pp_margin"])
+                f_pp_ok = _sel(v12_aux_tgt["pp_ok"])
+                f_turn = _sel(v12_aux_tgt["turn_outcome"])
+                f_turn_ok = _sel(v12_aux_tgt["turn_ok"])
+                f_vol = _sel(v12_aux_tgt["volatility"])
+                f_vol_ok = _sel(v12_aux_tgt["vol_ok"])
+            else:
+                f_pp_u = f_pp_m = f_pp_ok = f_turn = f_turn_ok = f_vol = f_vol_ok = None
 
             bs = min(args.batch_size, n_train)
             n_micro = n_train // bs
@@ -2820,6 +3512,9 @@ def main() -> None:
             lr_mult_used = state["lr_mult"]
             lr *= lr_mult_used * args.lr_scale
             set_optimizer_lr(opt, lr)
+            if critic_opt is not None:
+                for pg in critic_opt.param_groups:
+                    pg["lr"] = lr * float(args.critic_lr_mult)
 
             t1 = time.time()
             model.train()
@@ -2827,6 +3522,10 @@ def main() -> None:
             t_pol_w = torch.tensor(0.0 if warm else 1.0, dtype=torch.float32, device=device)
             t_ref_kl = torch.tensor(args.mmd_kl if (mmd_model is not None and not warm) else 0.0, dtype=torch.float32, device=device)
             t_bel_mix = torch.tensor(0.0, dtype=torch.float32, device=device)
+            tkl_cur = 0.0
+            if teacher_anchor is not None and args.teacher_kl > 0.0 and args.teacher_kl_iters > 0 and it <= args.teacher_kl_iters and not warm:
+                tkl_cur = float(args.teacher_kl) * max(0.0, 1.0 - float(it - 1) / float(args.teacher_kl_iters))
+            t_tkl_w = torch.tensor(tkl_cur, dtype=torch.float32, device=device) if tkl_cur > 0.0 else None
             keys = ("loss", "vce", "qce", "mc", "mc_std", "cons", "cf", "expi", "entl", "clip", "kl", "ent", "hnorm", "ref_kl", "opp", "kt", "bel", "skipped")
             sums = {k: zero for k in keys}
             ran_steps = 0
@@ -2857,6 +3556,11 @@ def main() -> None:
                                 ref_lp = ref_logp_fn(mmd_model, mb_ids, mb_fl, mb_leg, amp)
                         else:
                             ref_lp = mb_lp.float()
+                        if t_tkl_w is not None and teacher_anchor is not None:
+                            with torch.no_grad():
+                                t_lp = _ref_logp_forward(teacher_anchor, mb_ids, mb_fl, mb_leg, amp)
+                        else:
+                            t_lp = None
                         (
                             loss_p, vce_p, mc_p, mcs_p, cons_p, cf_p, expi_p, entl_p, clp_p, kl_p,
                             ent_p, hn_p, ref_p, opp_p, kt_p, bel_p, qce_p,
@@ -2877,6 +3581,18 @@ def main() -> None:
                             t_ref_kl, t_bel_mix, False,
                             f_q_tgt[ix], f_q_ok[ix], args.q_weight if cfg.sarsa_q_head else 0.0, args.attack_switch_magnet,
                             f_rw[ix],
+                            args.opp_pol_weight if cfg.opp_pol_head else 0.0,
+                            args.joint_q_weight if cfg.joint_q_head else 0.0,
+                            args.v12_aux_weight if cfg.v12_aux_heads else 0.0,
+                            args.priv_critic_weight if cfg.v12_aux_heads else 0.0,
+                            f_pp_u[ix] if f_pp_u is not None else None,
+                            f_pp_m[ix] if f_pp_m is not None else None,
+                            f_pp_ok[ix] if f_pp_ok is not None else None,
+                            f_turn[ix] if f_turn is not None else None,
+                            f_turn_ok[ix] if f_turn_ok is not None else None,
+                            f_vol[ix] if f_vol is not None else None,
+                            f_vol_ok[ix] if f_vol_ok is not None else None,
+                            t_lp, t_tkl_w,
                         )
                         (loss_p / parts).backward()
                         step_loss = step_loss + loss_p.detach() / parts
@@ -2934,7 +3650,23 @@ def main() -> None:
                 if early_stopped:
                     break
 
-            # Post-update KL at behavior temperature for adaptive lr_mult
+            # v12: Fast decoupled critic/Q minibatch passes on detached trunk features (0 trunk backprop!)
+            c_steps_done = 0
+            if critic_opt is not None and args.critic_steps > 0:
+                c_steps_done = run_decoupled_critic_steps(
+                    model, critic_opt, critic_params,
+                    f_ids, f_fl, f_leg, f_act, f_tgt_v, f_q_tgt, f_q_ok, f_mc_tgt, f_mc_w, f_opp, f_pid, f_pfl, f_rw,
+                    amp=amp, critic_steps=args.critic_steps, critic_bs=args.critic_bs, grad_clip=args.grad_clip,
+                    value_weight=args.value_weight, q_weight=args.q_weight if cfg.sarsa_q_head else 0.0,
+                    joint_q_weight=args.joint_q_weight if cfg.joint_q_head else 0.0,
+                    mc_weight=args.mc_weight, mc_boot_prob=args.mc_boot_prob,
+                    priv_critic_weight=args.priv_critic_weight if cfg.v12_aux_heads else 0.0,
+                )
+                if c_steps_done > 0:
+                    with torch.no_grad():
+                        torch._foreach_lerp_(e_params, m_params, 1.0 - args.ema)
+
+            # Post-update KL at behavior temperature for adaptive lr_mult + max(pi)>0.99 overconfidence probe
             with torch.no_grad():
                 ns = min(bs, used)
                 si = slice(0, ns)
@@ -2948,6 +3680,17 @@ def main() -> None:
                 p_a = lp_a.exp().masked_fill(~leg_s, 0.0)
                 nf_s = ((~f_frc[si]) & (~f_is_exit[si])).float()
                 kl_iter = float(((p_a * (lp_a - f_lp[si].float())).masked_fill(~leg_s, 0.0).sum(-1) * nf_s).sum() / nf_s.sum().clamp_min(1.0))
+                p_t1_s = torch.softmax(lg_s.float().masked_fill(~leg_s, NEG), -1)
+                nf_m_s = (~f_frc[si]) & (leg_s.sum(-1) > 1)
+                p99_frac = float(((p_t1_s.max(-1).values > 0.99) & nf_m_s).float().sum() / nf_m_s.float().sum().clamp_min(1.0))
+
+            gs_note = ""
+            if args.log_grad_split_every > 0 and it % args.log_grad_split_every == 0 and not warm:
+                ns_g = min(512, used)
+                gp_n, gv_n, ga_n = measure_trunk_grad_split(
+                    model, f_ids[:ns_g], f_fl[:ns_g], f_leg[:ns_g], f_act[:ns_g], f_adv[:ns_g], f_tgt_v[:ns_g], f_opp[:ns_g], amp,
+                )
+                gs_note = f" | g_trunk(p={gp_n:.2f},v={gv_n:.2f},a={ga_n:.2f})"
 
             t_tr = time.time() - t1
             sums = {k: float(v_) for k, v_ in sums.items()}
@@ -2982,21 +3725,23 @@ def main() -> None:
             league_note = f" | lg(n={len(pool)} U={_lbl(u_used)} P={_lbl(p_used)})" if pool is not None else ""
             q_note = f" qce {sums['qce'] / steps:.4f}(r={q_corr:+.2f},sp={q_sp_mean:.3f})" if cfg.sarsa_q_head else ""
             exp3_note = f" | exp3(Neff={team_exp3.effective_n():,.0f},g={team_exp3.gamma:.2f})" if team_exp3 is not None else ""
-            ht_note = f", ht {n_train:,}/{n_dec:,}" if args.ht_top_frac > 0 else ""
+            ht_note = f", qsp {n_train:,}/{n_dec:,}" if (args.q_spread_keep > 0.0 and cfg.sarsa_q_head) else (f", ht {n_train:,}/{n_dec:,}" if args.ht_top_frac > 0 else "")
             wait_note = f" wait {t_wait:.1f}s" if args.async_collect else ""
             cd_tag = "[CD]" if in_cooldown else ""
             mult_note = f"x{lr_mult_used:.2f}" if abs(state["lr_mult"] - lr_mult_used) < 1e-6 else f"x{lr_mult_used:.2f}->{state['lr_mult']:.2f}"
             gpu_note = gpu.report([(t0, t0 + t_wait, "act"), (t1, t1 + t_tr, "tr")])
             mmd_note = f" mmd {sums['ref_kl'] / steps:.4f}" if args.mmd_kl > 0 else ""
+            cs_note = f"+{c_steps_done}c" if c_steps_done > 0 else ""
+            res_note = f" res={collector.resigned_total}" if args.resign_thresh > 0.0 else ""
             log(out, f"iter {it}{cd_tag} dec {n_dec:,} (kept {int(f_keep.sum()):,}{ht_note}, ex {ex_dec_cnt:,}/sr {cf_cnt:,}, mc_post {mc_post_cnt:,}, x{adv_scale:.3f}) "
-                     f"games {games_it:,} ({gps:,.0f} g/s, {dps:,.0f} dec/s) | "
+                     f"games {games_it:,} ({gps:,.0f} g/s, {dps:,.0f} dec/s{res_note}) | "
                      f"vce {sums['vce'] / steps:.4f}{q_note} mc {sums['mc'] / steps:.4f}({100*mc_exact_frac:.0f}%ex,sd={sums['mc_std'] / steps:.3f}) "
                      f"cons {sums['cons'] / steps:.4f}({100*cons_cov:.0f}%) cf {sums['cf'] / steps:.4f} expi {sums['expi'] / steps:.4f} | "
-                     f"H {sums['ent'] / steps:.3f} Hn {sums['hnorm'] / steps:.3f} LH {sums['entl'] / steps:.4f} "
+                     f"H {sums['ent'] / steps:.3f} Hn {sums['hnorm'] / steps:.3f} p99 {100*p99_frac:.1f}% LH {sums['entl'] / steps:.4f} "
                      f"clip {sums['clip'] / steps:.3f} KL {kl_step:.4f}/{kl_iter:.4f}{mmd_note} | "
                      f"opp {sums['opp'] / steps:.4f} kt {sums['kt'] / steps:.4f} bel {sums['bel'] / steps:.4f} | "
-                     f"lr {lr:.2e}({mult_note}) steps {steps}{'!' if early_stopped else ''} | "
-                     f"act {t_act:.1f}s{wait_note} ema {t_ema:.1f}s tr {t_tr:.1f}s mem {mem:.1f}GiB{gpu_note}{league_note}{exp3_note}")
+                     f"lr {lr:.2e}({mult_note}) steps {steps}{cs_note}{'!' if early_stopped else ''} | "
+                     f"act {t_act:.1f}s{wait_note} ema {t_ema:.1f}s tr {t_tr:.1f}s mem {mem:.1f}GiB{gpu_note}{gs_note}{league_note}{exp3_note}")
 
             save_now = (args.save_every > 0 and it % args.save_every == 0)
             if in_cooldown and args.cooldown_save_every > 0 and ((it - args.cooldown_from + 1) % args.cooldown_save_every == 0 or it == cd_end_it):
