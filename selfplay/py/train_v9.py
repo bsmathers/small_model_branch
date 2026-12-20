@@ -2290,6 +2290,8 @@ def main() -> None:
         for d_, m_ in ema_extra.items():
             if str(d_) in ck.get("ema_extra", {}):
                 m_.load_state_dict(ck["ema_extra"][str(d_)], strict=False)
+            else:
+                m_.load_state_dict(ema.state_dict())
         opt_loaded = load_optimizer(opt, ck["opt"], opt_params)
         state = ck["state"]
         for k_, v_ in (("games", 0), ("ema_extra_steps", 0), ("eg_rescored_total", 0)):
@@ -2463,12 +2465,13 @@ def main() -> None:
     ht_tag = f" ht={args.ht_top_frac:g}/{args.ht_low_frac:g}" if args.ht_top_frac > 0 else ""
     sys_tag = f"{ht_tag}{' fskip' if args.forced_skip else ''}{' async' if args.async_collect else ''}"
     as_tag = f" as_mag={args.attack_switch_magnet:g}" if args.attack_switch_magnet > 0 else ""
+    mmd_tag = f" mmd={args.mmd_kl:g}@{args.mmd_ema:g}" if args.mmd_kl > 0 else ""
     exp3_tag = f" exp3(g={args.team_exp3_gamma:g}->{args.team_exp3_floor:g})" if team_exp3 is not None else ""
     log(out, f"train_v9: LoxiasModel {count_parameters(model):,} params (d={cfg.d} L={cfg.layers} ff={cfg.ff} "
              f"belin={cfg.belief_input}@{cfg.belief_layer} softcap={cfg.softcap:g} mole={cfg.policy_experts}(h={cfg.policy_hidden}) "
              f"mc_heads={cfg.mc_heads}(prior={cfg.mc_prior_scale:g}){v10_tag}) | "
              f"T=[{args.temp_min:g},{args.temp_max:g}] league={int(round(100*args.unif_frac))}/{int(round(100*args.pfsp_frac))}/{int(round(100*sp_frac))} "
-             f"(n={args.pool_size},cap={args.pool_wr_cap:g},ext={ext_names}) ent_floor={args.entropy_floor:g}(w={args.entropy_floor_w:g}){as_tag}{qf_tag}{sys_tag} "
+             f"(n={args.pool_size},cap={args.pool_wr_cap:g},ext={ext_names}) ent_floor={args.entropy_floor:g}(w={args.entropy_floor_w:g}){as_tag}{mmd_tag}{qf_tag}{sys_tag} "
              f"opp_drop={args.opp_dropout_frac:g}(sig={args.opp_logit_noise:g}) "
              f"mc_rand={args.mc_rand_frac:g}(t{args.mc_rand_start_min}-{args.mc_rand_start_max},len={args.mc_rand_min}-{args.mc_rand_max}@T={args.mc_rand_temp:g},w={args.mc_weight:g}) "
              f"cons(k={cons_ks},w={args.cons_weight:g}) "
@@ -2984,12 +2987,13 @@ def main() -> None:
             cd_tag = "[CD]" if in_cooldown else ""
             mult_note = f"x{lr_mult_used:.2f}" if abs(state["lr_mult"] - lr_mult_used) < 1e-6 else f"x{lr_mult_used:.2f}->{state['lr_mult']:.2f}"
             gpu_note = gpu.report([(t0, t0 + t_wait, "act"), (t1, t1 + t_tr, "tr")])
+            mmd_note = f" mmd {sums['ref_kl'] / steps:.4f}" if args.mmd_kl > 0 else ""
             log(out, f"iter {it}{cd_tag} dec {n_dec:,} (kept {int(f_keep.sum()):,}{ht_note}, ex {ex_dec_cnt:,}/sr {cf_cnt:,}, mc_post {mc_post_cnt:,}, x{adv_scale:.3f}) "
                      f"games {games_it:,} ({gps:,.0f} g/s, {dps:,.0f} dec/s) | "
                      f"vce {sums['vce'] / steps:.4f}{q_note} mc {sums['mc'] / steps:.4f}({100*mc_exact_frac:.0f}%ex,sd={sums['mc_std'] / steps:.3f}) "
                      f"cons {sums['cons'] / steps:.4f}({100*cons_cov:.0f}%) cf {sums['cf'] / steps:.4f} expi {sums['expi'] / steps:.4f} | "
                      f"H {sums['ent'] / steps:.3f} Hn {sums['hnorm'] / steps:.3f} LH {sums['entl'] / steps:.4f} "
-                     f"clip {sums['clip'] / steps:.3f} KL {kl_step:.4f}/{kl_iter:.4f} | "
+                     f"clip {sums['clip'] / steps:.3f} KL {kl_step:.4f}/{kl_iter:.4f}{mmd_note} | "
                      f"opp {sums['opp'] / steps:.4f} kt {sums['kt'] / steps:.4f} bel {sums['bel'] / steps:.4f} | "
                      f"lr {lr:.2e}({mult_note}) steps {steps}{'!' if early_stopped else ''} | "
                      f"act {t_act:.1f}s{wait_note} ema {t_ema:.1f}s tr {t_tr:.1f}s mem {mem:.1f}GiB{gpu_note}{league_note}{exp3_note}")
