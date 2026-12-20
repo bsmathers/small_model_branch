@@ -49,7 +49,7 @@ def grad_scale(x: torch.Tensor, scale: float) -> torch.Tensor:
     return x * scale + x.detach() * (1.0 - scale)
 
 
-def hl_gauss_targets(y: torch.Tensor, n_bins: int = 51, sigma_ratio: float = 0.75) -> torch.Tensor:
+def hl_gauss_targets(y: torch.Tensor, n_bins: int = 51, sigma_ratio: float = 1.5) -> torch.Tensor:
     """HL-Gauss (arXiv:2403.03950) Gaussian-smoothed bin targets over [0, 1] for scalar win-values y in [0, 1]."""
     y_c = y.float().clamp(0.0, 1.0).unsqueeze(-1)  # [..., 1]
     edges = torch.linspace(0.0, 1.0, n_bins + 1, device=y.device, dtype=torch.float32)

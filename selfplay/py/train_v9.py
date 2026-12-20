@@ -3445,7 +3445,8 @@ def main() -> None:
             v_ema = torch.zeros(T_len, R_tot, dtype=torch.float32, device=device)
             ema.eval()
             ema_bs = max(args.batch_size, 8192 if device.type == "cuda" else 4096)
-            use_priv_now = bool(args.use_priv_gae and ema.priv_critic is not None and collector.collect_priv and it > max(5, args.value_warmup))
+            # Only use priv_critic as GAE advantage baseline after 30 iters of critic warmup (NEVER for tgt_v!)
+            use_priv_now = bool(args.use_priv_gae and ema.priv_critic is not None and collector.collect_priv and it >= max(30, args.value_warmup + 20))
 
             def _run_ema_padded(ids_in: torch.Tensor, fl_in: torch.Tensor, leg_in: torch.Tensor):
                 n_in = ids_in.shape[0]
@@ -3512,11 +3513,18 @@ def main() -> None:
                     v_ema_boot[sl] = vb_j
                     mc_boot_probs[sl] = mcb_j
 
-            # GAE advantages & value targets (using fused priv_probs baseline when --use-priv-gae is active!)
+            # GAE advantages & value targets:
+            # ALWAYS compute tgt_v from public student `probs` (never pollute student critic targets with priv_critic!).
+            # When use_priv_now is active (it >= 30), use priv_probs ONLY as the lower-variance GAE advantage baseline.
             adv_v, tgt_v = targets_v9(
                 b, boot, args.lambda_adv, args.lambda_value,
-                probs_key=probs_key_gae, gamma=args.gamma, timeout_loss=bool(args.timeout_loss),
+                probs_key="probs", gamma=args.gamma, timeout_loss=bool(args.timeout_loss),
             )
+            if probs_key_gae == "priv_probs":
+                adv_v, _ = targets_v9(
+                    b, boot, args.lambda_adv, args.lambda_value,
+                    probs_key="priv_probs", gamma=args.gamma, timeout_loss=bool(args.timeout_loss),
+                )
             eg_mask = b["eg_ok"] & b["valid"] & (~b["in_mc_rand"])
             eg_count = int(eg_mask.sum())
             if eg_count > 0:
@@ -3698,7 +3706,8 @@ def main() -> None:
             tkl_cur = 0.0
             if teacher_anchor is not None and args.teacher_kl > 0.0 and args.teacher_kl_iters > 0 and it <= args.teacher_kl_iters and not warm:
                 tkl_cur = float(args.teacher_kl) * max(0.0, 1.0 - float(it - 1) / float(args.teacher_kl_iters))
-            t_tkl_w = torch.tensor(tkl_cur, dtype=torch.float32, device=device) if tkl_cur > 0.0 else None
+            # Keep tensor type static across warm -> RL -> post-decay so TorchDynamo NEVER recompiles step_fn!
+            t_tkl_w = torch.tensor(tkl_cur, dtype=torch.float32, device=device) if teacher_anchor is not None else None
             keys = ("loss", "vce", "qce", "mc", "mc_std", "cons", "cf", "expi", "entl", "clip", "kl", "ent", "hnorm", "ref_kl", "opp", "kt", "bel", "skipped")
             sums = {k: zero for k in keys}
             ran_steps = 0
@@ -3729,9 +3738,12 @@ def main() -> None:
                                 ref_lp = ref_logp_fn(mmd_model, mb_ids, mb_fl, mb_leg, amp)
                         else:
                             ref_lp = mb_lp.float()
-                        if t_tkl_w is not None and teacher_anchor is not None:
-                            with torch.no_grad():
-                                t_lp = teacher_logp_fn(teacher_anchor, mb_ids, mb_fl, mb_leg, amp)
+                        if teacher_anchor is not None:
+                            if tkl_cur > 0.0:
+                                with torch.no_grad():
+                                    t_lp = teacher_logp_fn(teacher_anchor, mb_ids, mb_fl, mb_leg, amp)
+                            else:
+                                t_lp = mb_lp.float()
                         else:
                             t_lp = None
                         (
@@ -3839,6 +3851,11 @@ def main() -> None:
                 if c_steps_done > 0:
                     with torch.no_grad():
                         torch._foreach_lerp_(e_params, m_params, 1.0 - args.ema)
+                        # Keep training-only priv_critic EMA tracking model.priv_critic swiftly so it is never stale
+                        if ema.priv_critic is not None and model.priv_critic is not None:
+                            pe_p = list(ema.priv_critic.parameters()) + list(ema.priv_mon_enc.parameters())
+                            pm_p = list(model.priv_critic.parameters()) + list(model.priv_mon_enc.parameters())
+                            torch._foreach_lerp_(pe_p, pm_p, 0.10)
 
             # Post-update KL at behavior temperature for adaptive lr_mult + max(pi)>0.99 overconfidence probe
             with torch.no_grad():
