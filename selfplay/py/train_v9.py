@@ -1754,9 +1754,15 @@ class CollectorV9:
                     st_new = torch.where(can_res, st_l + 1, torch.zeros_like(st_l))
                     self.resign_streak[r0:r1] = st_new
                     do_res = can_res & (st_new >= 2)
-                    if bool(do_res.any()):
-                        self.resigned_total += int(do_res.sum())
-                        resign_host = do_res.to(torch.uint8).cpu()
+                    # pkrl_step_resign expects [G_lane] int8: +1 = P1 wins (P2 resigned), -1 = P2 wins (P1 resigned), 0 = continue
+                    p1_res = do_res[0::2]
+                    p2_res = do_res[1::2]
+                    res_g = torch.zeros(p1_res.shape, dtype=torch.int8, device=self.device)
+                    res_g = torch.where(p1_res & (~p2_res), torch.full_like(res_g, -1), res_g)
+                    res_g = torch.where(p2_res & (~p1_res), torch.ones_like(res_g), res_g)
+                    if bool((res_g != 0).any()):
+                        self.resigned_total += int((res_g != 0).sum())
+                        resign_host = res_g.cpu()
 
                 pre_fn = (lambda e=env, m=self.ovo_per_lane, nb=self.eg_rescore: e.rescore_1v1(m, nb)) if self.ovo_per_lane > 0 else None
                 self._workers[i].submit(act_host, resign=resign_host, pre=pre_fn)

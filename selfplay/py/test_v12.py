@@ -295,7 +295,7 @@ def test_6_distill_rl_and_diag_smoke() -> None:
             "--timeout-loss", "--adv-winsor", "3.0", "--hof-size", "4",
             "--cf-frac", "0.05", "--cf-max-per-step", "4", "--cf-every", "2",
             "--exit-game-frac", "0.0", "--ovo-per-step", "0",
-            "--resign-thresh", "0.03", "--resign-keep-frac", "0.20",
+            "--resign-thresh", "0.95", "--resign-keep-frac", "0.20",
             "--random-lead-frac", "0.15", "--turn-offset-frac", "0.10",
             "--use-priv-gae", "--value-warmup", "1", "--log-grad-split-every", "2",
             "--teacher-ckpt", str(t_ckpt), "--teacher-kl", "0.02", "--teacher-kl-iters", "5",

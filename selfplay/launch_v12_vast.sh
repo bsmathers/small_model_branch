@@ -389,6 +389,16 @@ ARCH_ARGS=()
 # --------------------------------------------------------------------------- #
 RL_INIT="$INIT"
 if [ -f "$RL_DIR/latest.pt" ]; then
+  IS_V12_CK=$("$PYTHON" - "$RL_DIR/latest.pt" <<'PY'
+import sys, torch
+ck = torch.load(sys.argv[1], map_location="cpu", weights_only=False)
+print("1" if ck.get("cfg", {}).get("v12_features", False) else "0")
+PY
+)
+  if [ "$IS_V12_CK" != "1" ]; then
+    say "ERROR: $RL_DIR/latest.pt is NOT a v12 checkpoint (did you leave OUT=/root/work/v11 exported? Run 'unset OUT' or set OUT=/root/work/v12)"
+    exit 1
+  fi
   say "Stage 0 skipped: resuming v12 RL directly from $RL_DIR/latest.pt"
 elif [ -n "$RL_INIT" ]; then
   [ -f "$RL_INIT" ] || { say "ERROR: INIT='$RL_INIT' not found"; exit 1; }
