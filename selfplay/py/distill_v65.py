@@ -96,15 +96,28 @@ def _load_distill_teacher(spec: str, device: torch.device):
         return t_mod, pv_pl
 
 
-class StatelessDistillCollectorV65:
-    """Overlapped libpkrl game collector for v6.5 distillation (teacher targets + priv_ids/priv_floats for belin)."""
+def _distill_teacher_loxias(teacher, ids, floats, legal, amp: bool):
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        return teacher(ids, floats.bfloat16() if amp else floats, legal)
 
-    def __init__(self, envs, device: torch.device, teacher, turns: int, collect_priv: bool = True):
+
+def _distill_student_pol(student, ids, floats, legal, amp: bool):
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        return student(ids, floats.bfloat16() if amp else floats, legal, policy_only=True)[0]
+
+
+class StatelessDistillCollectorV65:
+    """Overlapped libpkrl game collector for v6.5/v12 distillation (compiled teacher & 50%-slice policy-only DAgger)."""
+
+    def __init__(self, envs, device: torch.device, teacher, turns: int, collect_priv: bool = True,
+                 teacher_fn=None, student_pol_fn=None):
         self.envs = list(envs)
         self.device = device
         self.turns = turns
         self.collect_priv = collect_priv
         self.teacher_is_loxias = getattr(teacher.cfg, "arch", "") == "loxias"
+        self.teacher_fn = teacher_fn or _distill_teacher_loxias
+        self.student_pol_fn = student_pol_fn or _distill_student_pol
         self.n_moves, self.n_species = teacher.cfg.n_moves, teacher.cfg.n_species
         e0 = self.envs[0]
         self.rows = [(sum(e.rows for e in self.envs[:i]), sum(e.rows for e in self.envs[:i + 1])) for i in range(len(self.envs))]
@@ -143,10 +156,11 @@ class StatelessDistillCollectorV65:
         teacher.eval()
         student.eval()
         b = self.buf
-        if dagger_prob > 0.0:
-            stu_row = (torch.rand(self.G, generator=gen, device=self.device) < dagger_prob).repeat_interleave(2)
-        else:
-            stu_row = None
+        # Static per-lane DAgger prefix count so student_pol_fn runs on ONLY the DAgger rows with static shape (zero recompiles!)
+        n_stu_lane = [
+            2 * max(1, min((r1 - r0) // 2, round(((r1 - r0) // 2) * dagger_prob))) if dagger_prob > 0.0 else 0
+            for (r0, r1) in self.rows
+        ]
         pending = [None] * len(self.envs)
         for t in range(self.turns):
             for i, env in enumerate(self.envs):
@@ -169,17 +183,15 @@ class StatelessDistillCollectorV65:
                 first = _to(raw["first"]).bool() & valid
                 legal = legal_u8.clone()
                 legal[~valid, 0] = 1
-                with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=amp):
-                    if self.teacher_is_loxias:
-                        tl, tv = teacher(ids, floats, legal)
-                    else:
+                if self.teacher_is_loxias:
+                    tl, tv = self.teacher_fn(teacher, ids, floats, legal, amp)
+                else:
+                    with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=amp):
                         ev, nev = trim_events(_to(raw["events"]), _to(raw["n_events"]))
                         ht_prev = torch.where(first[:, None], torch.zeros_like(self.h_t[r0:r1]), self.h_t[r0:r1])
                         tl, tv, ht_new = teacher.step(ids, floats, ev, nev, legal, ht_prev)
                         self.h_t[r0:r1] = torch.where(valid[:, None], ht_new.float(), ht_prev)
-                    # Student acting uses strictly closed-info public inference (belief_true=None)
-                    sl = student(ids, floats, legal)[0] if stu_row is not None else tl
-                tl, tv, sl = tl.float(), tv.float(), sl.float()
+                tl, tv = tl.float(), tv.float()
                 legal_m = legal.bool()
                 bad_t = torch.isnan(tl).any(-1) | ~torch.isfinite(tl).any(-1) | ~torch.isfinite(tv).all(-1)
                 tl = torch.where(bad_t[:, None], torch.where(legal_m, 0.0, float("-inf")), tl)
@@ -188,7 +200,13 @@ class StatelessDistillCollectorV65:
                 t_logp = torch.log_softmax(t_lg_tgt, -1)
                 t_probs = torch.softmax(tv, -1)
                 tl_act = (tl / temperature) if (temperature != 1.0 and temperature > 0.0) else tl
-                act_logits = torch.where(stu_row[r0:r1, None], sl, tl_act) if stu_row is not None else tl_act
+                ns = n_stu_lane[i]
+                if ns > 0:
+                    # Run compiled policy_only student forward ONLY on the ns DAgger rows (2x fewer flops + compiled!)
+                    sl_sub = self.student_pol_fn(student, ids[:ns], floats[:ns], legal[:ns], amp).float()
+                    act_logits = torch.cat([sl_sub, tl_act[ns:]], dim=0) if ns < tl_act.shape[0] else sl_sub
+                else:
+                    act_logits = tl_act
                 bad_a = torch.isnan(act_logits).any(-1) | ~torch.isfinite(act_logits).any(-1)
                 act_logits = torch.where(bad_a[:, None], torch.where(legal_m, 0.0, float("-inf")), act_logits)
                 action = torch.multinomial(torch.softmax(act_logits, -1), 1, generator=gen).squeeze(-1)
@@ -474,9 +492,13 @@ def main() -> None:
 
     use_compile = args.compile == "on" or (args.compile == "auto" and device.type == "cuda")
     step_fn = flat_distill_step_v65
+    teacher_act_fn = _distill_teacher_loxias
+    student_pol_fn = _distill_student_pol
     if use_compile:
         try:
             step_fn = torch.compile(flat_distill_step_v65, dynamic=False)
+            teacher_act_fn = torch.compile(_distill_teacher_loxias, dynamic=False)
+            student_pol_fn = torch.compile(_distill_student_pol, dynamic=False)
         except Exception as e:  # noqa: BLE001
             log(out, f"torch.compile unavailable ({type(e).__name__}): eager")
 
@@ -486,7 +508,11 @@ def main() -> None:
         scenario_frac=args.scenario_frac,
     )
     pool_sz = envs[0].pool_sizes_multi()
-    col = StatelessDistillCollectorV65(envs, device, teacher, args.turns, collect_priv=(cfg.belief_heads or cfg.belief_input))
+    col = StatelessDistillCollectorV65(
+        envs, device, teacher, args.turns,
+        collect_priv=(cfg.belief_heads or cfg.belief_input),
+        teacher_fn=teacher_act_fn, student_pol_fn=student_pol_fn,
+    )
     gen = torch.Generator(device=device).manual_seed(args.seed + 17)
     s_params, e_params = list(student.parameters()), list(ema.parameters())
 

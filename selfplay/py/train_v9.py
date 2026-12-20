@@ -96,6 +96,57 @@ def _act_forward_q(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, 
         return logits, value, q_logits
 
 
+def _act_forward_merged_q(
+    model: LoxiasModel,
+    ids: torch.Tensor,
+    floats: torch.Tensor,
+    legal: torch.Tensor,
+    dW_mv: torch.Tensor,
+    db_mv: torch.Tensor,
+    dW_sw: torch.Tensor,
+    db_sw: torch.Tensor,
+    amp: bool,
+):
+    """Single fused forward for learner + noisy self-play opponent rows (zeros on learner slice -> bit-exact, 1 fewer pass/turn)."""
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        logits, value, x = model(
+            ids, floats.bfloat16() if amp else floats, legal,
+            features=True, policy_noise=(dW_mv, db_mv, dW_sw, db_sw),
+        )
+        q_logits = model.sarsa_q_all(x, v_wdl=value)
+        return logits, value, q_logits
+
+
+def _act_forward_merged(
+    model: LoxiasModel,
+    ids: torch.Tensor,
+    floats: torch.Tensor,
+    legal: torch.Tensor,
+    dW_mv: torch.Tensor,
+    db_mv: torch.Tensor,
+    dW_sw: torch.Tensor,
+    db_sw: torch.Tensor,
+    amp: bool,
+):
+    """Single fused forward for learner + noisy self-play opponent rows without SARSA Q."""
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        return model(
+            ids, floats.bfloat16() if amp else floats, legal,
+            policy_noise=(dW_mv, db_mv, dW_sw, db_sw),
+        )
+
+
+def _extract_critic_feats(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, amp: bool):
+    """Compiled detached trunk feature extractor for decoupled critic/Q minibatch passes."""
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        fl_in = floats.bfloat16() if amp else floats.float()
+        i_s, x_s, ab_s, meta_s = model._encode_tokens(ids, fl_in)
+        xp_s, xv_s, _ = model._run_trunk(i_s, x_s, ab_s, meta_s)
+        vin_s, _, _, _ = model._side_pool(xv_s, meta_s["own_alive_b"], meta_s["opp_alive_rev_b"], meta_s["opp_act_norm"])
+        _, oact_s, _, _ = model._side_pool(xp_s, meta_s["own_alive_b"], meta_s["opp_alive_rev_b"], meta_s["opp_act_norm"])
+    return xp_s, vin_s, oact_s, meta_s["opp_act_norm"]
+
+
 def _act_policy_only(model: LoxiasModel, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor, amp: bool):
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
         return model(ids, floats.bfloat16() if amp else floats, legal, policy_only=True)
@@ -147,6 +198,35 @@ def _ema_values_forward(
     v_probs = torch.softmax(val_logits.float(), -1)
     v_scalar = v_probs[:, 0] - v_probs[:, 1]
     return v_scalar, mc_probs
+
+
+def _ema_values_priv_forward(
+    ema_model: LoxiasModel,
+    ids: torch.Tensor,
+    floats: torch.Tensor,
+    legal: torch.Tensor,
+    priv_ids: torch.Tensor,
+    priv_floats: torch.Tensor,
+    amp: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single fused val_layer=4 compiled EMA pass returning (v_scalar [B], mc_probs [B,3], priv_probs [B,3]).
+    Eliminates duplicate 122k-row trunk pass when --use-priv-gae is enabled."""
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        fl_in = floats.bfloat16() if amp else floats.float()
+        i_p, x_p, ab_p, m_p = ema_model._encode_tokens(ids, fl_in)
+        _, xv_p, _ = ema_model._run_trunk(i_p, x_p, ab_p, m_p, cls_only_last=True)
+        v_in = xv_p if xv_p.ndim == 2 else ema_model._side_pool(xv_p, m_p["own_alive_b"], m_p["opp_alive_rev_b"], m_p["opp_act_norm"])[0]
+        val_logits, _ = ema_model.value_from_global(v_in)
+        if ema_model.has_mc_value():
+            mc_logits = ema_model.mc_value_from_global(v_in)
+            mc_probs = torch.softmax(mc_logits.float(), dim=-1).mean(dim=1)
+        else:
+            mc_probs = torch.softmax(val_logits.float(), dim=-1)
+        priv_logits = ema_model.priv_value_logits(v_in, priv_ids, priv_floats)
+    v_probs = torch.softmax(val_logits.float(), -1)
+    v_scalar = v_probs[:, 0] - v_probs[:, 1]
+    priv_probs = torch.softmax(priv_logits.float(), -1)
+    return v_scalar, mc_probs, priv_probs
 
 
 @torch.no_grad()
@@ -867,6 +947,8 @@ class CollectorV9:
         *,
         act_fn=None,
         act_q_fn=None,
+        act_merged_fn=None,
+        act_merged_q_fn=None,
         act_pol_fn=None,
         act_pol_noisy_fn=None,
         ema_val_fn=None,
@@ -910,6 +992,8 @@ class CollectorV9:
         self.n_moves, self.n_species = cfg.n_moves, cfg.n_species
         self.act_fn = act_fn or _act_forward
         self.act_q_fn = act_q_fn or _act_forward_q
+        self.act_merged_fn = act_merged_fn or _act_forward_merged
+        self.act_merged_q_fn = act_merged_q_fn or _act_forward_merged_q
         self.act_pol_fn = act_pol_fn or (act_fn if act_fn is not None else _act_policy_only)
         self.act_pol_noisy_fn = act_pol_noisy_fn or _act_policy_noisy
         self.ema_val_fn = ema_val_fn or _ema_values_forward
@@ -1020,21 +1104,31 @@ class CollectorV9:
         # Static per-lane row indices for zero-recompilation torch.compile
         self._learner_idx: list[torch.Tensor] = []
         self._sp_opp_idx: list[torch.Tensor] = []
+        self._learner_sp_idx: list[torch.Tensor] = []
+        self._sp_opp_g: list[torch.Tensor] = []
         self._unif_idx: list[torch.Tensor] = []
         self._pfsp_idx: list[torch.Tensor] = []
-        for r0, r1 in self.rows:
+        for (r0, r1), (g0, g1) in zip(self.rows, self.gm):
             opp_l = self.opp_side[r0:r1]
             sp_opp_l = self.sp_opp_side[r0:r1]
             unif_l = self.unif_side[r0:r1]
             pfsp_l = self.pfsp_side[r0:r1]
             if self.opp_param_noise > 0.0:
                 # Learner rows = all clean non-opponent rows; sp_opp rows run with persistent param noise
-                self._learner_idx.append(torch.nonzero(~opp_l, as_tuple=False).squeeze(1))
-                self._sp_opp_idx.append(torch.nonzero(sp_opp_l, as_tuple=False).squeeze(1))
+                li = torch.nonzero(~opp_l, as_tuple=False).squeeze(1)
+                si = torch.nonzero(sp_opp_l, as_tuple=False).squeeze(1)
+                self._learner_idx.append(li)
+                self._sp_opp_idx.append(si)
+                self._learner_sp_idx.append(torch.cat([li, si], dim=0))
+                self._sp_opp_g.append(g0 + (si // 2))
             else:
                 # Without param noise, self-play opponent rows share the clean learner forward
-                self._learner_idx.append(torch.nonzero(~(unif_l | pfsp_l), as_tuple=False).squeeze(1))
-                self._sp_opp_idx.append(torch.empty(0, dtype=torch.long, device=device))
+                li = torch.nonzero(~(unif_l | pfsp_l), as_tuple=False).squeeze(1)
+                si = torch.empty(0, dtype=torch.long, device=device)
+                self._learner_idx.append(li)
+                self._sp_opp_idx.append(si)
+                self._learner_sp_idx.append(li)
+                self._sp_opp_g.append(torch.empty(0, dtype=torch.long, device=device))
             self._unif_idx.append(torch.nonzero(unif_l, as_tuple=False).squeeze(1))
             self._pfsp_idx.append(torch.nonzero(pfsp_l, as_tuple=False).squeeze(1))
 
@@ -1619,20 +1713,30 @@ class CollectorV9:
                 q_spread_l = torch.zeros((R_lane,), dtype=torch.float32, device=self.device) if self.use_sarsa_q else None
                 q_prob_l = torch.full((R_lane, 9), 0.5, dtype=torch.float32, device=self.device) if self.use_sarsa_q else None
 
-                # 1) Clean learner rows (all 3 league modes; skip ~valid rows when forced_skip=True - bit-exact!)
+                # 1+2) Fused learner + noisy self-play opponent forward on `model` (eliminates 64 extra passes/iter!)
                 l_idx = self._learner_idx[i]
-                if self.forced_skip and l_idx.numel() > 0:
-                    l_idx = l_idx[valid[l_idx]]
-                if l_idx.numel() > 0:
+                sp_idx = self._sp_opp_idx[i]
+                use_merged_sp = (not self.forced_skip) and (self.opp_param_noise > 0.0) and (sp_idx.numel() > 0) and (l_idx.numel() > 0)
+                if use_merged_sp:
+                    m_idx = self._learner_sp_idx[i]
+                    n_l = int(l_idx.numel())
+                    g_sp = self._sp_opp_g[i]
+                    z_dw = torch.zeros((n_l, self._k_out, self.cfg.d), dtype=torch.float32, device=self.device)
+                    z_db = torch.zeros((n_l, self._k_out), dtype=torch.float32, device=self.device)
+                    dw_m = torch.cat([z_dw, self.dW_move[g_sp]], dim=0)
+                    db_m = torch.cat([z_db, self.db_move[g_sp]], dim=0)
+                    dw_s = torch.cat([z_dw, self.dW_switch[g_sp]], dim=0)
+                    db_s = torch.cat([z_db, self.db_switch[g_sp]], dim=0)
                     if self.use_sarsa_q:
-                        fn_q = _act_forward_q if l_idx.numel() <= 1 else self.act_q_fn
-                        l_logits, l_value, l_q = fn_q(model, ids[l_idx], floats[l_idx], legal[l_idx], amp)
-                        l_q = l_q.float()
+                        m_lg, m_val, m_q = self.act_merged_q_fn(model, ids[m_idx], floats[m_idx], legal[m_idx], dw_m, db_m, dw_s, db_s, amp)
+                        l_q = m_q[:n_l].float()
                     else:
-                        fn_a = _act_forward if l_idx.numel() <= 1 else self.act_fn
-                        l_logits, l_value = fn_a(model, ids[l_idx], floats[l_idx], legal[l_idx], amp)
+                        m_lg, m_val = self.act_merged_fn(model, ids[m_idx], floats[m_idx], legal[m_idx], dw_m, db_m, dw_s, db_s, amp)
                         l_q = None
-                    l_logits, l_value = l_logits.float(), l_value.float()
+                    m_lg = m_lg.float()
+                    l_logits = m_lg[:n_l]
+                    l_value = m_val[:n_l].float()
+                    sp_lg = m_lg[n_l:]
                     l_leg_m = legal_m[l_idx]
                     l_bad = torch.isnan(l_logits).any(-1) | ~torch.isfinite(l_logits).any(-1) | ~torch.isfinite(l_value).all(-1)
                     l_logits = torch.where(l_bad[:, None], torch.where(l_leg_m, 0.0, float("-inf")), l_logits)
@@ -1640,6 +1744,10 @@ class CollectorV9:
                     self.bad_rows = self.bad_rows + (l_bad & valid[l_idx]).sum()
                     logits.index_copy_(0, l_idx, l_logits)
                     value.index_copy_(0, l_idx, l_value)
+                    sp_leg_m = legal_m[sp_idx]
+                    sp_bad = torch.isnan(sp_lg).any(-1) | ~torch.isfinite(sp_lg).any(-1)
+                    sp_lg = torch.where(sp_bad[:, None], torch.where(sp_leg_m, 0.0, float("-inf")), sp_lg)
+                    logits.index_copy_(0, sp_idx, sp_lg)
                     if l_q is not None:
                         l_qp = torch.sigmoid(torch.where(torch.isfinite(l_q), l_q, torch.zeros_like(l_q)))
                         l_p1 = torch.softmax(l_logits.masked_fill(~l_leg_m, -1e9), dim=-1).masked_fill(~l_leg_m, 0.0)
@@ -1648,16 +1756,43 @@ class CollectorV9:
                         q_exp_l.index_copy_(0, l_idx, l_qexp)
                         q_spread_l.index_copy_(0, l_idx, l_qsp)
                         q_prob_l.index_copy_(0, l_idx, l_qp)
+                else:
+                    if self.forced_skip and l_idx.numel() > 0:
+                        l_idx = l_idx[valid[l_idx]]
+                    if l_idx.numel() > 0:
+                        if self.use_sarsa_q:
+                            fn_q = _act_forward_q if l_idx.numel() <= 1 else self.act_q_fn
+                            l_logits, l_value, l_q = fn_q(model, ids[l_idx], floats[l_idx], legal[l_idx], amp)
+                            l_q = l_q.float()
+                        else:
+                            fn_a = _act_forward if l_idx.numel() <= 1 else self.act_fn
+                            l_logits, l_value = fn_a(model, ids[l_idx], floats[l_idx], legal[l_idx], amp)
+                            l_q = None
+                        l_logits, l_value = l_logits.float(), l_value.float()
+                        l_leg_m = legal_m[l_idx]
+                        l_bad = torch.isnan(l_logits).any(-1) | ~torch.isfinite(l_logits).any(-1) | ~torch.isfinite(l_value).all(-1)
+                        l_logits = torch.where(l_bad[:, None], torch.where(l_leg_m, 0.0, float("-inf")), l_logits)
+                        l_value = torch.where(l_bad[:, None], torch.zeros_like(l_value), l_value)
+                        self.bad_rows = self.bad_rows + (l_bad & valid[l_idx]).sum()
+                        logits.index_copy_(0, l_idx, l_logits)
+                        value.index_copy_(0, l_idx, l_value)
+                        if l_q is not None:
+                            l_qp = torch.sigmoid(torch.where(torch.isfinite(l_q), l_q, torch.zeros_like(l_q)))
+                            l_p1 = torch.softmax(l_logits.masked_fill(~l_leg_m, -1e9), dim=-1).masked_fill(~l_leg_m, 0.0)
+                            l_qexp = (l_p1 * l_qp).sum(dim=-1)
+                            l_qsp = 2.0 * (l_p1 * (l_qp - l_qexp.unsqueeze(-1)).abs()).sum(dim=-1)
+                            q_exp_l.index_copy_(0, l_idx, l_qexp)
+                            q_spread_l.index_copy_(0, l_idx, l_qsp)
+                            q_prob_l.index_copy_(0, l_idx, l_qp)
 
-                # 2) Self-play opponent rows with Item 7 persistent parameter noise (if enabled)
-                sp_idx = self._sp_opp_idx[i]
-                if sp_idx.numel() > 0:
-                    pl_sp, sp_rows = self._eval_opp_slot(
-                        sp_idx, g0, r0, r1, raw_i, ids, floats, legal, legal_m, first,
-                        model, None, self.sp_opp_side_cpu, self.sp_opp_side, None, amp,
-                    )
-                    if sp_rows is not None and sp_rows.numel() > 0:
-                        logits.index_copy_(0, sp_rows, pl_sp)
+                    # 2) Self-play opponent rows with Item 7 persistent parameter noise (fallback when forced_skip=True)
+                    if sp_idx.numel() > 0:
+                        pl_sp, sp_rows = self._eval_opp_slot(
+                            sp_idx, g0, r0, r1, raw_i, ids, floats, legal, legal_m, first,
+                            model, None, self.sp_opp_side_cpu, self.sp_opp_side, None, amp,
+                        )
+                        if sp_rows is not None and sp_rows.numel() > 0:
+                            logits.index_copy_(0, sp_rows, pl_sp)
 
                 # 3) Uniform historical opponent slot (40%)
                 u_idx = self._unif_idx[i]
@@ -1760,9 +1895,12 @@ class CollectorV9:
                     res_g = torch.zeros(p1_res.shape, dtype=torch.int8, device=self.device)
                     res_g = torch.where(p1_res & (~p2_res), torch.full_like(res_g, -1), res_g)
                     res_g = torch.where(p2_res & (~p1_res), torch.ones_like(res_g), res_g)
-                    if bool((res_g != 0).any()):
-                        self.resigned_total += int((res_g != 0).sum())
-                        resign_host = res_g.cpu()
+                    # Check on CPU after copy (avoids a separate GPU->CPU boolean sync stall every turn!)
+                    res_cpu = res_g.cpu()
+                    n_res = int((res_cpu != 0).sum())
+                    if n_res > 0:
+                        self.resigned_total += n_res
+                        resign_host = res_cpu
 
                 pre_fn = (lambda e=env, m=self.ovo_per_lane, nb=self.eg_rescore: e.rescore_1v1(m, nb)) if self.ovo_per_lane > 0 else None
                 self._workers[i].submit(act_host, resign=resign_host, pre=pre_fn)
@@ -2396,28 +2534,37 @@ def run_decoupled_critic_steps(
     mc_weight: float,
     mc_boot_prob: float,
     priv_critic_weight: float,
+    critic_feat_fn=None,
 ) -> int:
     """Fast decoupled critic/Q minibatch passes on DETACHED trunk features (0 trunk backprop; ~8x more Q/V updates/iter)."""
     n = int(f_ids.shape[0])
     if critic_steps <= 0 or n < 32 or not critic_params:
         return 0
     dev = f_ids.device
+    feat_fn = critic_feat_fn or _extract_critic_feats
     chunk_bs = max(critic_bs, 4096)
     x_pol_l, v_in_l, opp_act_l, opp_norm_l = [], [], [], []
     model.eval()
     with torch.no_grad():
         for j in range(0, n, chunk_bs):
-            sl = slice(j, min(j + chunk_bs, n))
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
-                fl_in = f_fl[sl].bfloat16() if amp else f_fl[sl].float()
-                i_s, x_s, ab_s, meta_s = model._encode_tokens(f_ids[sl], fl_in)
-                xp_s, xv_s, _ = model._run_trunk(i_s, x_s, ab_s, meta_s)
-                vin_s, _, _, _ = model._side_pool(xv_s, meta_s["own_alive_b"], meta_s["opp_alive_rev_b"], meta_s["opp_act_norm"])
-                _, oact_s, _, _ = model._side_pool(xp_s, meta_s["own_alive_b"], meta_s["opp_alive_rev_b"], meta_s["opp_act_norm"])
+            n_j = min(chunk_bs, n - j)
+            sl = slice(j, j + n_j)
+            ci, cf = f_ids[sl], f_fl[sl]
+            if n_j == chunk_bs or critic_feat_fn is None:
+                xp_s, vin_s, oact_s, onorm_s = feat_fn(model, ci, cf, amp)
+            else:
+                pad = chunk_bs - n_j
+                xp_p, vin_p, oact_p, onorm_p = feat_fn(
+                    model,
+                    torch.cat([ci, ci[:1].expand(pad, -1)], dim=0),
+                    torch.cat([cf, cf[:1].expand(pad, -1)], dim=0),
+                    amp,
+                )
+                xp_s, vin_s, oact_s, onorm_s = xp_p[:n_j], vin_p[:n_j], oact_p[:n_j], onorm_p[:n_j]
             x_pol_l.append(xp_s.detach())
             v_in_l.append(vin_s.detach())
             opp_act_l.append(oact_s.detach())
-            opp_norm_l.append(meta_s["opp_act_norm"].detach())
+            opp_norm_l.append(onorm_s.detach())
     x_pol_all = torch.cat(x_pol_l, dim=0)
     v_in_all = torch.cat(v_in_l, dim=0)
     opp_act_all = torch.cat(opp_act_l, dim=0)
@@ -2901,7 +3048,9 @@ def main() -> None:
         ], lr=1e-4, fused=fused)
         opt_params = decay_p + nodecay_p
     critic_params = _critic_head_params(model) if args.critic_steps > 0 else []
-    critic_opt = torch.optim.AdamW(critic_params, lr=1e-4, weight_decay=args.weight_decay) if critic_params else None
+    critic_opt = torch.optim.AdamW(
+        critic_params, lr=1e-4, weight_decay=args.weight_decay, fused=(device.type == "cuda")
+    ) if critic_params else None
     teacher_anchor = None
     if args.teacher_ckpt and args.teacher_kl > 0.0:
         teacher_anchor = evalmod.load_selfplay(os.path.expanduser(args.teacher_ckpt), device).eval().requires_grad_(False)
@@ -2934,11 +3083,16 @@ def main() -> None:
     step_fn = flat_ppo_step_v9
     act_fn = _act_forward
     act_q_fn = _act_forward_q
+    act_merged_fn = _act_forward_merged
+    act_merged_q_fn = _act_forward_merged_q
     act_pol_fn = _act_policy_only
     act_pol_noisy_fn = _act_policy_noisy
     ref_logp_fn = _ref_logp_forward
+    teacher_logp_fn = _ref_logp_forward
     ema_val_fn = _ema_values_forward
+    ema_val_priv_fn = _ema_values_priv_forward
     ema_val_cf_fn = _ema_values_forward
+    critic_feat_fn = _extract_critic_feats
     if use_compile:
         try:
             torch._dynamo.config.recompile_limit = 64
@@ -2947,11 +3101,16 @@ def main() -> None:
             step_fn = torch.compile(flat_ppo_step_v9, dynamic=False)
             act_fn = torch.compile(_act_forward, dynamic=act_dyn)
             act_q_fn = torch.compile(_act_forward_q, dynamic=act_dyn)
+            act_merged_fn = torch.compile(_act_forward_merged, dynamic=False)
+            act_merged_q_fn = torch.compile(_act_forward_merged_q, dynamic=False)
             act_pol_fn = torch.compile(_act_policy_only, dynamic=act_dyn)
             act_pol_noisy_fn = torch.compile(_act_policy_noisy, dynamic=act_dyn)
             ref_logp_fn = torch.compile(_ref_logp_forward, dynamic=False)
+            teacher_logp_fn = torch.compile(_ref_logp_forward, dynamic=False)
             ema_val_fn = torch.compile(_ema_values_forward, dynamic=False)
+            ema_val_priv_fn = torch.compile(_ema_values_priv_forward, dynamic=False)
             ema_val_cf_fn = torch.compile(_ema_values_forward, dynamic=True)
+            critic_feat_fn = torch.compile(_extract_critic_feats, dynamic=False)
         except Exception as e:  # noqa: BLE001
             log(out, f"torch.compile unavailable ({type(e).__name__}): eager")
 
@@ -2981,7 +3140,9 @@ def main() -> None:
 
     collector = CollectorV9(
         envs, device, args.turns, cfg,
-        act_fn=act_fn, act_q_fn=act_q_fn, act_pol_fn=act_pol_fn, act_pol_noisy_fn=act_pol_noisy_fn,
+        act_fn=act_fn, act_q_fn=act_q_fn,
+        act_merged_fn=act_merged_fn, act_merged_q_fn=act_merged_q_fn,
+        act_pol_fn=act_pol_fn, act_pol_noisy_fn=act_pol_noisy_fn,
         ema_val_fn=ema_val_cf_fn,
         collect_priv=(cfg.belief_heads or cfg.belief_input or cfg.v12_aux_heads),
         track_teams=(team_exp3 is not None),
@@ -3278,53 +3439,13 @@ def main() -> None:
                 pending_fut = _launch_collect(next_slot)
                 next_slot = (next_slot + 1) % collector.n_bufs
 
-            # GAE advantages & value targets (optional gamma=0.9998 + timeout-as-loss + detached privileged critic baseline)
-            probs_key_gae = "probs"
-            if args.use_priv_gae and model.priv_critic is not None and collector.collect_priv and it > max(5, args.value_warmup):
-                # Compute detached privileged baseline probabilities for lower-variance GAE advantages
-                with torch.no_grad():
-                    T_p, R_p = b["valid"].shape
-                    p_probs = b["probs"].float().clone()
-                    p_mask = b["valid"] & (~b["in_mc_rand"])
-                    p_idx = torch.nonzero(p_mask.reshape(-1), as_tuple=False).squeeze(1)
-                    if p_idx.numel() > 0:
-                        f_i_p = b["ids"].reshape(-1, b["ids"].shape[-1])
-                        f_f_p = b["floats"].reshape(-1, b["floats"].shape[-1])
-                        f_pi_p = b["priv_ids"].reshape(-1, b["priv_ids"].shape[-1])
-                        f_pf_p = b["priv_floats"].reshape(-1, b["priv_floats"].shape[-1])
-                        p_flat = p_probs.reshape(-1, 3)
-                        pbs = max(args.batch_size, 4096)
-                        ema.eval()
-                        for j in range(0, int(p_idx.numel()), pbs):
-                            ix_p = p_idx[j:j + pbs]
-                            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                                fl_p = f_f_p[ix_p].bfloat16() if amp else f_f_p[ix_p].float()
-                                i_p, x_p, ab_p, m_p = ema._encode_tokens(f_i_p[ix_p], fl_p)
-                                _, xv_p, _ = ema._run_trunk(i_p, x_p, ab_p, m_p, cls_only_last=True)
-                                vin_p = xv_p if xv_p.ndim == 2 else ema._side_pool(xv_p, m_p["own_alive_b"], m_p["opp_alive_rev_b"], m_p["opp_act_norm"])[0]
-                                pv_lg = ema.priv_value_logits(vin_p, f_pi_p[ix_p], f_pf_p[ix_p])
-                            p_flat[ix_p] = torch.softmax(pv_lg.float(), dim=-1)
-                    b["priv_probs"] = p_probs.half()
-                    boot["priv_probs"] = boot["probs"]
-                    probs_key_gae = "priv_probs"
-            adv_v, tgt_v = targets_v9(
-                b, boot, args.lambda_adv, args.lambda_value,
-                probs_key=probs_key_gae, gamma=args.gamma, timeout_loss=bool(args.timeout_loss),
-            )
-            eg_mask = b["eg_ok"] & b["valid"] & (~b["in_mc_rand"])
-            eg_count = int(eg_mask.sum())
-            if eg_count > 0:
-                ev = b["eg_val"][eg_mask].float().clamp(0.0, 1.0)
-                tgt_v = tgt_v.clone()
-                tgt_v[eg_mask] = torch.stack([ev, 1.0 - ev, torch.zeros_like(ev)], dim=-1)
-                state["eg_rescored_total"] += eg_count
-
-            # EMA forward for Item 6 (multistep consistency V_EMA) & Item 5 (MC boundary bootstrap)
+            # Single fused compiled val_layer=4 EMA pass for V_EMA consistency, MC boot, AND optional priv_critic GAE baseline!
             t_ema0 = time.time()
             T_len, R_tot = b["valid"].shape
             v_ema = torch.zeros(T_len, R_tot, dtype=torch.float32, device=device)
             ema.eval()
             ema_bs = max(args.batch_size, 8192 if device.type == "cuda" else 4096)
+            use_priv_now = bool(args.use_priv_gae and ema.priv_critic is not None and collector.collect_priv and it > max(5, args.value_warmup))
 
             def _run_ema_padded(ids_in: torch.Tensor, fl_in: torch.Tensor, leg_in: torch.Tensor):
                 n_in = ids_in.shape[0]
@@ -3337,20 +3458,51 @@ def main() -> None:
                 ve_p, mcb_p = ema_val_fn(ema, ids_p, fl_p, leg_p, amp)
                 return ve_p[:n_in], mcb_p[:n_in]
 
+            def _run_ema_priv_padded(ids_in: torch.Tensor, fl_in: torch.Tensor, leg_in: torch.Tensor, pi_in: torch.Tensor, pf_in: torch.Tensor):
+                n_in = ids_in.shape[0]
+                if n_in == ema_bs:
+                    return ema_val_priv_fn(ema, ids_in, fl_in, leg_in, pi_in, pf_in, amp)
+                pad = ema_bs - n_in
+                ve_p, mcb_p, pr_p = ema_val_priv_fn(
+                    ema,
+                    torch.cat([ids_in, ids_in[:1].expand(pad, -1)], dim=0),
+                    torch.cat([fl_in, fl_in[:1].expand(pad, -1)], dim=0),
+                    torch.cat([leg_in, leg_in[:1].expand(pad, -1)], dim=0),
+                    torch.cat([pi_in, pi_in[:1].expand(pad, -1)], dim=0),
+                    torch.cat([pf_in, pf_in[:1].expand(pad, -1)], dim=0),
+                    amp,
+                )
+                return ve_p[:n_in], mcb_p[:n_in], pr_p[:n_in]
+
+            probs_key_gae = "probs"
             with torch.no_grad():
-                # Only run EMA on ordinary learner rows (where v_ema is needed for consistency targets)
                 ord_mask = b["valid"] & (~b["in_mc_rand"])
                 ord_idx = torch.nonzero(ord_mask.reshape(-1), as_tuple=False).squeeze(1)
                 n_ord = int(ord_idx.numel())
+                if use_priv_now:
+                    p_probs = b["probs"].float().clone()
+                    p_flat = p_probs.reshape(-1, 3)
                 if n_ord > 0:
                     flat_ids = b["ids"].reshape(-1, b["ids"].shape[-1])
                     flat_fl = b["floats"].reshape(-1, b["floats"].shape[-1])
                     flat_leg = b["legal"].reshape(-1, b["legal"].shape[-1])
                     v_ema_flat = v_ema.reshape(-1)
-                    for j in range(0, n_ord, ema_bs):
-                        ix = ord_idx[j:j + ema_bs]
-                        ve_j, _ = _run_ema_padded(flat_ids[ix], flat_fl[ix], flat_leg[ix])
-                        v_ema_flat[ix] = ve_j
+                    if use_priv_now:
+                        flat_pid = b["priv_ids"].reshape(-1, b["priv_ids"].shape[-1])
+                        flat_pfl = b["priv_floats"].reshape(-1, b["priv_floats"].shape[-1])
+                        for j in range(0, n_ord, ema_bs):
+                            ix = ord_idx[j:j + ema_bs]
+                            ve_j, _, pr_j = _run_ema_priv_padded(flat_ids[ix], flat_fl[ix], flat_leg[ix], flat_pid[ix], flat_pfl[ix])
+                            v_ema_flat[ix] = ve_j
+                            p_flat[ix] = pr_j
+                        b["priv_probs"] = p_probs.half()
+                        boot["priv_probs"] = boot["probs"]
+                        probs_key_gae = "priv_probs"
+                    else:
+                        for j in range(0, n_ord, ema_bs):
+                            ix = ord_idx[j:j + ema_bs]
+                            ve_j, _ = _run_ema_padded(flat_ids[ix], flat_fl[ix], flat_leg[ix])
+                            v_ema_flat[ix] = ve_j
                 # Boot states for EMA consistency & MC head bootstrap
                 v_ema_boot = torch.zeros(R_tot, dtype=torch.float32, device=device)
                 mc_boot_probs = boot["probs"].clone()
@@ -3359,6 +3511,19 @@ def main() -> None:
                     vb_j, mcb_j = _run_ema_padded(boot["ids"][sl], boot["floats"][sl], boot["legal"][sl])
                     v_ema_boot[sl] = vb_j
                     mc_boot_probs[sl] = mcb_j
+
+            # GAE advantages & value targets (using fused priv_probs baseline when --use-priv-gae is active!)
+            adv_v, tgt_v = targets_v9(
+                b, boot, args.lambda_adv, args.lambda_value,
+                probs_key=probs_key_gae, gamma=args.gamma, timeout_loss=bool(args.timeout_loss),
+            )
+            eg_mask = b["eg_ok"] & b["valid"] & (~b["in_mc_rand"])
+            eg_count = int(eg_mask.sum())
+            if eg_count > 0:
+                ev = b["eg_val"][eg_mask].float().clamp(0.0, 1.0)
+                tgt_v = tgt_v.clone()
+                tgt_v[eg_mask] = torch.stack([ev, 1.0 - ev, torch.zeros_like(ev)], dim=-1)
+                state["eg_rescored_total"] += eg_count
 
             # Item 5: Pure MC targets for mc_value_head
             mc_tgt, mc_w, mc_exact_frac = compute_mc_targets(
@@ -3566,7 +3731,7 @@ def main() -> None:
                             ref_lp = mb_lp.float()
                         if t_tkl_w is not None and teacher_anchor is not None:
                             with torch.no_grad():
-                                t_lp = _ref_logp_forward(teacher_anchor, mb_ids, mb_fl, mb_leg, amp)
+                                t_lp = teacher_logp_fn(teacher_anchor, mb_ids, mb_fl, mb_leg, amp)
                         else:
                             t_lp = None
                         (
@@ -3669,6 +3834,7 @@ def main() -> None:
                     joint_q_weight=args.joint_q_weight if cfg.joint_q_head else 0.0,
                     mc_weight=args.mc_weight, mc_boot_prob=args.mc_boot_prob,
                     priv_critic_weight=args.priv_critic_weight if cfg.v12_aux_heads else 0.0,
+                    critic_feat_fn=critic_feat_fn if use_compile else None,
                 )
                 if c_steps_done > 0:
                     with torch.no_grad():

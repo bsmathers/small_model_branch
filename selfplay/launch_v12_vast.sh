@@ -92,16 +92,18 @@ TEAMS_B=${TEAMS_B:-selfplay/data/teams/hl_05_26/gen1ou}
 TEAMS_C=${TEAMS_C:-selfplay/teams/strong_teams2/gen1ou}
 SHARES=${SHARES:-1,1,1}
 
-# Stage 0: 150-iter up-distillation from v11 (~25-30 min on RTX 3090)
+# Stage 0: 150-iter up-distillation from v11 (~18-22 min on RTX 3090 with compiled 50%-slice DAgger)
 DISTILL_ITERS=${DISTILL_ITERS:-150}
-DISTILL_GAMES=${DISTILL_GAMES:-4096}; DISTILL_TURNS=${DISTILL_TURNS:-32}; DISTILL_BS=${DISTILL_BS:-4096}
+DISTILL_GAMES_SET=0; [ -n "${DISTILL_GAMES:-}" ] && DISTILL_GAMES_SET=1
+DISTILL_GAMES=${DISTILL_GAMES:-6144}; DISTILL_TURNS=${DISTILL_TURNS:-32}; DISTILL_BS=${DISTILL_BS:-4096}
 DISTILL_TEACHER_TEMP=${DISTILL_TEACHER_TEMP:-1.25}
 DISTILL_TARGET_TEMP=${DISTILL_TARGET_TEMP:-1.5}
 DISTILL_EVAL_TEMP=${DISTILL_EVAL_TEMP:-0.0}
 DISTILL_GATE=${DISTILL_GATE:-0.490}; DISTILL_GATE_CONFIRM=${DISTILL_GATE_CONFIRM:-2}
 
 # Stage 1: v12 RL + oak q_spread row subsampling + decoupled critic/Q + speedups
-GAMES=${GAMES:-4096}; TURNS=${TURNS:-32}
+GAMES_SET=0; [ -n "${GAMES:-}" ] && GAMES_SET=1
+GAMES=${GAMES:-6144}; TURNS=${TURNS:-32}
 BS_SET_BY_USER=0; [ -n "${BS:-}" ] && BS_SET_BY_USER=1
 BS=${BS:-4096}; ACCUM=${ACCUM:-2}; EPOCHS=${EPOCHS:-1}; LANES=${LANES:-2}
 THREADS=${THREADS:-0}
@@ -347,10 +349,12 @@ if [ "$DEV_TYPE" = "cuda" ] && [ "$BS_SET_BY_USER" = "0" ]; then
   GPU_INT=${GPU_GB%.*}
   if [ "$GPU_INT" -lt 18 ]; then
     BS=2048; ACCUM=4; DISTILL_BS=2048
-    say "detected <18 GiB GPU -> auto-tuned BS=$BS ACCUM=$ACCUM DISTILL_BS=$DISTILL_BS"
+    [ "$GAMES_SET" = "0" ] && GAMES=4096
+    [ "$DISTILL_GAMES_SET" = "0" ] && DISTILL_GAMES=4096
+    say "detected <18 GiB GPU -> auto-tuned GAMES=$GAMES BS=$BS ACCUM=$ACCUM DISTILL_BS=$DISTILL_BS"
   else
     BS=4096; ACCUM=2; DISTILL_BS=4096
-    say "detected >=18 GiB GPU -> auto-tuned BS=$BS ACCUM=$ACCUM (oak q_spread 50% -> ~16k full-rollout eq.)"
+    say "detected >=18 GiB GPU -> auto-tuned GAMES=$GAMES DISTILL_GAMES=$DISTILL_GAMES BS=$BS ACCUM=$ACCUM (high SM occupancy + oak q_spread 50%)"
   fi
 fi
 
