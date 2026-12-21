@@ -126,9 +126,9 @@ KL_BEHAVIOR=${KL_BEHAVIOR:-0.05}; TARGET_KL=${TARGET_KL:-0.010}; KL_EARLY_STOP=$
 TEACHER_KL=${TEACHER_KL:-0.02}; TEACHER_KL_ITERS=${TEACHER_KL_ITERS:-200}
 
 TEMP_MIN=${TEMP_MIN:-0.4}; TEMP_MAX=${TEMP_MAX:-1.6}
-UNIF_FRAC=${UNIF_FRAC:-0.40}; PFSP_FRAC=${PFSP_FRAC:-0.40}; PFSP_POWER=${PFSP_POWER:-2.0}
-POOL_SIZE=${POOL_SIZE:-32}; HOF_SIZE=${HOF_SIZE:-12}; POOL_EVERY=${POOL_EVERY:-50}; POOL_SWITCH_EVERY=${POOL_SWITCH_EVERY:-2}
-POOL_WR_CAP=${POOL_WR_CAP:-0.62}; POOL_ANCHORS=${POOL_ANCHORS:-none}
+UNIF_FRAC=${UNIF_FRAC:-0.30}; PFSP_FRAC=${PFSP_FRAC:-0.30}; PFSP_POWER=${PFSP_POWER:-3.0}; PFSP_EPS=${PFSP_EPS:-0.01}
+POOL_SIZE=${POOL_SIZE:-16}; HOF_SIZE=${HOF_SIZE:-6}; POOL_EVERY=${POOL_EVERY:-50}; POOL_SWITCH_EVERY=${POOL_SWITCH_EVERY:-2}
+POOL_WR_CAP=${POOL_WR_CAP:-0.55}; POOL_MIN_ITER=${POOL_MIN_ITER:-0}; POOL_ANCHORS=${POOL_ANCHORS:-none}
 
 ENTROPY_FLOOR=${ENTROPY_FLOOR:-0.25}; ENTROPY_FLOOR_W=${ENTROPY_FLOOR_W:-0.5}
 ATTACK_SWITCH_MAGNET=${ATTACK_SWITCH_MAGNET:-0.005}
@@ -513,9 +513,9 @@ say "  rl:   oak_qsp=${Q_SPREAD_KEEP}(fl=${Q_SPREAD_FLOOR}@it${Q_SPREAD_WARMUP})
   --games "$GAMES" --turns "$TURNS" --batch-size "$BS" --accum "$ACCUM" --epochs "$EPOCHS" --lanes "$LANES" \
   --threads "$THREADS" \
   --temp-min "$TEMP_MIN" --temp-max "$TEMP_MAX" \
-  --unif-frac "$UNIF_FRAC" --pfsp-frac "$PFSP_FRAC" --pfsp-power "$PFSP_POWER" \
+  --unif-frac "$UNIF_FRAC" --pfsp-frac "$PFSP_FRAC" --pfsp-power "$PFSP_POWER" --pfsp-eps "$PFSP_EPS" \
   --pool-size "$POOL_SIZE" --pool-every "$POOL_EVERY" --pool-switch-every "$POOL_SWITCH_EVERY" \
-  --pool-wr-cap "$POOL_WR_CAP" ${ANCHOR_ARGS[@]+"${ANCHOR_ARGS[@]}"} \
+  --pool-wr-cap "$POOL_WR_CAP" --pool-min-iter "$POOL_MIN_ITER" ${ANCHOR_ARGS[@]+"${ANCHOR_ARGS[@]}"} \
   --entropy-floor "$ENTROPY_FLOOR" --entropy-floor-w "$ENTROPY_FLOOR_W" \
   --opp-dropout-frac "$OPP_DROPOUT_FRAC" --opp-logit-noise "$OPP_LOGIT_NOISE" \
   --mc-rand-frac "$MC_RAND_FRAC" --mc-rand-start-min "$MC_RAND_START_MIN" --mc-rand-start-max "$MC_RAND_START_MAX" \

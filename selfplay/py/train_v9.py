@@ -324,9 +324,39 @@ def solve_matrix_qre_blend(
 class LeagueOpponentPool(V5OpponentPool):
     """Historical + Hall-of-Fame + external opponent pool supporting uniform and PFSP sampling."""
 
-    def __init__(self, out_dir: Path, max_size: int = 16, seed: int = 0, hof_size: int = 0):
+    def __init__(self, out_dir: Path, max_size: int = 16, seed: int = 0, hof_size: int = 0, pin_initial: bool = True):
         super().__init__(out_dir, max_size=max_size, seed=seed)
         self.hof_size = max(0, int(hof_size))
+        self.pin_initial = bool(pin_initial)
+
+    def prune(self, min_iter: int = 0, max_size: int | None = None) -> int:
+        """Drop stale early snapshots (< min_iter) and enforce max_size (keeping newest/hardest)."""
+        before = len(self.entries)
+        if min_iter > 0 and self.entries:
+            kept = [e for e in self.entries if int(e["iter"]) >= int(min_iter)]
+            if not kept:
+                kept = [max(self.entries, key=lambda e: int(e["iter"]))]
+            dropped_paths = {e["path"] for e in self.entries} - {e["path"] for e in kept}
+            for p in dropped_paths:
+                self._cache.pop(p, None)
+            self.entries = kept
+        lim = int(max_size) if max_size is not None else self.max_size
+        if lim > 0 and len(self.entries) > lim:
+            keep_recent = min(lim, max(4, (lim - min(self.hof_size, lim)) // 2))
+            recent = self.entries[-keep_recent:]
+            older = self.entries[:-keep_recent]
+            rem = lim - len(recent)
+            if rem > 0 and older:
+                older_sorted = sorted(older, key=lambda e: (float(e["wr"]), -int(e["iter"])))
+                kept_older = sorted(older_sorted[:rem], key=lambda e: int(e["iter"]))
+                kept = kept_older + recent
+            else:
+                kept = recent
+            dropped_paths = {e["path"] for e in self.entries} - {e["path"] for e in kept}
+            for p in dropped_paths:
+                self._cache.pop(p, None)
+            self.entries = kept
+        return before - len(self.entries)
 
     def add(self, it: int, ema_model: LoxiasModel) -> None:
         if self.hof_size <= 0:
@@ -341,19 +371,21 @@ class LeagueOpponentPool(V5OpponentPool):
         if len(self.entries) > self.max_size:
             keep_recent = max(4, min(12, max(1, (self.max_size - self.hof_size) // 2)))
             hi = len(self.entries) - keep_recent
-            protected = {0} | set(range(max(1, hi), len(self.entries)))
+            lo = 1 if self.pin_initial else 0
+            protected = ({0} if self.pin_initial else set()) | set(range(max(lo, hi), len(self.entries)))
             # Protect top-hof_size hardest interior snapshots (lowest learner WR with >= 500 games)
-            rated = [k for k in range(1, max(1, hi)) if self.entries[k]["games"] >= 500]
+            rated = [k for k in range(lo, max(lo, hi)) if self.entries[k]["games"] >= 500]
             rated.sort(key=lambda k: float(self.entries[k]["wr"]))
             for k in rated[:self.hof_size]:
                 protected.add(k)
-            cands = [k for k in range(1, max(1, hi)) if k not in protected]
+            cands = [k for k in range(lo, max(lo, hi)) if k not in protected]
             if not cands:
-                cands = [k for k in range(1, len(self.entries) - 1)]
+                cands = [k for k in range(lo, len(self.entries) - 1)]
             # Drop candidate with highest learner WR (easiest) or smallest log-span when unrated
             best_k, best_score = cands[0], -1e9
             for k in cands:
-                span = math.log((self.entries[k + 1]["iter"] + 100.0) / (self.entries[k - 1]["iter"] + 100.0))
+                prev_it = self.entries[k - 1]["iter"] if k > 0 else max(0, self.entries[k]["iter"] - 50)
+                span = math.log((self.entries[k + 1]["iter"] + 100.0) / (prev_it + 100.0))
                 sc = float(self.entries[k]["wr"]) - 0.15 * span
                 if sc > best_score:
                     best_score, best_k = sc, k
@@ -378,30 +410,33 @@ class LeagueOpponentPool(V5OpponentPool):
         target_model.load_state_dict(sd, strict=False)
         return None
 
-    def sample_uniform(self, target_model: LoxiasModel, wr_cap: float = 1.0, min_games: int = 1000):
-        """Sample uniformly across Elo-gated historical snapshots (dropping trivial wr > wr_cap snapshots) + all externals."""
+    def _eligible_entries(self, wr_cap: float = 1.0, min_games: int = 1000) -> list[dict]:
+        """Return Elo-gated self-snapshots (dropping trivial wr > wr_cap snapshots) + all externals."""
         if wr_cap < 1.0 and self.entries:
             kept = [e for e in self.entries if (e["games"] < min_games) or (float(e["wr"]) <= wr_cap)]
             if not kept:
                 # If learner beats all snapshots > wr_cap, keep the hardest half (lowest learner wr)
                 ranked = sorted(self.entries, key=lambda e: float(e["wr"]))
                 kept = ranked[:max(1, (len(ranked) + 1) // 2)]
-            cand = kept + self.externals
-        else:
-            cand = self.entries + self.externals
+            return kept + self.externals
+        return self.entries + self.externals
+
+    def sample_uniform(self, target_model: LoxiasModel, wr_cap: float = 1.0, min_games: int = 1000):
+        """Sample uniformly across Elo-gated historical snapshots (dropping trivial wr > wr_cap snapshots) + all externals."""
+        cand = self._eligible_entries(wr_cap=wr_cap, min_games=min_games)
         assert cand, "LeagueOpponentPool is empty"
         idx = int(torch.randint(0, len(cand), (1,), generator=self.gen).item())
         e = cand[idx]
         ext_player = self._load_entry_into(e, target_model)
         return e, ext_player
 
-    def sample_pfsp(self, target_model: LoxiasModel, power: float = 2.0, eps: float = 0.05):
-        """Sample prioritized by exploitability: weight = (1 - learner_wr)^power + eps."""
-        all_entries = self.entries + self.externals
-        assert all_entries, "LeagueOpponentPool is empty"
-        weights = torch.tensor([(max(0.0, 1.0 - float(e["wr"])) ** power) + eps for e in all_entries], dtype=torch.float64)
+    def sample_pfsp(self, target_model: LoxiasModel, power: float = 2.0, eps: float = 0.01, wr_cap: float = 1.0, min_games: int = 1000):
+        """Sample prioritized by exploitability over Elo-gated snapshots: weight = (1 - learner_wr)^power + eps."""
+        cand = self._eligible_entries(wr_cap=wr_cap, min_games=min_games)
+        assert cand, "LeagueOpponentPool is empty"
+        weights = torch.tensor([(max(0.0, 1.0 - float(e["wr"])) ** power) + eps for e in cand], dtype=torch.float64)
         idx = int(torch.multinomial(weights / weights.sum(), 1, generator=self.gen).item())
-        e = all_entries[idx]
+        e = cand[idx]
         ext_player = self._load_entry_into(e, target_model)
         return e, ext_player
 
@@ -2795,10 +2830,12 @@ def main() -> None:
     ap.add_argument("--unif-frac", type=float, default=0.40, help="fraction of games vs uniform historical opponent")
     ap.add_argument("--pfsp-frac", type=float, default=0.40, help="fraction of games vs exploitability-prioritized (PFSP) opponent")
     ap.add_argument("--pfsp-power", type=float, default=2.0, help="PFSP exploitability exponent on (1 - wr)")
+    ap.add_argument("--pfsp-eps", type=float, default=0.01, help="PFSP minimum sampling weight floor")
     ap.add_argument("--pool-size", type=int, default=32, help="max historical snapshots retained")
     ap.add_argument("--pool-every", type=int, default=50, help="iterations between adding EMA snapshot to league")
     ap.add_argument("--pool-switch-every", type=int, default=2, help="iterations before resampling league opponents")
-    ap.add_argument("--pool-wr-cap", type=float, default=0.62, help="Elo-gate uniform slot: skip self-snapshots beaten > cap")
+    ap.add_argument("--pool-wr-cap", type=float, default=0.62, help="Elo-gate uniform & PFSP slots: skip self-snapshots beaten > cap")
+    ap.add_argument("--pool-min-iter", type=int, default=0, help="prune self-snapshots older than this iter on resume & unpin s0")
     ap.add_argument("--pool-anchor", action="append", default=[], help="optional fixed league anchor name=spec")
 
     # Item 3: Normalized entropy floor
@@ -3171,9 +3208,14 @@ def main() -> None:
     pool_iters_left = 0
     has_recurrent_pool = False
     if args.unif_frac > 0 or args.pfsp_frac > 0:
-        pool = LeagueOpponentPool(out, max_size=args.pool_size, seed=args.seed, hof_size=args.hof_size)
+        pin_init = (args.pool_min_iter <= 0) and (args.pool_wr_cap >= 0.60)
+        pool = LeagueOpponentPool(out, max_size=args.pool_size, seed=args.seed, hof_size=args.hof_size, pin_initial=pin_init)
         if ck is not None and "pool" in ck:
             pool.load_state_dict(ck["pool"])
+        dropped_n = pool.prune(min_iter=args.pool_min_iter, max_size=args.pool_size)
+        if dropped_n > 0:
+            kept_its = [int(e["iter"]) for e in pool.entries]
+            log(out, f"pruned league pool: dropped {dropped_n} stale snapshots -> kept {len(pool.entries)} (s{min(kept_its)}..s{max(kept_its)}, min_iter={args.pool_min_iter})")
         if not pool.entries:
             pool.add(state["iteration"], ema)
         for spec in args.pool_anchor:
@@ -3324,12 +3366,14 @@ def main() -> None:
                 torch._foreach_copy_(actor_params, m_params)
                 if actor_ema_params is not None:
                     torch._foreach_copy_(actor_ema_params, e_params)
-        if pool is not None and (pool_iters_left <= 0 or unif_entry is None or pfsp_entry is None):
+        need_u = (args.unif_frac > 0 and unif_entry is None)
+        need_p = (args.pfsp_frac > 0 and pfsp_entry is None)
+        if pool is not None and (pool_iters_left <= 0 or need_u or need_p):
             if args.unif_frac > 0:
                 unif_entry, u_pl = pool.sample_uniform(pool_model_unif, wr_cap=args.pool_wr_cap)
                 collector.set_pool_player("unif", u_pl)
             if args.pfsp_frac > 0:
-                pfsp_entry, p_pl = pool.sample_pfsp(pool_model_pfsp, power=args.pfsp_power)
+                pfsp_entry, p_pl = pool.sample_pfsp(pool_model_pfsp, power=args.pfsp_power, eps=args.pfsp_eps, wr_cap=args.pool_wr_cap)
                 collector.set_pool_player("pfsp", p_pl)
             pool_iters_left = max(1, int(args.pool_switch_every))
         if pool is not None:
