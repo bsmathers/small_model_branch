@@ -1,55 +1,30 @@
-# Report 1 — Better Model Architecture, Auxiliary Heads & RL Optimization (`v12+`)
+# Report 1 — Remaining Model Architecture, Auxiliary Heads & RL Ideas (`v13+`)
 
-> **Scope:** Comprehensive, source-verified technical blueprint of architectural, tokenization, attention-kernel, distillation, ensembling, auxiliary-head, loss-function, and RL/optimization upgrades beyond our current **`v11`** baseline (`LoxiasModel`, `17.7M` params, `d=384, L=8, ff=1024`, 19 tokens, SwiGLU, RMSNorm, QK-Norm, static 15-ch `pair_bias`, `belin@3`, `Q·Kᵀ` bilinear policy, 3-way WDL `value_head`, 4-head `mc_value_heads` + randomized priors, dueling `sarsa_q_head`, `oppact`/`katago`/`belief` aux heads, trained in [`train_v9.py`](file:///Users/macuser/mcts_better_eval/metamon/selfplay/py/train_v9.py) with Muon, WSD, HT 35%/25%, `MMD_KL=0.04@0.9995`, `ATTACK_SWITCH_MAGNET=0.005`, EXP3 teams, 40/40/20 league).
+> **Scope:** Unimplemented architectural, tokenization, distillation, ensembling, auxiliary-head, and RL/optimization upgrades beyond our current **`v12`** model (`LoxiasModel`, `35.4M` total / `~25M` active inference, `d=512, L=6, ff=1536`, `N=24` w/ 5 `S_5` switch tokens, `manual_attn`, `val_layer=4` split + stop-grad value-to-policy feedback, `side_pool`, `opp_pol_10`, 51-bin HL-Gauss, rank-32 `joint_q [9×10]`, `v12` PP/turn-outcome/volatility aux + detached `priv_critic` GAE, `oak` `q_spread` subsampling, decoupled critic/Q minibatches, `gamma=0.9998`, `TD λ=0.6`, HoF-12 league).
 >
-> **Sources:** Full audit of all 66 pages (32,044 messages, Nov 1 – Dec 19, 2026) of the `pkmn.ai` Discord `#general` archive (`/Users/macuser/Downloads/general/general-page-1.txt`..`66.txt`), `butter76/CatGPT`, `pokemon-labs/oak`, KataGo, and user design proposals. Every Discord quote below is verified verbatim against the raw archive.
+> **Already Shipped in `v12` (18 sections pruned from this report):** See [`DEVLOG.md`](DEVLOG.md) (Phase 7 + Provenance Appendix) for full documentation of everything already implemented.
 >
-> **Companion Reports & Backlogs:**
-> - [`REPORT_MODEL_INPUTS.md`](file:///Users/macuser/mcts_better_eval/REPORT_MODEL_INPUTS.md)
-> - [`REPORT_SEARCH.md`](file:///Users/macuser/mcts_better_eval/REPORT_SEARCH.md)
-> - [`MODEL_FEATURES_TODO.md`](file:///Users/macuser/mcts_better_eval/MODEL_FEATURES_TODO.md)
+> **Sources:** Full audit of all 66 pages (32,044 messages, Nov 1 – Dec 19, 2026) of the `pkmn.ai` Discord `#general` archive, `butter76/CatGPT`, `pokemon-labs/oak`, and KataGo.
+>
+> **Companion Reports:**
+> - [`REPORT_MODEL_INPUTS.md`](REPORT_MODEL_INPUTS.md)
+> - [`REPORT_SEARCH.md`](REPORT_SEARCH.md)
+> - [`REPORT_HUMAN_EXPLOITATION.md`](REPORT_HUMAN_EXPLOITATION.md)
+> - [`DEVLOG.md`](DEVLOG.md)
 
 ---
 
-## Executive Summary & Recommended `v12` Rollout Tiers
+## Executive Summary & Remaining `v13+` Rollout Tiers
 
-| Tier | Priority Upgrades | Expected Impact | Effort |
+| Tier | Remaining Unimplemented Upgrades | Expected Impact | Effort |
 | :--- | :--- | :--- | :--- |
-| **Tier 1 — Immediate `v11` / Zero-Retrain Diagnostics & RL Fixes** | Manual `Q @ K^T` attention (`L=19`), Weight-Straightness + Per-Module Split LR, Decoupled Critic vs Actor Batch Sizing (`2k–4k` critic vs `16k–32k` policy), Aux/Value Trunk Gradient Budgeting (`~50/50`), Advantage Winsorization + Two-Phase HT Curriculum, `gamma=0.9998` + `TD λ=0.6`, KL early-stop (`≤0.02`) & `>99%` lock-in probe, FP32 master weights audit, Early-resign w/ `20%` crit safeguard | `+30–80 Elo` stability/strength + `1.6–1.9×` throughput | Low |
-| **Tier 2 — Core `v12` Architecture Redesign (Warm-Start via Half-Hearted Distill)** | Wider-Shallower (`d=512, L=6`) or Typed-Token SwiGLU FFNs, Policy Layers After Value Split (`L6 → val, L7–8 → pol`), Dedicated Switch Action Tokens, Multi-Granularity Side Pooling, Single-Pass Dual-Player Policy (`opp_pol_9`), HL-Gauss Value Head, Dual PP-Value & PP-Scarcity Aux Heads, Outcome-Volatility Aux Head, KataGo Turn-Outcome/Margin + Speed-Order Aux Heads, Pairwise Joint `Q(s, a1, a2)` Head, Privileged Training-Only Critic `V_priv(s_full)` | `+60–150 Elo` raw policy + cleaner search leaves + PP conservation + zero `>=0.99` trolling | Medium |
-| **Tier 3 — Search-Specific Nets, Ensembling & Research Frontiers** | Cross-Family CPU Distillation (`v12 → INT8/FP16 MLP` inside `rnative.zig` at `20–50 µs/eval`), Perfect-Info (`PI`) Determinized Leaf Evaluator, Cross-Architecture Ensembling (`+3%` WR), Learned 1v1 Matchup Oracle Fed Back Into Trunk, Decoupled Root-Only Causal NTP Belief Encoder, Search-Policy as Reverse-KL MMD Magnet, Exhaustive `81×K` 1-Ply Q-Matrix Rollouts, Smolgen, Directional Activation Steering | `+80–200 Elo` end-to-end with search | Med–High |
+| **Tier 1 — High-ROI `v12` Follow-Ups & RL Upgrades** | Separate critic grad-clip/LR for `Q`/`MC`, Exhaustive `81×K` 1-ply Q-matrix supervision, Late-stage `q_spread` filter-disable curriculum + `300k` sliding window, 2-sided symmetric early resignation w/ `20%` crit safeguard, Search-policy as reverse-KL MMD magnet, Selective post-facto search distillation | `+30–80 Elo` value/policy sharpness + throughput | Low–Med |
+| **Tier 2 — Next-Gen `v13` Architecture & Aux Heads** | Typed-Token SwiGLU FFNs, Pairwise `(my_mon, their_mon)` Matchup Tokens, Smolgen dynamic attention bias, Register tokens, Short-horizon `V_8` + turns-remaining + speed-order aux, Aleatoric variance + optimistic policy head, Learned 1v1 Matchup Oracle fed back into trunk | `+40–100 Elo` raw policy & tactical depth | Med–High |
+| **Tier 3 — Search-Specific Nets, Ensembling & Research Frontiers** | Train Big → Distill Small (`1–4M`) + Quantized Zig MLP inside `rnative.zig` (`20–50 µs/eval`), Perfect-Info (`PI`) leaf evaluator, Cross-Architecture Ensembling (`+3%` WR), Root-Only Causal NTP Belief Encoder, Hierarchical Update-Wise Protocol Transformer, Directional Activation Steering, Backwards-Induction Endgame Seeding | `+80–200 Elo` end-to-end with search | Med–High |
 
 ---
 
-## Section 1 — Backbone, Attention, Tokenization & Scaling Geometry (14 Ideas)
-
-### 1.1 Manual `Q @ K^T` Attention Instead of PyTorch SDPA (`L=19`) `[P0 | Low Effort]`
-- **Inspiring Comment(s):**
-  - `@todo12345` (12/14/2026 5:10 AM, `general-page-6.txt`):
-    > "15.8m params (384x8 transformer, 13 tokens). we were actually already at ~1070 g/s before adding resign (resign only gave the last ~10%). the big jumps on 5090 were: / - manual Q@K^T attention instead of SDPA for L=13 tokens (~1.6–1.9x faster on blackwell, straight from the gist) / - torch.compile + CUDA graph buckets for rollout inference / - compiled static PPO update + Horvitz-Thompson advantage subsampling (~51% of rows with 1/p weights) / - rust poke-engine on 46 zen 5 vcpus (env is only ~0.1s/update)"
-- **What We Interpreted From It:**
-  - FlashAttention / `F.scaled_dot_product_attention` is engineered for long sequences (`L >= 256`) where `O(L²)` HBM traffic dominates. At `L = 13..21`, SDPA suffers massive tile-padding waste (`19` padded to `64` or `128`) and kernel launch overhead, whereas explicit `(Q @ K.transpose(-2, -1)) * scale + bias` fused by `torch.compile` stays entirely in registers/L1 and runs **`1.6–1.9×` faster** for both training and rollout inference.
-- **Concrete Design for `v11`/`v12`:**
-  - In [`loxias_model.py`](file:///Users/macuser/mcts_better_eval/metamon/selfplay/py/loxias_model.py), replace `F.scaled_dot_product_attention` inside `Block` with explicit `attn = torch.matmul(q, k.transpose(-2, -1)) * (self.hd ** -0.5) + pair_bias` → `attn = F.softmax(attn, dim=-1)` → `out = torch.matmul(attn, v)` (keeping `softmax` in FP32 when needed for stability). Pair with fixed batch-size CUDA graph buckets (`{256, 1024, 4096}`) during rollout inference so our RTX 3090 acting utilization jumps from `~50–60%` toward `>85%`.
-
-### 1.2 Wider & Shallower Scaling (`d=512–640, L=6`) + Node-Firing Saturation Probe `[P0 | Med Effort]`
-- **Inspiring Comment(s):**
-  - `@wildfire` (12/08/2026 4:45 PM, `general-page-13.txt`):
-    > "I'm about to distill a 15M model into a new 32M model. Indications from batistas gist about model saturation is that all my nodes are firing >50% of the time, so I'm going wider and shallower, and adding policy specific layers"
-  - `@batista` (12/07/2026 11:55 AM, `general-page-14.txt`):
-    > "And larger in the dimension that I know itll use, which was width btw"
-    > "If neon isnt gaslighting me, it estimates ill get about a 2x larger net for about 15% more wall clock time"
-  - `@batista` (11/06/2026 10:16 PM, `general-page-51.txt`):
-    > "distilled from 16 layers to 8 layers and with 2 hours of RL after imitation training the 8 layer net beat the 16"
-  - `@sauce` (11/02/2026 12:45 PM, `general-page-63.txt`):
-    > "whoaa i only saw worse results with more depth"
-  - `@Shieldpoke` (12/16/2026 6:41 PM, `general-page-4.txt`):
-    > "38.2M vs 17.4M (same 13-tok contract, roughly 320M games each): +4.4 Elo combined (50.96% CTS); -37% to -42% exact endgame MSE (0.0017 vs 0.0027); 2.25x better preview symmetry — \"Pure width/head/decoder scaling on the same 13-token input gave a real but modest raw Elo lift—and much cleaner value/endgame geometry."
-- **What We Interpreted From It:**
-  - Across multiple independent Pokémon bot builders (both singles and VGC), entity transformers saturate **width before depth**: at `~15M` params (`d=384, L=8`), FFN neurons fire `>50%` of the time (polysemantic congestion), whereas depth beyond `6–8` layers hurts optimization speed and yields worse Elo/wall-clock. Moreover, GPU tensor cores parallelize width much better than sequential depth (`2×` params for `~15%` wall-clock cost), and wider nets produce **`-37%` to `-42%` lower exact endgame value MSE**—which disproportionately amplifies search!
-- **Concrete Design for `v11`/`v12`:**
-  - First run a 10-line activation-sparsity / firing-rate probe on our live `v11` `iter 1000+` checkpoint across every SwiGLU FFN layer (`(F.silu(gate) > 0).float().mean(0)`).
-  - For `v12`, test **`d=512, L=6, ff=1536`** (`~24M` params, shallower sequential critical path than `L=8`) or **`d=512, L=8, ff=1536`** (`~31M` params) warm-started from `v11` via short up-distillation (see §4.10), gating both raw Elo and exact 1v1/2v2 value MSE.
+## Section 1 — Backbone, Attention, Tokenization & Scaling Geometry (8 Remaining Ideas)
 
 ### 1.3 Deterministic Token-Class-Specific FFNs (Typed-Token SwiGLU Experts) `[P1 | Med Effort]`
 - **Inspiring Comment(s):**
@@ -74,19 +49,6 @@
 - **Concrete Design for `v11`/`v12`:**
   - Build a second architecture family (`LoxiasMixer`): `AttnBlock → TokenMixerMLP(19→38→19) + ChannelSwiGLU → AttnBlock`, specifically to A/B against pure Transformer `v12` and to serve as an orthogonal ensemble partner.
 
-### 1.5 "Policy Layers After Value" Trunk Split `[P0 | Low Effort]`
-- **Inspiring Comment(s):**
-  - `@wildfire` (12/16/2026 6:37 PM, `general-page-4.txt`):
-    > "Eh, i copied size and stuff like policy layers after value but then you ripped my token structure for v10 so who's to say 😛"
-  - `@wildfire` (12/09/2026 2:52 PM, `general-page-12.txt`):
-    > "I believe you're feeding more of your heads into your policy layers, which might be the difference, I encode more things up front"
-  - `@wildfire` (12/08/2026 4:45 PM, `general-page-13.txt`):
-    > "...so I'm going wider and shallower, and adding policy specific layers"
-- **What We Interpreted From It:**
-  - A huge recurring RL failure mode in Pokémon bots is value loss hijacking the shared final layers (making value sharpen while policy degrades—see §3.4). Tapping `value_head` and `mc_value_heads` off layer `L - 2` (e.g., layer 6 of 8) and reserving layers `L - 1, L` exclusively for the policy (and optionally injecting stop-grad or lightly weighted aux-head predictions like `belin`, `ovo_winprob`, and `V` into those final policy layers) cleanly separates tactical action selection from static board evaluation.
-- **Concrete Design for `v11`/`v12`:**
-  - In `LoxiasModel.forward`: after block 5 (of 8, or block 4 of 6), branch off `x_val = norm_val(x)` to feed `value_head`, `mc_value_heads`, and `katago` margin heads; project `[belin_probs, val_summary]` back into `x` and run the final 2 blocks strictly for `pol_head`, `opp_pol_9`, and `sarsa_q` / `Q(s, a1, a2)`.
-
 ### 1.6 Smolgen (Dynamic Input-Conditioned Pairwise Attention Bias) `[P2 | Med Effort]`
 - **Inspiring Source:** `butter76/CatGPT` (Nikhil Reddy's public JAX/Flax Transformer repo, adapted from Leela Chess Zero / Lc0; `MiracleGPT 1.0.1` ADV #1 author).
 - **What We Interpreted From It:**
@@ -98,15 +60,6 @@
 - **Inspiring Source:** `butter76/CatGPT` (GitHub).
 - **What We Interpreted From It:**
   - Pre-LN RMSNorm can experience representation collapse / gradient imbalance when scaling past `L >= 12` layers. Keel normalization combines Post-LN expressivity with Pre-LN stability. Given the consensus in §1.2 that width beats depth in Pokémon (`L=6..8`), keep Keel queued strictly if we ever run a deep `L=12–16` experiment.
-
-### 1.8 Dedicated Learned Switch Action Tokens `[P1 | Low Effort]`
-- **Inspiring Comment(s):**
-  - `@heyo392` (11/18/2026 11:06 PM, `general-page-36.txt`):
-    > "i did notice that in my critic, which is trained to predict Q(s, a1, a2) that, that additional learned switch tokens helped (instead of reusing the pokemon token to represent switch). seems to me like the pokemon token was originally a little overloaded (but this could depend on other architectural choices)"
-- **What We Interpreted From It:**
-  - In `v11`, our `Q·Kᵀ` policy head scores switches directly against bench Pokémon entity tokens `x[:, 2:7]`. Those entity tokens must simultaneously represent long-term bench value, status/PP reserves, and "what happens if I switch this mon in *on this exact turn*." Adding 5 dedicated learned `switch_action` tokens (initialized with a projection of bench slot `k` + switch-in safety features) decouples "entity identity" from "switch action utility"—especially critical once we add the pairwise `Q(s, a1, a2)` head (§3.8).
-- **Concrete Design for `v11`/`v12`:**
-  - Append 5 switch-action tokens (or form them after block 4 via cross-attention/projection from `x[:, 2:7]` + `own_act` + `opp_act`) and score switch policy logits + `Q(s, i, j)` rows from those dedicated action tokens.
 
 ### 1.9 Dedicated Pairwise `(my_mon, their_mon)` Matchup Tokens `[P1 | Med Effort]`
 - **Inspiring Comment(s):**
@@ -130,27 +83,6 @@
   - Vision/entity transformers often repurpose unimportant entity tokens (like fainted Pokémon slots) as global attention sinks / scratchpads. Appending `2–4` learned register tokens gives the transformer clean scratchpad slots for global endgame/PP/Sleep-Clause bookkeeping without distorting entity token representations. Low cost, easy ablation alongside `v12`.
 - **Concrete Design for `v11`/`v12`:**
   - Append `nn.Parameter(torch.randn(1, 2, d) * 0.02)` to the token sequence (`L=19 → 21`) with zero `pair_bias` rows/cols.
-
-### 1.11 Multi-Granularity Side Pooling in Heads `[P0 | Low Effort]`
-- **Inspiring Comment(s):**
-  - `@Shieldpoke` (11/03/2026 11:38 AM, `general-page-60.txt`):
-    > "Field summary, both active pokemon, average of our side, average of their side, average of recent events"
-- **What We Interpreted From It:**
-  - Currently `v11` builds policy queries and value inputs primarily from `[global, own_active, opp_active]`, forcing the `global` token to bottleneck all 12 Pokémon's macro health, paralysis spread, and remaining sweeper threats. Concatenating permutation-invariant `mean(own_side)` and `mean(opp_side)` (masked over alive mons, or mean + max) directly into the value and policy-query projections gives immediate macro visibility at near-zero FLOPs.
-- **Concrete Design for `v11`/`v12`:**
-  - Replace head input `[g, own_act, opp_act]` (`3*d`) with `[g, own_act, opp_act, mean(own_mons), mean(opp_mons)]` (`5*d`, plus `alive`-masked mean for bench health). Zero ABI change, `<0.1%` latency overhead.
-
-### 1.12 Single-Pass Dual-Player Policy Output (`opp_pol_9`) `[P0 | Low Effort]`
-- **Inspiring Comment(s):**
-  - `@open-cover` (11/25/2026 9:50 AM & 11/26/2026 12:51 PM, `general-page-30.txt` & `general-page-29.txt`):
-    > "Its perfect info so I do one inference for both players. It has a W/D/L value output and two policy heads for both players"
-    > "this one has policy heads for both players"
-  - `@router` (12/04/2026 4:13 PM, `general-page-16.txt`):
-    > "basically \"yea our net is probably the problem but ignoring our opponent head and instead just playing it out as a flipped game with our slot1 policy might be helpful\""
-- **What We Interpreted From It:**
-  - Our `v11` already has an auxiliary `oppact` head, but it isn't structured as a clean, legality-masked 9-slot opponent action distribution (`4 revealed/slot moves + 5 bench switches`) usable directly inside simultaneous-move search. Making `opp_pol_9` a first-class 9-action head (aligned to the opponent's action space) **cuts simultaneous-move search NN inference in half** (one forward pass yields `(π_us, π_opp, V)`), and explicitly lets us A/B `opp_pol_9` vs perspective-flipped self-policy (which `@router` notes is an essential sanity check to catch weak opponent heads!).
-- **Concrete Design for `v11`/`v12`:**
-  - Add a `Q·Kᵀ` bilinear opponent policy head over the opponent's 4 active move tokens + 5 bench slots (supervised on the opponent's exact realized slot action `0..8` from self-play, masked to legal moves in determinized worlds during search).
 
 ### 1.13 Decoupled Root-Only Causal NTP Battle-History Belief Encoder `[P2 | High Effort]`
 - **Inspiring Comment(s):**
@@ -257,79 +189,7 @@
 
 ---
 
-## Section 3 — Auxiliary Heads & Loss Functions (10 Ideas)
-
-### 3.1 Dual PP-Value & PP-Scarcity Auxiliary Heads `[P0 | Low Effort]`
-- **Inspiring Comment(s):**
-  - **User design proposal** + `@Spreek` (12/19/2026 7:12–7:13 PM, `general-page-1.txt`):
-    > "aux heads for pp stuff helped, both predicting how much pp will get used before end of game and some measure of impact of that pp"
-    > "granted it tends to make it so the bot only wastes SOME of its pp instead of literally all of it 😂"
-  - `@open-cover` (12/19/2026 7:20 PM, `general-page-1.txt`):
-    > "like pp is rarely impactful to game result so the net is probably just never gonna learn it with only value/policy targets"
-  - `@heyo392` (12/13/2026 5:18 PM, `general-page-7.txt`):
-    > "humans feel better at pp stall because / 1. they micro optimize pp because its an objective in their head. bots get signal for wr and that pp -> wr signal is very noisy / 2. pp stall requires more precise lines. its hard to balance exploration when ur bot is doing both 20 and 500 length horizon tasks."
-- **What We Interpreted From It:**
-  - In Gen 1 OU (Chansey Soft-Boiled / Ice Beam, Starmie Recover / Blizzard, Alakazam Recover, Snorlax Rest / Self-Destruct), PP rarely decides *most* games, so terminal W/L gradients alone are far too sparse to teach PP thrift—causing bots to casually waste Blizzard/Recover PP in midgame. Adding **strictly auxiliary** PP prediction heads (never PPO return shaping!) gives dense per-turn supervision every single game, forcing the shared trunk to encode PP scarcity and future exhaustion risk.
-- **Concrete Design for `v11`/`v12`:**
-  - From self-play episode end logs, compute two dense per-move/per-state targets at every decision `t`:
-    1. **Move PP-Usage Head (`[B, 4]` active moves, or `[B, 6, 4]`):** predict `(pp_t - pp_end) / pp_max` (fraction of remaining PP that will be consumed before game end) + binary `P(move hits 0 PP before game end)`.
-    2. **PP-Impact / Margin Head (`[B, 3]`):** predict future recovery-PP margin `(own_rec_pp - opp_rec_pp)` at `t + 16` / game end, binary `P(Struggle occurs)`, and optional counterfactual PP-monotonicity audit (`V(s | pp - Δ) <= V(s)`).
-  - Weight conservatively under trunk gradient budgeting (§3.4); strip at inference for zero latency overhead.
-
-### 3.2 HL-Gauss Distributional Value Head (`arXiv:2403.03950`) `[P0 | Low Effort]`
-- **Inspiring Comment(s):**
-  - `@batista` (11/07/2026 11:35 AM & 12:36 PM, `general-page-50.txt`):
-    > "just did a head to head of HL-gauss and plain MSE and hl-gauss won"
-    > "HL-Gauss beat plain CE head to head 51.21% ±0.19"
-  - `@nessiedev` (11/07/2026 11:47 AM & 12:38 PM, `general-page-50.txt`):
-    > "I guess HL-gauss is slight more expressive in that it can say things like \"i think the label is 50% likely to be 0.7 and 50% likely to be 0.9\", rather than \"i think the label is 0.8\". So if you're like training on search values, in theory this could induce something different in the trunk of the net"
-    > "Interesting, my guess is that HL-Gauss is able to express something about the uncertainty of the eval, and learning that induces something good in the trunk."
-  - `@todo12345` (12/19/2026 2:53 PM, `general-page-1.txt`):
-    > "I'm trying a ~22M net now borrowing a bunch of ideas from the VGC v10/v4 gists — dedicated tokens for our 4 active moves, an HL-Gauss value head, Muon, and hidden-set belief/speed aux heads."
-- **What We Interpreted From It:**
-  - Replacing or augmenting a scalar / 3-way WDL value target with a `K`-bin Gaussian-smoothed histogram (`HL-Gauss`, e.g., `K=51` bins over `[-1, +1]`, `σ = 0.75 * bin_width`) beat MSE decisively and beat binary CE **`51.21% ± 0.19%`** in controlled H2H tests (`@Xemor` p.51 saw null on his setup, so treat as a clean A/B!). In our setup, where `value_head` predicts continuous TD-λ returns (not just binary `{0, 1}` outcomes!), HL-Gauss preserves multi-modal / uncertainty shape in the trunk gradients.
-- **Concrete Design for `v11`/`v12`:**
-  - Replace `value_head`'s 3-way WDL cross-entropy on TD-λ targets with `K=51`-bin HL-Gauss CE over `[-1, 1]` (keeping a tiny 3-way WDL head or computing `E[z]` directly from bin centers for search, plus bin variance `Var(z)` for free!).
-
-### 3.3 Outcome-Volatility Aux Head (`E[|V_{t+1} - V_t|]`) `[P1 | Low Effort]`
-- **Inspiring Comment(s):**
-  - `@sauce` (11/06/2026 7:45–7:46 AM, `general-page-53.txt`):
-    > "yeah but a 50/50 could be a real early game evaluation or it could represent a real endgame coin flip gamble"
-    > "but those situations are so different that wrapping it all up in one float seems like not enough. do you have a bunch of aux heads?"
-- **What We Interpreted From It:**
-  - A value of `0.50` hides two wildly different Gen 1 states: Turn 1 (calm, `|V_{t+1} - V_t| ≈ 0.03`) vs. a paralyzed Chansey vs Tauros Hyper Beam coin flip (`|V_{t+1} - V_t| ≈ 0.45`). Predicting expected 1-turn value swing teaches the trunk to recognize knife-edge tactical turns—and gives our search engine a **zero-cost adaptive-budget trigger** (spend 5× more rollouts when predicted volatility is high!).
-- **Concrete Design for `v11`/`v12`:**
-  - Add a 1-scalar Huber/L1 aux head predicting `|V_ema(s_{t+1}) - V_ema(s_t)|` (already computed during GAE rollout collection in `train_v9.py`!).
-
-### 3.4 Strict Aux & Value Trunk Gradient Budgeting (`~50/50` Actor vs Critic) `[P0 | Low Effort]`
-- **Inspiring Comment(s):**
-  - `@nessiedev` (11/02/2026 10:12 AM, `general-page-64.txt`):
-    > "Are you letting their loss backprop through the trunk? And are you budgeting it? I find that if you don't budget then very bad things can happen"
-  - `@MissingNoZero` (11/11/2026 1:13 PM & 11/19/2026 2:08 PM, `general-page-44.txt` & `general-page-35.txt`):
-    > "If you're sharing weights with other parts of the net, check the gradients. Early versions of my net all the updates were going to the eval and nothing else. Common issue in RL. One thing can seem to be learning but it can still be broken"
-    > "Check your shared trunk isnt getting taken over by the value loss"
-  - `@dotKuro` (11/11/2026 1:12 PM, `general-page-44.txt`):
-    > "something I noticed is that my policy seems to have gotten worse over time but the evaluation part of the net got way better at the same time."
-  - `@cryolite` (12/08/2026 11:52 AM, `general-page-13.txt`):
-    > "Its about 50/50 actor value head split"
-  - `@Spreek` (11/02/2026 10:13 AM, `general-page-64.txt`):
-    > "i havent had much luck grafting new ones on but idk, i might be doing it wrong"
-- **What We Interpreted From It:**
-  - In `v11`, we backprop `pol`, `vce`, `qce`, `mc` (4 heads), `cons`, `cf`, `opp`, `kt`, and `bel` all into the same shared trunk—and **we have never measured what fraction of trunk gradient norm comes from PPO policy vs value/aux heads**! If critic + aux heads contribute 85% of trunk gradient norm, policy learning silently starves. Also, never graft new aux heads late into a mature checkpoint—include them from step 0 (or Stage 0 distillation).
-- **Concrete Design for `v11`/`v12`:**
-  - Add a diagnostic probe every 50 iters in `train_v9.py` computing `||∂L_head / ∂h_trunk||_2` for `pol`, `val+mc+q`, and `aux_total`. Use a custom autograd gradient-scaling hook (`GradScale(α)`) on each non-policy branch entering the trunk so `||g_pol|| : ||g_val|| : ||g_aux||` stays near **`50% : 35% : 15%`**.
-
-### 3.5 Omniscient / Privileged Training-Only Critic (`V_priv(s_full)`) `[P1 | Med Effort]`
-- **Inspiring Comment(s):**
-  - `@batista` (11/30/2026 11:03–11:11 AM, `general-page-20.txt`):
-    > "My training only critic is gonna be omniscient as fuck boy"
-    > "I just had my neon look at that site freezai linked and it got the idea to try an omniscient training only critic and I thought the name was cool"
-  - `@cryolite` (11/25/2026 3:52 PM, `general-page-30.txt`):
-    > "Idk whos idea it was but an auxillary critic which sees both sides’ teams seems pretty useful in basic testing"
-- **What We Interpreted From It:**
-  - Classic asymmetric actor-critic (CTDE): during self-play, `train_v9.py` ALREADY holds both `p1`'s exact `own` obs and `p2`'s exact `own` obs in memory. Computing GAE advantages with a privileged critic `V_priv(s_p1_own, s_p2_own)` eliminates hidden-set variance from advantage estimates (cleaner PPO policy updates!) while keeping the partial-observation `value_head` strictly uncontaminated for CTS inference/search.
-- **Concrete Design for `v11`/`v12`:**
-  - Train a separate lightweight privileged critic (or dedicated privileged trunk-branch `V_priv`) taking `[own_mons_p1, own_mons_p2, field]` strictly inside `train_v9.py` to produce GAE advantages `A_t`, while keeping partial-obs `value_head` & `mc_value_heads` supervised on returns for search.
+## Section 3 — Auxiliary Heads & Loss Functions (3 Remaining Ideas)
 
 ### 3.6 Learned 1v1 Matchup Aux Oracle Fed Back Into the Trunk ("Nessie's Evil Singles Idea") `[P1 | High Effort]`
 - **Inspiring Comment(s):**
@@ -345,36 +205,6 @@
 - **Concrete Design for `v11`/`v12`:**
   - Stage A (cheap analytical surrogate first—see `REPORT_MODEL_INPUTS.md` §1.2): switch-in-aware analytical 1v1 race.
   - Stage B (true neural oracle): train a tiny 200k-param 1v1 Gen 1 net on `1v1` self-play in `libpkrl.so`; label `6×6` alive pairs asynchronously during `train_v9.py` rollouts; inject `ovo_winprob` at layer 3 alongside `belin@3` via a zero-initialized projection.
-
-### 3.7 KataGo-Style Turn-Outcome / Margin Aux Targets (`>=0.99` Anti-Trolling) `[P0 | Low Effort]`
-- **Inspiring Comment(s):**
-  - `@Shao` (11/01/2026 8:33–8:34 PM & 11/02/2026 10:15 AM, `general-page-64.txt`):
-    > "good news, the new aux targets have completely eliminated the trolling on decided positions"
-    > "the policy at this point in time is as strong as mikumiku-policy is with 34% of the games trained"
-    > "the ones I just added have measurably stopped >= 0.99 trolling"
-  - `@wildfire` (12/09/2026 2:50 PM, `general-page-12.txt`):
-    > "I have 12 and thought it was egregious, 6 for set belief, 3 for turn outcome (damage, kos, margin), opponent move, opponent mega, and pairwise speed."
-  - `@Arkemenes` & `@Pizza` (11/13/2026 10:53–10:57 AM, `general-page-42.txt`):
-    > "@Pizza: if you by W/L and Pokemon left on both sides to encourage preservation, you would encourage stally tactics because you want to keep all your Pokemon alive."
-    > "@Arkemenes: As a player, I have my playstyle, but a bot, IMO, should be able to play any playstyle, not favoring or penalizing anyone..."
-- **What We Interpreted From It:**
-  - Our `v11` already has `katago` (remaining alive count / HP margin at game end), *not* immediate **turn-outcome** targets (next-turn damage dealt, next-turn KO occurred, 1-turn HP margin delta). Adding immediate turn-outcome targets strictly as **auxiliary heads** (never PPO reward shaping, which `@Pizza`/`@Arkemenes` warn biases Offense vs Stall) gave `@Shao` **`~3×` sample efficiency** (matching prior strength in 34% of games) and **eliminated `>=0.99` winning-position switch-trolling**!
-- **Concrete Design for `v11`/`v12`:**
-  - Add a 3-target `turn_outcome` aux head predicting `(dmg_dealt_to_opp_next_turn, ko_scored_next_turn, hp_margin_delta_next_turn)` from the rollout transition `(s_t, s_{t+1})` (zero simulator cost!).
-
-### 3.8 Pairwise Joint Action-Value Matrix Head `Q(s, i, j)` (`9 × 9`) `[P1 | Med Effort]`
-- **Inspiring Comment(s):**
-  - `@heyo392` (11/18/2026 11:06 PM, `general-page-36.txt`):
-    > "i did notice that in my critic, which is trained to predict Q(s, a1, a2) that, that additional learned switch tokens helped (instead of reusing the pokemon token to represent switch)."
-  - `@open-cover` (11/25/2026 8:40 PM & 12/09/2026 2:21 PM, `general-page-29.txt` & `general-page-12.txt`):
-    > "(expected) SARSA trains a head that does Q-value estimation. So we can try to use this for model(sim)-free search using the usual MMD update rule"
-    > "ok heres the first thing neon high came up with when we briefly discussed fixing advantage filtering in the simul-move, stochastic case. It requires using a Q-value head (I have one because I use expected SARSA). I have not tried it but I eventually will <https://gist.github.com/open-cover/5e97fa85bcb9320b53e3165f22a0bfe2>"
-- **What We Interpreted From It:**
-  - `v11`'s `sarsa_q_head` only predicts marginal `Q(s, i)` (`9` numbers). In simultaneous-move Pokémon, the value of clicking Body Slam vs switching depends completely on *what the opponent clicked on the same turn*. A dueling bilinear `9×9` head:
-    $$Q(s, i, j) = \operatorname{logit}(V(s)) + A_{\text{us}}(i) + A_{\text{opp}}(j) + \langle u_i, v_j \rangle$$
-    (built on top of dedicated switch action tokens §1.8 and supervised on realized `(a_us, a_opp)` pairs—or exhaustive `81×K` rollouts §4.9) simultaneously (1) provides **zero-rollout cell priors** for Bayesian Joint MMD search, (2) enables **model-free 0-ply MMD solving**, and (3) fixes simultaneous-move advantage filtering!
-- **Concrete Design for `v11`/`v12`:**
-  - Replace/extend `sarsa_q_head` with rank-32 bilinear `Q(s, i, j)` (`[B, 9, 9]`), zero-centered over policy marginals `E_{i~π1}[A_us(i)] = 0`, `E_{j~π2}[A_opp(j)] = 0`, supervised via CE/HL-Gauss on realized `(a1, a2)` TD-λ returns.
 
 ### 3.9 Short-Horizon Value (`V_8`), Turns-Remaining & Pairwise Speed-Order Aux Heads `[P1 | Low Effort]`
 - **Inspiring Comment(s):**
@@ -396,31 +226,9 @@
 
 ---
 
-## Section 4 — RL Optimization, Search-Guided RL, Curricula & Systems Architecture (14 Ideas)
+## Section 4 — RL Optimization, Search-Guided RL, Curricula & Systems Architecture (9 Remaining Ideas)
 
-### 4.1 Decoupled Critic vs. Actor Batch Sizing & Update Cadence `[P0 | Low Effort]`
-- **Inspiring Comment(s):**
-  - `@cryolite` (12/07/2026 5:09 PM, `general-page-14.txt`):
-    > "plus the value head's critical batch size is so much smaller than policy"
-- **What We Interpreted From It:**
-  - Policy gradient (PPO) in noisy Gen 1 OU needs huge minibatches (`16k–32k` decisions) so variance averages out, *whereas* supervised value/Q regression (`vce`, `qce`, `mc_value_heads`) has a **much smaller critical batch size** (`2k–4k`). Running both at `16k` starves the value/Q heads of `4×` gradient steps per rollout—which directly explains why our `qce` and `mc` heads converge slowly relative to policy shifts!
-- **Concrete Design for `v11`/`v12`:**
-  - In `train_v9.py`: keep PPO policy updates at `effective_bs = 16,384` (or `32,768`), and take `2–4` detached-trunk (or lightly budgeted) critic/Q/aux minibatch steps at `bs = 2,048–4,096` per rollout so value/Q calibration tracks policy changes tightly.
-
-### 4.2 Weight-Straightness Diagnostic + Per-Module Split Learning Rates `[P0 | Low Effort]`
-- **Inspiring Comment(s):**
-  - `@todo12345` (12/14/2026 5:06 AM, `general-page-6.txt`):
-    > "the weight straightness diagnostic caught our policy/emb layers ping-ponging (<1x RW), and splitting LR + tuning clip/ent from that directly gave us a +63 elo jump over our 75m checkpoint."
-  - `@batista` (12/13/2026 6:40 AM, `general-page-7.txt`):
-    > "https://gist.github.com/pkmnbotguy/351a95c35d8ab6dfc09377388e468334 \"What Actually Matters for Playing Strength in VGC Neural Networks?\""
-- **What We Interpreted From It:**
-  - When a run enters oscillation (just like our `v11` `iter 600 → 1000` orbit!), measuring per-module weight straightness across saved checkpoints:
-    $$S_m = \frac{\|w_T - w_0\|_2}{\sum_{t=1}^{T} \|w_t - w_{t-1}\|_2} \cdot \sqrt{T}$$
-    immediately reveals which modules are moving productively (`S_m > 1.5`) vs. ping-ponging worse than a random walk (`S_m < 1.0`, typically embeddings and policy output heads!). Dropping LR selectively on oscillating modules while keeping trunk LR healthy delivered **`+63 Elo`** immediately.
-- **Concrete Design for `v11`/`v12`:**
-  - Write a 40-line offline diagnostic script over `/root/work/v11/rl/ema_*.pt` (or non-EMA snapshots) printing `S_m` per module (`species/moves emb`, `blocks 0..7`, `pol_head`, `value_head`, `sarsa_q`). Add per-param-group LR multipliers in `train_v9.py` (e.g., `0.3×` on embeddings/policy head if `S_m < 1.0`).
-
-### 4.3 Exponential Init-LR Doubling Probe + KL Early-Stopping (`≤ 0.02`) + Overconfidence (`>99%`) Lock-In Probe `[P0 | Low Effort]`
+### 4.3 Exponential Init-LR Doubling Probe `[P1 | Low Effort]` *(KL early-stop & `p99` probe already in `v12`)*
 - **Inspiring Comment(s):**
   - `@HSahovic` (12/18/2026 6:56 PM, `general-page-1.txt`):
     > "like i'd double LR every 100k games at init"
@@ -435,7 +243,7 @@
 - **Concrete Design for `v11`/`v12`:**
   - Add `p99 = (probs.max(-1).values[non_forced] > 0.99).float().mean()` to `train_v9.py`'s per-iter log line, add `--kl-early-stop 0.02`, and run an LR-finder probe before committing to `v12` RL.
 
-### 4.4 Advantage Winsorization + Two-Phase Filtering Curriculum + RBY 32k Minibatch / 300k Window `[P0 | Low Effort]`
+### 4.4 Late-Stage Filter-Disable Curriculum + RBY 32k Minibatch / 300k Window `[P1 | Low Effort]` *(winsorization & `oak` `q_spread` already in `v12`)*
 - **Inspiring Comment(s):**
   - `@cryolite` (11/24/2026 10:12 PM & 12/08/2026 4:05 PM, `general-page-31.txt` & `general-page-13.txt`):
     > "ok winzorizing advantages helps denoising a ton"
@@ -457,37 +265,6 @@
   - Directly relevant to `v11`! Our Horvitz-Thompson advantage subsampling (`ht=0.35/0.25`) accelerated early training dramatically, *but* in late RL (`>10–20M` games), advantage filtering over-selects Gen 1 crit/freeze fluke turns, squeezes value predictions toward `50%`, and adds variance that blocks Nash convergence. Meanwhile, **winsorizing (clamping) extreme advantage tails** (`adv.clamp(-3.0, +3.0)` or 1st/99th percentile) denoises RBY crit/freeze spikes cleanly, and scaling policy minibatch to `32k` further dampens Gen 1 RNG noise.
 - **Concrete Design for `v11`/`v12`:**
   - Add `--adv-winsor 3.0` in `train_v9.py`, schedule HT subsampling to anneal OFF (`ht_top=1.0`, full unbiased data) in the final polish phase (`iter > 1500` or cooldown), and test `ACCUM=4` (`32k` policy minibatch) with decoupled `4k` critic minibatches (§4.1).
-
-### 4.5 Discount `gamma = 0.9998` + `TD λ = 0.6` (Never Drop `gamma <= 0.995`!) `[P0 | Low Effort]`
-- **Inspiring Comment(s):**
-  - `@Shieldpoke` (12/13/2026 6:19 PM, `general-page-6.txt`):
-    > "main one gamma too low. i had it at 0.997 but i think 0.9998 is the sweetspot but you can tweak more or less"
-  - `@MissingNoZero` (12/09/2026 1:27–1:33 PM, `general-page-12.txt`):
-    > "Tldr my last policy was trained with gamma 1.0 and uses same search / New policy is gamma 0.995 and the same search does not work with that / On random search on top of reduced gamma policy actually made it worse"
-    > "p2s3 > p3 > p3s3"
-  - `@open-cover` (11/03/2026 7:30 AM & 11/05/2026 5:08 PM, `general-page-61.txt` & `general-page-54.txt`):
-    > "Im trying TD gamma = 0.6 on my latest." → "💀 sorry im vibe RLing. Confirmed it was lambda"
-    > "gamma = 1, GAE lambda = 0.5 and TD lambda = 0.8 for gen 3"
-- **What We Interpreted From It:**
-  - Two critical Gen 1 OU findings: (1) low `gamma` (`0.995–0.997`) creates a subtle policy-vs-search trap—it makes pure policy look slightly crisper while **silently breaking search leaf evaluations** (`p3s3 < p3`) and ruining 100-turn PP stalls; `gamma = 0.9998` (or `1.0`) gives gentle anti-stalling without corrupting search values; (2) RBY's extreme crit/freeze variance benefits from a lower `TD λ ≈ 0.6` (and `GAE λ ≈ 0.5–0.8`) rather than `0.95` Monte-Carlo returns.
-- **Concrete Design for `v11`/`v12`:**
-  - Keep `gamma = 0.9998` (or `1.0`) strictly, and A/B `td_lambda = 0.6` / `gae_lambda = 0.7` vs `0.95` on `v12`.
-
-### 4.6 High Constant LR + Orbit Weight Averaging + Hall-of-Fame Pool (Top-12 + Pinned Anchors) `[P1 | Low Effort]`
-- **Inspiring Comment(s):**
-  - `@batista` (11/27/2026 5:17–6:08 AM & 11/04/2026 7:54 PM, `general-page-27.txt` & `general-page-55.txt`):
-    > "Like before I was using a taper on the LR, but i stopped doing that and iust do constant LR now"
-    > "now I have a pretty high constant LR, so there are actual differences between nets to average"
-    > "it noticed that results were plateauing so we had more time than expected, so it tried averaging the nets we produced during training as a test and it turned out to be a good idea"
-    > "clod recommended a \"hall of fame\" where i keep the top 12 scoring snapshots and rotate them out once i get a new one that's better"
-  - `@MissingNoZero` (11/19/2026 2:08 PM, `general-page-35.txt`):
-    > "PFSP league (make sure very diverse bc lot of most recent checkpoints can all basically be the same. I used to have league but didn't go very far back and they all picked the same move in like 99% states lol)"
-  - `@Ostro` (11/30/2026 3:16 AM, `general-page-21.txt`):
-    > "But frozen opponents are a bad idea long term, even with a lot of them"
-- **What We Interpreted From It:**
-  - Directly explains our `v11` `iter 600–1000` orbit AND how to harvest free Elo from it: instead of decaying LR prematurely, run a healthy constant LR (tamed by `MMD_KL` + `ATTACK_SWITCH_MAGNET`), **soup/average the checkpoints around the orbit** (`soup_second_half`-style!), maintain a **Hall-of-Fame league** (top-12 diverse snapshots + pinned old ancestors so league opponents never collapse into 99% agreement), and never over-rely on frozen external reply models.
-- **Concrete Design for `v11`/`v12`:**
-  - Upgrade `train_v9.py`'s `n=32` FIFO league into `12 HoF (highest diverse Elo) + 12 recent + 8 spaced historical anchors`, and always evaluate a 5-checkpoint orbit-soup (`ema_{600,800,1000,1200,1400}`) alongside final cooldown checkpoints.
 
 ### 4.7 Search-Improved Policy as Reverse-KL MMD Magnet Inside PPO (Replacing CE ExIt) `[P1 | Med Effort]`
 - **Inspiring Comment(s):**
@@ -525,25 +302,6 @@
 - **Concrete Design for `v11`/`v12`:**
   - Sample `128` root states per rollout in `train_v9.py`, fork all legal `(i, j)` pairs × `K=2` RNG seeds (`~12k` leaves, `<0.15s` GPU), and supervise all legal cells of `Q(s, i, j)` simultaneously.
 
-### 4.10 Half-Hearted Up/Cross-Shape Distillation Warm-Start + Weak Decaying KL Anchor `[P0 | Low Effort]`
-- **Inspiring Comment(s):**
-  - `@cryolite` (11/24/2026 5:42–5:43 PM, `general-page-31.txt`):
-    > "the other big thing i found is warm starting from a distilled policy helps significantly"
-    > "it might learn from zero eventually but i found you could get good results quickly by running a half-hearted distillation of my previous model"
-  - `@HSahovic` (11/24/2026 5:44 PM, `general-page-31.txt`):
-    > "yeah i've been distilling everything"
-    > "in a couple M games it's essentially fully caught up"
-  - `@nessiedev` & `@batista` (11/05/2026 1:22–1:33 PM, `general-page-54.txt`):
-    > "@nessiedev: a lot of people associate \"distilling\" with using a big net as a teacher for a small net, but it doesn't have to be"
-    > "@batista: Yeah i first distilled a medium sized one into my biggest net"
-    > "@batista: If it doesn't help then just set a really weak anchor weight and itll disregard the old net as it trains into something better"
-  - `@Spreek` (11/19/2026 8:09 AM, `general-page-36.txt`):
-    > "added a shitton of aux heads and redistilled at higher learning rate which seemed to break plateaus a few times."
-- **What We Interpreted From It:**
-  - Don't over-distill Stage 0 for 120+ iters trying to hit 50% vs teacher! A **short, "half-hearted" upward distillation** (`~40–60` iters, ~1–2M games) from `v11` into a larger/redesigned `v12` (`d=512, L=6`) gets `v12` to ~46–48% vs `v11` in 15 minutes; then immediately switch to PPO RL with a weak decaying KL anchor (`0.02 → 0.0`) and a fresh higher LR to break past `v11`'s local optimum!
-- **Concrete Design for `v11`/`v12`:**
-  - In `launch_v12_vast.sh`, cut Stage 0 distillation from 120 iters to `50` iters using our best `v11` checkpoint as teacher, then enter Stage 1 RL with `--teacher-kl 0.02` annealed linearly to `0.0` over the first 200 iters.
-
 ### 4.11 Offline-RL / Advantage-Weighted Regression (AWR) Warm-Start + Local-Optimum Escape `[P2 | Med Effort]`
 - **Inspiring Comment(s):**
   - `@sirpopiel` (11/17/2026 6:16 AM, `general-page-38.txt`):
@@ -553,7 +311,7 @@
 - **Concrete Design for `v11`/`v12`:**
   - Keep as a clean warm-start recipe if we ever incorporate SPL/Smogon human Gen 1 OU replays alongside `v11` distillation.
 
-### 4.12 Backwards-Induction Stage Curriculum + Human Endgame & Loss Seeding + 300-Turn Stall Cutoff + Random Leads `[P1 | Med Effort]`
+### 4.12 Backwards-Induction Stage Curriculum + Human Endgame & Loss Seeding `[P1 | Med Effort]` *(300-turn timeout-as-loss & 15% random leads already in `v12`)*
 - **Inspiring Comment(s):**
   - `@alche` (11/06/2026 7:40 AM, `general-page-53.txt`):
     > "2. i do stages of training, first a near end game state -> mid game -> early game etc. so search is smaller at the start."
@@ -599,7 +357,7 @@
 - **Concrete Design for `v11`/`v12`:**
   - Run a quick sanitizer script over all 3 team directories, add a `format_id` embedding bit + `is_perturbed` bit (see `REPORT_MODEL_INPUTS.md` §3.3), and keep EXP3 `gamma` floor `>= 0.08` with per-team weight clipping.
 
-### 4.14 Value-Threshold Early Resignation With `20%` Crit-Safeguard + Systems Throughput Stack `[P0 | Low–Med Effort]`
+### 4.14 2-Sided Symmetric Early Resignation (`20%` Crit-Safeguard) + Systems Throughput Stack `[P1 | Low–Med Effort]` *(FP32 master weights already active in `v12`)*
 - **Inspiring Comment(s):**
   - `@todo12345` (12/14/2026 5:10 AM, `general-page-6.txt`):
     > "we were actually already at ~1070 g/s before adding resign (resign only gave the last ~10%)."

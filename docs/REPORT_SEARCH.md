@@ -1,12 +1,14 @@
 # Report 3 — Better Search, Opponent-Uncertainty Penalties, Belief Inference & Evaluation Science
 
+> **Note (`v12` Prerequisites Shipped):** The `v12` checkpoint already provides `opp_pol_10`, `joint_q [9×10]`, `val_layer=4` early-exit `forward_value`, `manual_attn`, `4× MC` LCB heads, `belin@3`, and `bf16` inference (see [`DEVLOG.md`](DEVLOG.md)). All test-time search algorithms below remain unimplemented and ready to build on top of `v12`.
+>
 > **Scope:** Comprehensive, source-verified technical blueprint for upgrading our test-time search harness ([`eval_exit_search.py`](file:///Users/macuser/mcts_better_eval/metamon/selfplay/py/eval_exit_search.py)) beyond our current baseline (`pdeep_qre(d=3, w=8)` at `53.8%` vs `base`, where unconstrained `pdeep_nash(d=2)` regressed to `49.1%` due to value noise / discontinuous Nash sensitivity) on top of **`v11`/`v12`** (`LoxiasModel`, `belin@3`, `K=16` conditional set posterior, 4-head `mc_value_heads`, dueling `sarsa_q_head`).
 >
 > **Sources:** Full audit of all 66 pages (32,044 messages, Nov 1 – Dec 19, 2026) of the `pkmn.ai` Discord `#general` archive (`/Users/macuser/Downloads/general/general-page-1.txt`..`66.txt`), [`oak/docs/search.md`](file:///Users/macuser/mcts_better_eval/oak/docs/search.md) (`pokemon-labs/oak`), and `butter76/CatGPT`. Every Discord and repo quote below is verified verbatim.
 >
 > **Companion Reports & Backlogs:**
-> - [`REPORT_MODEL_ARCHITECTURE.md`](file:///Users/macuser/mcts_better_eval/REPORT_MODEL_ARCHITECTURE.md)
-> - [`REPORT_MODEL_INPUTS.md`](file:///Users/macuser/mcts_better_eval/REPORT_MODEL_INPUTS.md)
+> - [`REPORT_MODEL_ARCHITECTURE.md`](REPORT_MODEL_ARCHITECTURE.md)
+> - [`REPORT_MODEL_INPUTS.md`](REPORT_MODEL_INPUTS.md)
 > - [`SEARCH_VARIANTS_TODO.md`](file:///Users/macuser/mcts_better_eval/SEARCH_VARIANTS_TODO.md)
 
 ---
@@ -211,7 +213,7 @@
 - **What We Interpreted From It:**
   - Even with robust root solving, if interior rollout plies sample opponent moves greedily (`T=0`), rollouts still hallucinate an overly predictable opponent. Softening interior opponent rollouts (`opp_rollout_T = 1.25`) AND subtracting a tiny pessimistic LCB on thin/uncertain cells (`Q_lcb(i,j) = Q(i,j) - c_n / sqrt(count_ij + 1) - c_mc * sd_mc_ij`) prevents search from chasing lucky 1-sample or high-epistemic-uncertainty cells.
 
-### 2.7 Dedicated `opp_pol_9`, Online MLE Reply Calibrator, Regime Switching (Nash vs MCTS) & Anti-Exploit Temp `[P1 | Med Effort]`
+### 2.7 Wire `v12`'s `opp_pol_10` Into Search + Online MLE Reply Calibrator, Regime Switching (Nash vs MCTS) & Anti-Exploit Temp `[P1 | Med Effort]` *(neural `opp_pol_10` head already built in `v12`)*
 - **Inspiring Comment(s):**
   - `@router` (12/04/2026 4:57 PM, `general-page-16.txt`):
     > "follow up: this actually didnt help, the opponent head is actually pretty good"
@@ -464,7 +466,7 @@
 - **What We Interpreted From It:**
   - When running a cross-architecture ensemble inside search (e.g., `v11` + `v12` + `soup_second_half`), leaf values from diverse architectures directly cancel the Optimizer's Curse (§3.10), and regularizing per-game ensemble weights lets search lean slightly toward whichever architecture has lower Brier error on the current game's realized transitions!
 
-### 4.6 Search Inference Acceleration: BF16, Zero-Copy `fork.arrays()`, FP8-E4M3 & Distilled Zig MLP `[P0 | Low–High Effort]`
+### 4.6 Search Inference Acceleration: Zero-Copy `fork.arrays()`, CUDA Graphs, FP8-E4M3 & Distilled Zig MLP `[P0 | Low–High Effort]` *(`bf16`, `manual_attn`, `val_layer=4` early exit, & `opp_pol_10` single-pass already shipped in `v12`)*
 - **Inspiring Comment(s):**
   - `@open-cover` (12/13/2026 4:50 PM, `general-page-7.txt`):
     > "with bf16 and more optimizations my clanker says 8x more search than current magpie (in terms of net inferences) should be possible on OM"

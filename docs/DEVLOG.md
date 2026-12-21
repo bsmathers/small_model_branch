@@ -106,5 +106,50 @@ Synthesized proven ideas from **CatGPT/Lc0**, **`pokemon-labs/oak`**, **KataGo**
    - **Bayesian Joint ExMMD / RD** (`oak` `per_type` two-sided world sampling over `libpkrl` using `v12`'s `val_layer=4` leaves + `opp_pol_10` + `joint_q [9×10]` + `belin@3` fresh world redraws + opponent-model uncertainty penalties).
 2. **Safe Human Exploitation for Tournament Play** ([`REPORT_HUMAN_EXPLOITATION.md`](REPORT_HUMAN_EXPLOITATION.md)):
    - Human meta team/set belief prior + Elo-conditioned BC $\pi_{\text{human}}$ inside `piKL`/RNR simultaneous search + online Bayesian Bo3 adaptation.
-3. **Future Model & RL Ideas (`v13+`)** (workspace `MODEL_FEATURES_TODO.md`):
+3. **Future Model & RL Ideas (`v13+`)** ([`REPORT_MODEL_ARCHITECTURE.md`](REPORT_MODEL_ARCHITECTURE.md), [`REPORT_MODEL_INPUTS.md`](REPORT_MODEL_INPUTS.md), workspace `MODEL_FEATURES_TODO.md`):
    - Typed-token SwiGLU experts, Smolgen dynamic attention bias, pairwise matchup tokens, register tokens, root-only causal belief encoder, quantized Zig-MLP search distillation, exhaustive `81×K` 1-ply Q-matrix supervision, search-as-reverse-KL MMD magnet, and backwards-induction endgame curricula.
+
+---
+
+## Appendix — Shipped `v11`/`v12` Prior-Art Provenance (Pruned from Reports 1 & 2)
+
+Every idea below was originally cataloged in `REPORT_MODEL_ARCHITECTURE.md` (18 sections) and `REPORT_MODEL_INPUTS.md` (12 sections), implemented across `v11`/`v12`, and moved here to keep the active reports strictly unimplemented:
+
+### Architecture, Heads & Optimization (18 Shipped)
+| Shipped Feature | Implementation in Codebase | Prior-Art Provenance |
+| :--- | :--- | :--- |
+| **Manual `Q @ K^T` Attention** | `manual_attn=True` in `loxias_model.py` (explicit `Q@K^T` fp32 softmax) | `@todo12345` (short-seq speed) |
+| **Wider & Shallower Scaling (`d=512, L=6`) + Firing Probe** | `d=512, L=6, ff=1536` in `launch_v12_vast.sh`; SwiGLU firing probe in `diag_v11_v12.py` | `@batista`, `@wildfire`, `@sauce` |
+| **Policy-Layers-After-Value Trunk Split** | `val_layer=4` + stop-grad value-to-policy feedback + `forward_value` early exit (`loxias_model.py`) | `@wildfire`, `@batista` |
+| **Dedicated `S_5` Switch Action Tokens** | `switch_tokens=True` (`N=24` tokens, 5 dedicated switch slots in `loxias_model.py`) | `@heyo392` |
+| **Multi-Granularity Side Pooling** | `side_pool=True` (`5d` val/MC, `6d` policy query in `loxias_model.py`) | `@Shieldpoke` |
+| **Single-Pass Dual-Player Policy (`opp_pol_10`)** | `opp_pol_head=True` (`opp_pol_10` in `loxias_model.py` + `train_v9.py`) | `@open-cover`, `@router` |
+| **Dual PP-Value & PP-Scarcity Aux Heads** | `pp_usage` + `pp_margin` in `v12_aux_heads=True` (`loxias_model.py`, `train_v9.py`) | `@Spreek`, `@Shieldpoke`, user |
+| **HL-Gauss Distributional Value Head** | `hl_gauss_bins=51`, `sigma_ratio=1.5` + draw logit (`loxias_model.py`, excluded from Muon) | `arXiv:2403.03950`, `@batista`, `@todo12345`, `@nessiedev` |
+| **Outcome-Volatility Aux Head** | `volatility` head (`E[\|V_{t+1}-V_t\|]`) in `v12_aux_heads=True` | `@sauce` |
+| **Strict Aux & Value Trunk Gradient Budgeting** | `aux_trunk_scale=0.35`, `value_trunk_scale=0.25`, `g_trunk(p,v,a)` logging (`train_v9.py`) | `@nessiedev`, `@MissingNoZero`, `@HSahovic`, `@cryolite` |
+| **Privileged Training-Only Critic (`V_priv(s_full)`)** | Detached `priv_critic` + `--use-priv-gae` (`it ≥ 30`, strictly `adv_v`, never `tgt_v`) | `@xTimeCrystal`, `@batista`, `@cryolite` |
+| **KataGo Turn-Outcome / Margin Aux Targets** | `turn_outcome` head (`v12_aux_heads`) + `katago` end-state margin heads | `@Shao`, `@wildfire`, KataGo |
+| **Pairwise Joint Action-Value Matrix `Q(s, i, j)`** | `joint_q_head=True` (rank-32 dueling bilinear `[9×10]` in `loxias_model.py`) | `@heyo392`, `@open-cover` |
+| **Decoupled Critic/Q Minibatches** | `--critic-steps 1 --critic-bs 4096 --critic-lr-mult 2.0` (`+22c` steps/iter in `train_v9.py`) | `@cryolite`, `@HSahovic`, `@open-cover` |
+| **Weight-Straightness Audit + Split LR** | `diag_v11_v12.py` `S_m` probe (`0.80–0.92`); `emb_lr_mult=1.5` (`muon.py`) + `critic_lr_mult=2.0` | `@batista`, `@todo12345` |
+| **High-RNG Discount & TD Schedule** | `gamma=0.9998`, `TD λ=0.6`, `GAE λ=0.7`, `--timeout-loss`, `--adv-winsor 3.0` | `@Shieldpoke`, `@MissingNoZero`, `@open-cover`, `@Dr. Perfidious` |
+| **Hall-of-Fame League + WSD/SWA** | `HOF_SIZE=12` + `n=32` Elo-gated `40/40/20` league + WSD plateau + SWA | `@batista`, `@cryolite`, `@MissingNoZero` |
+| **Half-Hearted Up-Distill + Decaying Teacher KL** | 150-iter Stage 0 up-distill from `v11/rl/swa.pt` + `TEACHER_KL=0.02 → 0` over 200 iters | `@cryolite`, `@HSahovic`, `@batista`, `@nessiedev` |
+| **Pre-Transition `q_spread` Row Subsampling** | `--q-spread-keep 0.50 --q-spread-floor 0.12 --q-spread-warmup 15` (zero IPS weights) | `pokemon-labs/oak` |
+
+### Inputs, ABI Extensions & Diagnostics (12 Shipped)
+| Shipped Feature | Implementation in Codebase | Prior-Art Provenance |
+| :--- | :--- | :--- |
+| **`log(stats)` Transformation** | `v12_features` in `loxias_model.py` (`ln(HP, Atk, Def, Spc, Spe)`) | `@nessiedev` |
+| **Switch-In-Aware `6×6` 1v1 Race & Max-Dmg-Before-Fainting** | `v12_features` in `loxias_model.py` | `@Fubwubs`, `@alche`, `@nessiedev` |
+| **Hybrid Meta-Usage + Hard-Deduction Priors Into `belin@3`** | `gen1_priors` (`K=16` Bayesian set posterior) + dual-POV priors into `belin@3` | `@Shieldpoke`, `@wildfire` |
+| **Gen 1 Mechanical Edge Cases** | Hyper Beam KO-skips-recharge, Freeze Clause, partial-trapping lock (`Wrap`/`Clamp`/`Fire Spin`), Gen 1 Counter (`v10–v12`) | Gen 1 OU mechanics audit |
+| **PP-War & Recovery-Endgame Derived Features** | `v12_features` (`recovery_pp_left`, `blizzard_pp_left`, `total_attack_pp`, `can_pp_stall`) | `@Spreek`, `@Shieldpoke` |
+| **2-Hit Switch-In Safety & Free Status Absorbers** | `v12_features` (incl. Gen 1 Normal-type Body Slam paralysis immunity) | Gen 1 OU mechanics audit |
+| **Exact Gen 1 Crit Rate (`L200`) & 1-Boost Breakpoints** | `v11` `L200` crit calc + `v12` crit-ignores-boosts delta & 1-boost breakpoints | Gen 1 OU mechanics audit |
+| **Full Public-Info Symmetry (`FLOATS=592`)** | `own_revealed_mon[6]`, `own_revealed_move[6,4]`, `own_unrevealed_frac`, `turns_since_progress` in `env.zig` | `@open-cover` (`rby5`) |
+| **Compact Recent-Event Summary (`3×11` Ring Buffer)** | `3×11` public ring buffer + `hist_depth` in `env.zig` (`FLOATS=592`) | `@open-cover`, `@cryolite` |
+| **Privileged Omniscient Critic `s_full` Framing** | Concatenated dual-POV tensors into detached `priv_critic` (`train_v9.py`) | `@xTimeCrystal`, `@batista` |
+| **Turn-Count Anti-Shortcut & Random-Lead Curricula** | `pkrl_set_turn_offset_frac(0.10)`, `pkrl_set_random_lead_frac(0.15)` in `env.zig` | `@Spreek`, `@LordNimnim` |
+| **Dead-Input, Counterfactual Mechanic & Team-Pool Audits** | `diag_v11_v12.py` (0 dead inputs, Gen 1 mechanic probes, 18,587-team sanitizer) | `@MissingNoZero`, `@open-cover` |
