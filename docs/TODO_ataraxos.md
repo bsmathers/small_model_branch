@@ -11,5 +11,5 @@ Active successor backlogs:
 
 - [ ] **Automatic off-machine checkpoint backups** of `latest.pt` and `ema_*.pt` snapshots (e.g. to a Hugging Face repo or object store) so Vast.ai host terminations never lose runs.
 - [ ] **External benchmark evals against `TaurosV0` / `Kakuna` / `MetapodV0` / `oak` / `Foul Play`** integrated directly into the automated eval harness (beyond `base`, `v1`, `v11`, `w10000`).
-- [ ] **Production test-time search on `v12`** (Xatu-style 1-turn robust matrix search + `oak` Bayesian Joint ExMMD over `belin@3`-sampled hidden worlds).
+- [ ] **Production test-time search on `v12`** (`oak` Bayesian Joint ExMMD / RD over `belin@3`-sampled hidden worlds using `v12`'s `val_layer=4` leaves, `opp_pol_10`, and `joint_q [9×10]`).
 - [ ] **Sparse post-facto search-label reverse-KL magnet** (1–3% high-leverage turns, never full search-played RL trajectories).

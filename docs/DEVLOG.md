@@ -102,10 +102,9 @@ Synthesized proven ideas from **CatGPT/Lc0**, **`pokemon-labs/oak`**, **KataGo**
 ---
 
 ## Next Frontiers (Unimplemented Backlog)
-1. **Test-Time Search on `v12`** ([`SEARCH_VARIANTS_TODO.md`](../SEARCH_VARIANTS_TODO.md), [`REPORT_SEARCH.md`](REPORT_SEARCH.md)):
-   - Exact 1-turn simultaneous matrix search over `libpkrl` using `v12`'s `val_layer=4` leaves + `opp_pol_10` + `joint_q` + **Xatu's `RM+` + Plausibility-Restricted Cover + Margin Anchoring + `x`-weighted mixing + forced-switch settling + 6-turn endgame rollouts** ([arXiv:2612.20094](https://arxiv.org/abs/2612.20094)),
-   - **Bayesian Joint ExMMD / RD** (`oak` `per_type` two-sided world sampling + `belin@3` fresh world redraws + opponent-model uncertainty penalties).
+1. **Test-Time Search on `v12`** ([`REPORT_SEARCH.md`](REPORT_SEARCH.md), workspace `SEARCH_VARIANTS_TODO.md`):
+   - **Bayesian Joint ExMMD / RD** (`oak` `per_type` two-sided world sampling over `libpkrl` using `v12`'s `val_layer=4` leaves + `opp_pol_10` + `joint_q [9×10]` + `belin@3` fresh world redraws + opponent-model uncertainty penalties).
 2. **Safe Human Exploitation for Tournament Play** ([`REPORT_HUMAN_EXPLOITATION.md`](REPORT_HUMAN_EXPLOITATION.md)):
-   - Human meta team/set belief prior + rating-weighted BC $\pi_{\text{human}}$ inside `piKL`/RNR/Cover search + two-scale Bo3 / 3-layer back-off online adaptation.
-3. **Future Model & RL Ideas (`v13+`)** ([`MODEL_FEATURES_TODO.md`](../MODEL_FEATURES_TODO.md)):
+   - Human meta team/set belief prior + Elo-conditioned BC $\pi_{\text{human}}$ inside `piKL`/RNR simultaneous search + online Bayesian Bo3 adaptation.
+3. **Future Model & RL Ideas (`v13+`)** (workspace `MODEL_FEATURES_TODO.md`):
    - Typed-token SwiGLU experts, Smolgen dynamic attention bias, pairwise matchup tokens, register tokens, root-only causal belief encoder, quantized Zig-MLP search distillation, exhaustive `81×K` 1-ply Q-matrix supervision, search-as-reverse-KL MMD magnet, and backwards-induction endgame curricula.
