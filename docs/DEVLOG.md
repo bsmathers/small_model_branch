@@ -16,7 +16,7 @@ This log documents the full architectural, algorithmic, and systems evolution of
 | **v7 – v9.5** | `train_v7.py`, `train_v9.py`, `launch_v9_vast.sh` | `8.5M` | `LoxiasModel` + `K=4` Randomized Prior MC heads | **Searchability PPO recipe:** `T ∈ [0.4, 1.6]`, 40/40/20 Elo-gated league, `Hn ≥ 0.25`, opp-token dropout + param noise, `T=3` random bursts, EMA consistency, 1% 1-ply counterfactual Nash; `v9.5` 12% active 1-ply QRE ExIt | Solved search-compatibility & critic OOD calibration |
 | **v10** | `launch_v10_vast.sh` | `17.5M` | `d=384, L=8, ff=1024`, **SwiGLU + Pre-RMSNorm**, `S_4 × S_5` equivariance, `Q·K` matchup policy, Gen 1 blind-spot features, SARSA `Q` | Up-distill from `base` → Muon PPO + Exp3 adaptive teams + 50/50 attack/switch magnet; fixed nv26.08 Inductor `amax` backward NaN | Scaled stateless `LoxiasModel` 2× cleanly on 1× RTX 3090 |
 | **v11** | `launch_v11_vast.sh` (`v11/rl/swa.pt`) | `17.7M` | `v10` + **`gen1_priors`**: true `opp_act_mask` fix, `S_6` opp symmetry, `K=16` Bayesian set posterior, `L200` crits, `6×6` speed order, 1v1 race & safe switch-in | Horvitz-Thompson advantage subsampling (`~52%` rows), **`MMD_KL=0.04@0.9995`** anti-oscillation fix (trained ~3,400 iters + 8-ckpt SWA) | `iter 3000`: **`53.1%` T=1 / `51.0%` T=0** vs `base`, **`62.5%`** vs `v1`, **`69.3%`** vs `w10000` |
-| **v12** | `launch_v12_vast.sh` *(active)* | `35.4M` (`~25M` active) | **`d=512, L=6, ff=1536`**, `manual_attn`, `val_layer=4` split, `side_pool`, `S_5` switch tokens (`N=24`), `opp_pol_10`, **51-bin HL-Gauss**, **rank-32 `joint_q [9×10]`**, `v12` aux + `priv_critic`, `FLOATS=592` public symmetry & `3×11` ring buffer | Stage 0 up-distill from `v11/rl/swa.pt` → **`oak` `q_spread` 50% subsampling**, decoupled critic/Q minibatches, `priv_critic` GAE (`it ≥ 30`), `gamma=0.9998`, `TD λ=0.6`, `GAE λ=0.7`, HoF-12 league, fused CUDA kernels (`90–99%` GPU busy, `6,240 dec/s`) | `iter 400` *(early!)*: **`57.2% ± 1.0` T=0 / `54.3%` T=1** vs 3,400-iter `v11`; **`50.6%` T=0** vs `base` |
+| **v12** | `launch_v12_vast.sh` *(active)* | `35.4M` (`~25M` active) | **`d=512, L=6, ff=1536`**, `manual_attn`, `val_layer=4` split, `side_pool`, `S_5` switch tokens (`N=24`), `opp_pol_10`, **51-bin HL-Gauss**, **rank-32 `joint_q [9×10]`**, `v12` aux + `priv_critic`, `FLOATS=592` public symmetry & `3×11` ring buffer | Stage 0 up-distill from `v11/rl/swa.pt` → **`oak` `q_spread` 50% subsampling**, decoupled critic/Q minibatches, `priv_critic` GAE (`it ≥ 30`), `gamma=0.9998`, `TD λ=0.6`, `GAE λ=0.7`, HoF-12 league, fused CUDA kernels (`90–99%` GPU busy, `6,240 dec/s`) | `iter 600` *(active!)*: **`58.6% ± 1.1` T=0 / `56.2%` T=1** vs 3,400-iter `v11`; **`51.7%` T=0 / `50.0%` T=1** vs `base`; **`69.5%` T=1 / `64.5%` T=0** vs `w10000` |
 
 ---
 
@@ -94,10 +94,12 @@ Synthesized proven ideas from **CatGPT/Lc0**, **`pokemon-labs/oak`**, **KataGo**
   - **`oak` pre-transition `q_spread` 50% row subsampling** (zero IPS weights, drops trivial turns before learner pass),
   - **Decoupled critic/Q minibatches** on detached trunk (`+22c` steps/iter at `2×` LR), **`priv_critic` GAE** (`it ≥ 30`, strictly for `adv_v` — never `tgt_v`), `gamma=0.9998`, `TD λ=0.6`, `GAE λ=0.7`, `--timeout-loss`, `--adv-winsor 3.0`, **Hall-of-Fame-12 league**, `MMD_KL=0.04@0.9995`,
   - **GPU throughput overhaul (`2f5e9ae3`):** fused learner+self-play actor forward (`_act_forward_merged_q`, cuts 64 passes/iter), fused compiled EMA+`priv_critic`, compiled critic feature extraction + fused CUDA AdamW, `GAMES=6144 × 32` → **`90–99%` GPU busy on 1× RTX 3090 at `~29.2s/iter` (`6,240 dec/s`, `17.6 GiB` VRAM)**.
-- **Early Live `v12` Results (`iter 400`):**
-  - **`T=0` vs 3,400-iter `v11` (`swa.pt`):** `49.0% (it 0) → 55.3% (it 200) →` **`57.2% ± 1.0 (it 400)`** (`+50 Elo`, >7σ),
-  - **`T=1` vs `v11`:** `44.1% → 52.1% →` **`54.3% ± 1.1`**,
-  - **`T=0` vs `base`:** `47.9% → 48.8% →` **`50.6% ± 1.1`** (already beating `v11` at `iter 400` and approaching `v11`'s `iter 3000` `51.0%` in ~1/7th the iterations), with monotonic league progression (`s0: 59% > s50: 58% > s100: 57% > s150: 54% > s250: 54% > s300: 53–56%`).
+- **Live `v12` Results (`iter 600`):**
+  - **`T=0` vs 3,400-iter `v11` (`swa.pt`):** `49.0% (it 0) → 55.3% (it 200) → 57.2% (it 400) →` **`58.6% ± 1.1 (it 600)`** (`1146-804-50`, **`+60 Elo`**, >7.8σ),
+  - **`T=1` vs `v11`:** `44.1% → 52.1% → 54.3% →` **`56.2% ± 1.1`** (`1121-873-6`),
+  - **`T=0` vs `base`:** `47.9% → 48.8% → 50.6% →` **`51.7% ± 1.0`** (`1014-946-40` — **already surpassed 3,000-iter `v11`'s `51.0%` in 1/5th the iterations!**),
+  - **`T=1` vs `base`:** `48.1% → 48.1% → 47.6% →` **`50.0% ± 1.1`** (`997-997-6` — jumped `+2.4%` as entropy naturally tightened!),
+  - **vs `v1` & `w10000`:** **`59.5% T=1 / 59.3% T=0`** vs `v1` (up from `57.5%` T=0 at `it 200`), **`69.5% T=1 / 64.5% T=0`** vs `w10000` (`+2.1%` above `v11` `it 3000`'s `62.4%` T=0, zero argmax degradation).
 
 ---
 

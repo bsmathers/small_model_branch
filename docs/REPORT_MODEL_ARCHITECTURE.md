@@ -18,8 +18,8 @@
 
 | Tier | Remaining Unimplemented Upgrades | Expected Impact | Effort |
 | :--- | :--- | :--- | :--- |
-| **Tier 1 — High-ROI `v12` Follow-Ups & RL Upgrades** | Separate critic grad-clip/LR for `Q`/`MC`, Exhaustive `81×K` 1-ply Q-matrix supervision, Late-stage `q_spread` filter-disable curriculum + `300k` sliding window, 2-sided symmetric early resignation w/ `20%` crit safeguard, Search-policy as reverse-KL MMD magnet, Selective post-facto search distillation | `+30–80 Elo` value/policy sharpness + throughput | Low–Med |
-| **Tier 2 — Next-Gen `v13` Architecture & Aux Heads** | Typed-Token SwiGLU FFNs, Pairwise `(my_mon, their_mon)` Matchup Tokens, Smolgen dynamic attention bias, Register tokens, Short-horizon `V_8` + turns-remaining + speed-order aux, Aleatoric variance + optimistic policy head, Learned 1v1 Matchup Oracle fed back into trunk | `+40–100 Elo` raw policy & tactical depth | Med–High |
+| **Tier 1 — High-ROI `v12` Follow-Ups & RL Upgrades** | **Split-NorMuon + CWD + DAPO Clip-Higher + Two-Timescale Cooldown Actor LR**, **Active Search Training (AST)** (4 blind-spot triggers), **17-Model White-Box Elo Predictors** (`late_brier`, `tok_cos_sim`, `field_flip`), Separate critic grad-clip/LR for `Q`/`MC`, Exhaustive `81×K` 1-ply Q-matrix supervision, Late-stage `q_spread` filter-disable curriculum + `300k` sliding window, 2-sided symmetric early resignation w/ `20%` crit safeguard, Search-policy as reverse-KL MMD magnet, **Explicit NFSP `π_avg` Head + Style-Biased & Human-Clone League** | `+40–100 Elo` value/policy sharpness + stability + throughput | Low–Med |
+| **Tier 2 — Next-Gen `v13` Architecture, Kernels & Aux Heads** | **Custom `16×64` In-Register Triton Short-Seq Attn (`3.96×`) + Batched BF16 NS + `tensor._version` Audit**, **Ranked Aux Heads** (`pdmg` `[6,6]`, `fnext` `[13]`, `leave`, `surv`, `onext`), Typed-Token SwiGLU FFNs, Pairwise `(my_mon, their_mon)` Matchup Tokens, Smolgen dynamic attention bias, Register tokens, Short-horizon `V_8` + turns-remaining + speed-order aux, Aleatoric variance + optimistic policy head, Learned 1v1 Matchup Oracle fed back into trunk | `+40–100 Elo` raw policy & tactical depth + `2–4×` attn speed | Med–High |
 | **Tier 3 — Search-Specific Nets, Ensembling & Research Frontiers** | Train Big → Distill Small (`1–4M`) + Quantized Zig MLP inside `rnative.zig` (`20–50 µs/eval`), Perfect-Info (`PI`) leaf evaluator, Cross-Architecture Ensembling (`+3%` WR), Root-Only Causal NTP Belief Encoder, Hierarchical Update-Wise Protocol Transformer, Directional Activation Steering, Backwards-Induction Endgame Seeding | `+80–200 Elo` end-to-end with search | Med–High |
 
 ---
@@ -378,6 +378,67 @@
     > "1. detect plateu / 2. randomly change some hyper parameters. / 3. If you can't get out of the rut, it stops training and forks it to 4 diff setup, and kills them if they are still plateu"
 - **What We Interpreted From It:**
   - High-leverage engineering discipline: (1) always keep **FP32 master weights** (already true in our PyTorch autocast bf16 path—verify Muon buffers stay FP32!); (2) add `V < 0.03` early resignation during self-play **with a `20%` no-resign safeguard** so Gen 1 crit/freeze miracle comebacks stay calibrated in the critic (`+10%` throughput); (3) keep our Zig `libpkrl.so` zero-copy flat array interface (`fork.arrays()` equivalent) and compile with `ReleaseFast` + branch hints (`@branchHint(.likely)`) for `+10%` sim speed; (4) automate plateau detection → 4-way hyperparameter fork (LR/magnet/entropy) when running long Vast sweeps.
+
+### 4.15 Split-NorMuon (`arXiv:2510.05491`) + Cautious Weight Decay (`arXiv:2510.12402`) + DAPO Clip-Higher + Two-Timescale Cooldown Actor LR `[P0 | Low Effort]`
+- **Inspiring Source:**
+  - `@batista` gists [`pkmnbotguy/0fab9f6127cadce3fdd7310567206f04`](https://gist.github.com/pkmnbotguy/0fab9f6127cadce3fdd7310567206f04) (`v10` Blueprint) & [`pkmnbotguy/6c132e0cb6f15dedd835da667ae3086a`](https://gist.github.com/pkmnbotguy/6c132e0cb6f15dedd835da667ae3086a) (*Making PPO Play Less Exploitatively*).
+  - Key findings: Fused `qkv` and SwiGLU `w12` matrices orthogonalized as a single giant block corrupt per-projection conditioning under Newton-Schulz; chunking fused matrices first + applying **NorMuon** neuron-wise RMS normalization with Frobenius-norm restoration (`arXiv:2510.05491`) + **Cautious Weight Decay** (`CWD=0.02`, decaying only coordinates where `dw * w_old < 0`, `arXiv:2510.12402`) consistently stabilizes late-stage RL.
+  - Pair with **DAPO Clip-Higher** (`clip_low=0.20, clip_high=0.28`) so rare under-sampled tactical moves can still receive full positive gradient without collapsing entropy, and **Two-Timescale Cooldown** (`actor_lr = 0.50×` during WSD cooldown) so the critic finishes locking onto the final Nash equilibrium while the policy settles smoothly.
+- **Concrete Design for `v12`/`v13`:**
+  - In `selfplay/py/muon.py`: split fused `qkv` (`chunk(3, dim=0)`) and SwiGLU `w12` (`chunk(2, dim=0)`) before Newton-Schulz orthogonalization, add per-neuron RMS normalization with Frobenius restoration (`NorMuon`), and switch Muon weight decay to Cautious Weight Decay (`mask = (u * p) > 0`).
+  - In `selfplay/py/train_v9.py`: expose `--clip-high 0.28` (asymmetric PPO upper clip) and `--cooldown-actor-lr-mult 0.50`.
+
+### 4.16 Active Search Training (`AST`) — 4 Autonomous Blind-Spot Triggers `[P1 | Med Effort]`
+- **Inspiring Source:**
+  - `@batista` gist [`pkmnbotguy/87f8778ee839d433c652f59a87cfddda`](https://gist.github.com/pkmnbotguy/87f8778ee839d433c652f59a87cfddda) (*Active Search Training*).
+  - Key insight: Uniform ExIt wastes `~95%` of search compute on routine turns where the policy is already right. Instead, run a cheap 2-network disagreement pass (`v12_cur` vs `v11`/EMA) and fire search **only** on 4 high-leverage autonomous blind-spot triggers:
+    1. **Cross-Brain Disagreement + Candidate Union Trick:** Trigger when `|V_cur - V_ref| >= 0.20` or `TV(π_cur, π_ref) >= 0.55`; seed the search matrix with the **union** of top actions from both nets so neither net's blind spot gets pruned.
+    2. **Non-RNG Value-Cliff Rewind:** Detect large negative value drops `ΔV <= -0.22` that cannot be explained by crit/miss/freeze/full-para, rewind to `t - 1`, and run deep search on the exact blunder turn.
+    3. **High-Leverage Contested Turns:** Trigger on top `q_spread` + high epistemic `sd_mc` disagreement turns.
+    4. **Offline Live-Replay Loss Harvester:** Harvest turns from real ladder/tournament losses where `V` collapsed and feed them alongside triggers 1–3 into a `15–25%` search-label training buffer.
+- **Concrete Design for `v12`/`v13`:**
+  - Reuse our existing `v12` vs `v11` / EMA forward pass + `sd_mc` + `q_spread` to tag the top `1–2%` trigger states per rollout batch, run `oak` ExMMD search asynchronously on those states, and supervise `π` via reverse-KL MMD magnet (§4.7) + `joint_q` targets.
+
+### 4.17 17-Model White-Box Mechanistic Predictors of Elo `[P0 | Low Effort]`
+- **Inspiring Source:**
+  - `@batista` gist [`pkmnbotguy/351a95c35d8ab6dfc09377388e468334`](https://gist.github.com/pkmnbotguy/351a95c35d8ab6dfc09377388e468334) (*17-Model White-Box Mechanistic Audit*).
+  - Empirical correlations across 17 competitive Pokémon checkpoints:
+    - **`late_brier` (turns 6+)** is the **#1 single predictor of true Elo (`r = -0.979`)** — far more predictive than turn-1–5 Brier or overall training loss.
+    - **`tok_cos_sim`** (mean off-diagonal cosine similarity across entity tokens) strongly tracks representation collapse (`ρ = -0.970` with Elo — lower cosine similarity = sharper entity disentanglement).
+    - **`field_flip`** (sensitivity of value/policy to direct `Field` token perturbation, `ρ = +0.797`) shows that the global `Field` token is often under-supervised unless explicitly targeted.
+    - **`pol_margin` (`lp1 - lp2`)** tracks decisiveness cleanly without confounding legal-action count.
+- **Concrete Design for `diag_v11_v12.py` & `train_v9.py`:**
+  - Add `late_brier (t >= 6)`, `tok_cos_sim`, `field_flip`, and `pol_margin` to `diag_v11_v12.py` and log `tok_cos_sim` + `late_brier` every 200 iters as cheap early-warning health checks alongside `g_trunk`.
+
+### 4.18 New Ranked Auxiliary Heads Beyond `v12` (`pdmg`, `fnext`, `leave`, `surv`, `onext`) `[P1 | Low–Med Effort]`
+- **Inspiring Source:**
+  - `@batista` gist [`pkmnbotguy/446e1810bbea836e267a1e876c255520`](https://gist.github.com/pkmnbotguy/446e1810bbea836e267a1e876c255520) (*Auxiliary Heads Ranked*).
+  - Concrete high-signal training-only aux heads not yet in `v12` (all stripped at inference for `0` runtime cost):
+    1. **`pdmg` (`[6, 6]` bilinear attacker → target rest-of-game damage matrix):** Supervises every pair of Pokémon on how much total HP damage `own_i` will inflict on `opp_j` over the rest of the game — directly trains wallbreaking & check-removal geometry (`@Ostro` p.54).
+    2. **`fnext` (`[13]` soft CE — which Pokémon faints next, 12 slots + none):** Sharpens short-horizon tactical tempo and sac recognition.
+    3. **`leave` (turns until active mon leaves the field):** Forces the trunk to forecast imminent switches/faints.
+    4. **`surv` (per-mon survival horizon `1..5+` turns):** Captures multi-turn durability (e.g., paralyzed Starmie vs healthy Chansey).
+    5. **`onext` (opponent's action at our *next* decision):** Complementary to `v12`'s same-turn `opp_pol_10`, encouraging 1-ply lookahead inside the trunk.
+- **Concrete Design for `v13`:**
+  - Add all 5 as lightweight training-only heads under `v12`'s existing `aux_trunk_scale=0.35` gradient cap so they enrich trunk representations without starving policy/value gradients.
+
+### 4.19 Custom `16×64` In-Register Triton Short-Sequence Attention (`3.96×`) + Batched BF16 Newton-Schulz + `tensor._version` Dynamo Audit `[P1 | Med Effort]`
+- **Inspiring Source:**
+  - `@batista` gist [`pkmnbotguy/4d2175ea1a58554f5e33e4a31c930381`](https://gist.github.com/pkmnbotguy/4d2175ea1a58554f5e33e4a31c930381) (*26× Training Speedup Engineering Log*).
+  - Key systems breakthroughs applicable directly to our `N=24, d_head=64` `LoxiasModel` on RTX 3090:
+    1. **Custom `16×64` / `32×64` In-Register Triton Attention Kernel:** Keeps the entire `[N, N]` attention matrix (`24×24`) + `pair_bias` + softcap `30` + softmax strictly in registers/SRAM (no HBM round-trip for `[B, H, 24, 24]`!), measured **`3.96×` faster than `torch.compile` manual `Q@K^T` attention**!
+    2. **Batched BF16 Newton-Schulz in Muon:** Stack same-shape 2D trunk weight gradients across all `L=6` layers (`6× qkv`, `6× proj`, `6× w12`, `6× w3`) and run Newton-Schulz in 4 batched `bmm` launches in BF16 instead of 24+ sequential Python-looped FP32 GEMMs.
+    3. **`tensor._version` Dynamo Graph-Break Audit:** Audit `train_v9.py` / `loxias_model.py` with `TORCH_LOGS="graph_breaks"` for any hidden `tensor._version` or in-place mutation fallbacks that silently break compiled regions.
+- **Concrete Design for `v12`/`v13`:**
+  - Prototype batched BF16 NS in `muon.py` first (30 lines, zero Triton risk), then benchmark a fused Triton `24×64` attention kernel with fused `pair_bias` + `tanh(x/30)*30` softcap against `manual_attn=True` on `B=4096, d=512, H=8`.
+
+### 4.20 Explicit NFSP Average-Policy Head (`π_avg`) + Style-Biased & Human-Clone League Opponents + Dedicated Exploiter League `[P1 | Med Effort]`
+- **Inspiring Source:**
+  - `@batista` gist [`pkmnbotguy/6c132e0cb6f15dedd835da667ae3086a`](https://gist.github.com/pkmnbotguy/6c132e0cb6f15dedd835da667ae3086a) (*Making PPO Play Less Exploitatively*).
+  - `@Spreek` (`general-page-1.txt`): Went positive against every top ADV SPL human player after mixing a **frozen human-replay clone** into self-play RL training.
+  - Key idea: Even with `MMD_KL=0.04@0.9995`, a single PPO policy head oscillates slightly around the Nash frontier. Training a dedicated **NFSP-style Average-Policy Head (`π_avg`)** via supervised reservoir cloning of past best-response trajectories (evaluated directly at test time) + populating `--external-opponents` with **style-biased opponents** (hyper-aggro, hyper-switch, stall/recovery-heavy), **frozen human BC clones**, and **periodic dedicated exploiters** (short 150-iter PPO best-responses trained against frozen `v12` and then frozen into the league) systematically seals tactical leaks that symmetric self-play misses.
+- **Concrete Design for `v12`/`v13`:**
+  - Add an auxiliary `avg_policy_head` updated on a reservoir buffer of self-play `(obs, pi_old)` pairs (zero interference with PPO loss via stop-grad or tiny weight), and wire 1–2 dedicated periodic exploiters + frozen human BC clones (`REPORT_HUMAN_EXPLOITATION.md` Method 4) into `train_v9.py`'s `--external-opponents` pool.
 
 ---
 
