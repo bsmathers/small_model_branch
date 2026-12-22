@@ -1096,7 +1096,7 @@ def set_opt_lr(opt, lr: float, kind: str) -> None:
             g["lr"] = lr
 
 
-def _load_eval_opponents(specs: list[str], device: torch.device, log_file: Path | None = None) -> list[tuple[str, object]]:
+def _load_eval_opponents(specs: list[str], device: torch.device, out_dir: Path | None = None) -> list[tuple[str, object]]:
     out = []
     for spec in specs:
         if "=" in spec:
@@ -1107,8 +1107,8 @@ def _load_eval_opponents(specs: list[str], device: torch.device, log_file: Path 
         path_part = rest.split("@", 1)[0]
         ckpt_path = path_part.split(":", 1)[1] if ":" in path_part else path_part
         if not os.path.exists(ckpt_path):
-            if log_file is not None:
-                log(f"eval opponent '{name}' skipped (checkpoint not found: {ckpt_path})", log_file)
+            if out_dir is not None:
+                log(out_dir, f"eval opponent '{name}' skipped (checkpoint not found: {ckpt_path})")
             continue
         out.append((name, evalmod.make_player(rest, device)))
     return out
@@ -1127,7 +1127,7 @@ def run_eval_suite(
     device: torch.device,
     amp: bool,
     eval_jsonl: Path,
-    log_file: Path,
+    out_dir: Path,
     temps: tuple[float, ...] = (1.0, 0.0),
 ) -> dict[str, float]:
     ema.eval()
@@ -1145,7 +1145,7 @@ def run_eval_suite(
                 f"{100.0 * r['score']:.1f}% ± {100.0 * r['se']:.1f} "
                 f"({r['wins']}-{r['losses']}-{r['ties']} of {r['games']}, {r['seconds']:.1f} s)"
             )
-            log(msg, log_file)
+            log(out_dir, msg)
             summary[f"{name}_{t_lbl}"] = float(r["score"])
             with eval_jsonl.open("a") as f:
                 f.write(json.dumps({"iteration": iteration, "opponent": name, **r}) + "\n")
@@ -1157,7 +1157,6 @@ def run_eval_suite(
 # --------------------------------------------------------------------------- #
 
 def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: bool) -> None:
-    log_file = out_dir / "log.txt"
     eval_jsonl = out_dir / "eval.jsonl"
     teams, shares = parse_team_mix(args.teams_a, args.teams_b, args.teams_c, args.shares)
 
@@ -1192,7 +1191,7 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
         total_games = int(st.get("games", 0))
         best_score = float(st.get("best_score", -1.0))
         gate_hits = int(st.get("gate_hits", 0))
-        log(f"resumed v13 distill at iter {start_it} (seen {seen:,}, best {100*max(best_score,0):.1f}%)", log_file)
+        log(out_dir, f"resumed v13 distill at iter {start_it} (seen {seen:,}, best {100*max(best_score,0):.1f}%)")
 
     do_compile = (args.compile == "on") or (args.compile == "auto" and device.type == "cuda")
     teacher_fn = _distill_teacher_stateless
@@ -1215,12 +1214,12 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
 
     pb = param_breakdown(student)
     log(
+        out_dir,
         f"v13 distill: OakRby5Model {pb['total']:,} params (inp={pb['inputs']/1e6:.2f}M trunk={pb['trunk']/1e6:.2f}M "
         f"core={pb['core_heads']/1e6:.2f}M aux={pb['aux_heads']/1e6:.2f}M) | teacher={args.teacher} "
         f"T_act={args.teacher_temp} T_tgt={args.target_temp} iters={args.iterations} "
         f"opt={args.optimizer} lr={args.distill_lr:.1e}->{args.distill_lr_min:.1e} bs={args.microbatch} | "
         f"{args.games}x{args.turns} on {device} ({n_threads}t)",
-        log_file,
     )
 
     col = DistillCollectorV13(
@@ -1304,12 +1303,12 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
             t2 = time.perf_counter()
             avg = {k: v / max(steps, 1) for k, v in sums.items()}
             log(
+                out_dir,
                 f"distill iter {it}/{args.iterations} seen {seen:,} games {total_games:,} | "
                 f"pol_kl {avg.get('pol_kl', 0):.4f} val_ce {avg.get('val_ce', 0):.4f} "
                 f"pp {avg.get('pp', 0):.4f} bel {avg.get('bel', 0):.4f} tH {avg.get('tH', 0):.2f} | "
                 f"lr {lr:.2e} dagger {dagger_p:.2f} steps {steps} | "
                 f"act {t1 - t0:.1f}s tr {t2 - t1:.1f}s ({n_dec / max(t2 - t0, 1e-3):,.0f} dec/s)",
-                log_file,
             )
 
             state = {
@@ -1324,9 +1323,9 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
                 )
                 sc = float(r["score"])
                 log(
+                    out_dir,
                     f"distill eval iter {it} T={args.eval_temp:g} vs teacher: "
                     f"{100.0 * sc:.1f}% ± {100.0 * r['se']:.1f} ({r['wins']}-{r['losses']}-{r['ties']} of {r['games']}, {r['seconds']:.1f} s)",
-                    log_file,
                 )
                 with eval_jsonl.open("a") as f:
                     f.write(json.dumps({"iteration": it, **r}) + "\n")
@@ -1343,7 +1342,7 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
                             latest_path,
                         )
                         (out_dir / "gate_passed.json").write_text(json.dumps({"iteration": it, "score": sc, "best_score": best_score}))
-                        log(f"distill gate passed ({100*sc:.1f}% >= {100*args.stop_score:.1f}%) at iter {it}!", log_file)
+                        log(out_dir, f"distill gate passed ({100*sc:.1f}% >= {100*args.stop_score:.1f}%) at iter {it}!")
                         break
                 else:
                     gate_hits = 0
@@ -1365,7 +1364,6 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
 # --------------------------------------------------------------------------- #
 
 def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: bool) -> None:
-    log_file = out_dir / "log.txt"
     eval_jsonl = out_dir / "eval.jsonl"
     teams, shares = parse_team_mix(args.teams_a, args.teams_b, args.teams_c, args.shares)
 
@@ -1391,22 +1389,22 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             try:
                 opt.load_state_dict(ck["opt"])
             except Exception as e:
-                log(f"WARNING: fresh optimizer on resume ({e})", log_file)
+                log(out_dir, f"WARNING: fresh optimizer on resume ({e})")
         st = ck.get("state", {})
         start_it = int(st.get("iteration", 0))
         seen = int(st.get("seen", 0))
         total_games = int(st.get("games", 0))
         resumed = True
-        log(f"resumed v13 RL at iter {start_it} ({seen:,} dec, {total_games:,} games)", log_file)
+        log(out_dir, f"resumed v13 RL at iter {start_it} ({seen:,} dec, {total_games:,} games)")
     elif args.init:
         ck = torch.load(args.init, map_location="cpu", weights_only=False)
         sd = ck.get("ema") or ck["model"]
         missing, unexpected = model.load_state_dict(sd, strict=False)
         ema.load_state_dict(model.state_dict())
-        log(f"initialized v13 RL from {args.init} (missing={len(missing)}, unexpected={len(unexpected)})", log_file)
+        log(out_dir, f"initialized v13 RL from {args.init} (missing={len(missing)}, unexpected={len(unexpected)})")
     else:
         ema.load_state_dict(model.state_dict())
-        log("starting v13 RL from scratch (random init)", log_file)
+        log(out_dir, "starting v13 RL from scratch (random init)")
 
     do_compile = (args.compile == "on") or (args.compile == "auto" and device.type == "cuda")
     act_full_fn = torch.compile(_act_v13_full) if do_compile else _act_v13_full
@@ -1443,10 +1441,11 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         pool_model.load_state_dict(pool_snaps[-1][1])
         pool_cur_iter = start_it
 
-    eval_opps = _load_eval_opponents(args.eval_opponent or [], device, log_file=log_file) if args.eval_opponent else []
+    eval_opps = _load_eval_opponents(args.eval_opponent or [], device, out_dir=out_dir) if args.eval_opponent else []
 
     pb = param_breakdown(model)
     log(
+        out_dir,
         f"v13 RL: OakRby5Model {pb['total']:,} params (d={cfg.d} L={cfg.layers} H={cfg.heads} ff={cfg.ff} "
         f"emb={cfg.emb} pair_bias={cfg.pair_bias} qh={cfg.q_head} pp_aux={cfg.pp_aux}@{cfg.aux_trunk_scale} "
         f"bel_detach={cfg.belief_head}) | opt={args.optimizer}(wd={args.weight_decay}) sched={args.lr_schedule} "
@@ -1454,7 +1453,6 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         f"pp_w={args.pp_w} bel_w={args.bel_w} filt={args.adv_filt_mode} pool={args.pool_frac:.2f} "
         f"gamma={args.gamma} td={args.td_lambda} gae={args.gae_lambda} ema={args.ema} | "
         f"{args.games}x{args.turns} on {device} ({n_threads}t)",
-        log_file,
     )
 
     col = OakCollector(
@@ -1479,7 +1477,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             run_eval_suite(
                 ema, eval_opps, iteration=0, games=args.eval_games,
                 tables=args.tables, teams=teams, shares=shares, threads=n_threads,
-                device=device, amp=amp, eval_jsonl=eval_jsonl, log_file=log_file,
+                device=device, amp=amp, eval_jsonl=eval_jsonl, out_dir=out_dir,
             )
 
         for it in range(start_it + 1, args.iterations + 1):
@@ -1668,6 +1666,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             mem_gb = (torch.cuda.max_memory_allocated(device) / (1024 ** 3)) if device.type == "cuda" else 0.0
             dt_tot = max(t2 - t0, 1e-3)
             log(
+                out_dir,
                 f"iter {it} dec {n_dec:,} (kept {n_kept:,}, {args.adv_filt_mode}, rms={adv_rms:.3f}) "
                 f"games {cstats['games']:,} ({cstats['games']/dt_tot:.0f} g/s, {n_dec/dt_tot:,.0f} dec/s) | "
                 f"vce {avg.get('val', 0):.4f} qce {avg.get('q', 0):.4f}(r={q_cor:+.2f},sp={q_sp_mean:.3f}) "
@@ -1676,7 +1675,6 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 f"clip {avg.get('clip', 0):.3f} KL {avg.get('kl_data', 0):.4f} mag {magnet:.4f} gn {grad_norm_sum/max(opt_steps,1):.2f} | "
                 f"lr {lr:.2e} steps {opt_steps} | act {t1-t0:.1f}s tr {t2-t1:.1f}s mem {mem_gb:.1f}GiB"
                 f"{gpu_str}{g_str}{pool_str}{exp3_str}",
-                log_file,
             )
 
             state = {"iteration": it, "seen": seen, "games": total_games, "sched_step": sched_step}
@@ -1699,11 +1697,11 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 run_eval_suite(
                     ema, eval_opps, iteration=it, games=args.eval_games,
                     tables=args.tables, teams=teams, shares=shares, threads=n_threads,
-                    device=device, amp=amp, eval_jsonl=eval_jsonl, log_file=log_file,
+                    device=device, amp=amp, eval_jsonl=eval_jsonl, out_dir=out_dir,
                 )
 
             if args.stop_after_cooldown and args.cooldown_from > 0 and it >= args.cooldown_from + args.cooldown_iters - 1:
-                log(f"cooldown complete at iter {it}; stopping cleanly.", log_file)
+                log(out_dir, f"cooldown complete at iter {it}; stopping cleanly.")
                 break
     finally:
         # Always save latest on exit if we made progress
