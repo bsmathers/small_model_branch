@@ -79,14 +79,16 @@ muon_lr_ratio = 0.5
 max_grad_norm = 0.267
 
 # LR schedule (exact oak power decay: clamp(lr_coef / step^lr_decay, lr_floor, lr_ceil))
+# Distilled init starts at ~oak step 400 (lr=8.2e-5, mag=0.0083) so AdamW doesn't blow up distilled policy entropy.
+# If running from scratch (distill.enabled = false), set start_step = 1.0, lr_ceil = 3.0e-4, lr_warmup_iters = 0.
 lr_schedule = "oak"                              # "oak" | "wsd"
-start_step = 50.0                                # set to 1.0 when distill.enabled = false
+start_step = 400.0
 schedule_decisions = 5000000.0
 lr_coef = 0.003
 lr_decay = 0.6
-lr_ceil = 3.0e-4
+lr_ceil = 1.0e-4
 lr_floor = 5.0e-6
-lr_warmup_iters = 15                             # set to 0 when distill.enabled = false
+lr_warmup_iters = 20                             # linear warmup from 0.1x -> 1.0x when starting from distill
 
 # Magnet (exact oak attack_switch power decay)
 magnet_kind = "attack_switch"                    # "attack_switch" | "uniform"
