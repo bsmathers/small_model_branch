@@ -79,14 +79,14 @@ muon_lr_ratio = 0.5
 max_grad_norm = 0.5
 
 # LR schedule (exact oak power decay: clamp(lr_coef / step^lr_decay, lr_floor, lr_ceil))
-# Distilled init starts at lr=6.0e-5 (oak step 650) with adv_target_rms=0.45 so policy stays sharp.
+# Distilled init starts at lr=2.5e-5 (oak step 2000) with adv_target_rms=0.45 -> clip ~0.03, KL ~0.003.
 # If running from scratch (distill.enabled = false), set start_step = 1.0, lr_ceil = 3.0e-4, lr_warmup_iters = 0.
 lr_schedule = "oak"                              # "oak" | "wsd"
-start_step = 650.0
+start_step = 2000.0
 schedule_decisions = 5000000.0
 lr_coef = 0.003
 lr_decay = 0.6
-lr_ceil = 6.0e-5
+lr_ceil = 2.5e-5
 lr_floor = 5.0e-6
 lr_warmup_iters = 20                             # linear warmup from 0.1x -> 1.0x when starting from distill
 
@@ -120,7 +120,7 @@ adv_winsor = 3.0
 adv_filt_mode = "q_spread"                       # "q_spread" | "ht" | "abs" | "none"
 q_spread_keep = 0.50
 q_spread_floor = 0.12
-q_spread_warmup = 15
+q_spread_warmup = 80
 ht_top_frac = 0.35
 ht_low_frac = 0.25
 adv_filt_rate = 0.50
