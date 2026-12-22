@@ -51,12 +51,12 @@ aux_trunk_scale = 0.10                           # caps Dual PP aux trunk gradie
 [distill]
 enabled = true                                   # false = start RL directly from random weights (pure oak scratch)
 teacher = "selfplay/models/soup_second_half.pt"  # base recurrent soup (or /root/work/v11/rl/swa.pt)
-iterations = 50                                  # short half-hearted warm start (~10 min on RTX 3090)
+iterations = 50                                  # short half-hearted warm start (~15 min on RTX 3090)
 games = 6144
 turns = 32
 microbatch = 4096
-optimizer = "adamw"                              # "adamw" | "muon"
-muon_lr_ratio = 0.5
+optimizer = "muon"                               # "muon" converges ~2x faster for short Stage 0 distill
+muon_lr_ratio = 1.5
 lr = 3.0e-4
 lr_min = 3.0e-5
 val_weight = 1.0
@@ -65,7 +65,7 @@ target_temp = 1.5
 eval_temp = 0.0
 eval_every = 25
 eval_games = 2000
-stop_score = 0.480
+stop_score = 0.460
 stop_confirm = 1
 
 [rl]

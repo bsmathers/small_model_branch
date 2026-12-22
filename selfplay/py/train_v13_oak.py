@@ -1241,7 +1241,8 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
             if stop_flag["stop"]:
                 break
             t0 = time.perf_counter()
-            dagger_p = 0.0 if it <= 10 else min(0.5, 0.5 * (it - 10) / max(10, 1))
+            # Step straight from 0.0 -> 0.50 at iter 11 so student_pol_fn sees only 1 static DAgger shape (zero recompiles!)
+            dagger_p = 0.0 if it <= 10 else 0.50
             b, g_done = col.run(
                 teacher, student, amp, gen,
                 dagger_prob=dagger_p, teacher_temp=args.teacher_temp, target_temp=args.target_temp,
@@ -1278,6 +1279,7 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
             student.train()
             sums = {}
             steps = 0
+            opt_step_base = (it - 1) * max(1, n_dec // mb)
             for s in range(0, n_dec, mb):
                 sl = perm[s:s + mb]
                 if sl.numel() < 64:
@@ -1294,11 +1296,14 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
                 opt.step()
+                cur_step = opt_step_base + steps + 1
+                # Per-step EMA with bias-corrected ramp so random init decays to ~0% within iter 1
+                ema_d = min(0.995, cur_step / (cur_step + 20.0))
+                update_ema(ema, student, ema_d)
                 for k, v in m.items():
                     sums[k] = sums.get(k, 0.0) + float(v)
                 steps += 1
 
-            update_ema(ema, student, args.ema)
             seen += n_dec
             t2 = time.perf_counter()
             avg = {k: v / max(steps, 1) for k, v in sums.items()}

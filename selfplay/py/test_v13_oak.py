@@ -317,8 +317,8 @@ def test_5_toml_config_loading_and_validation():
     assert args_rl.pool_frac == 0.0 and args_rl.ema == 0.98 and len(args_rl.eval_opponent) == 4
 
     args_ds = parse_args_with_config(["/tmp/v13_test_ds", "--config", cfg_path, "--mode", "distill"])
-    assert args_ds.iterations == 50 and args_ds.target_temp == 1.5 and args_ds.stop_score == 0.480
-    assert args_ds.teacher == "selfplay/models/soup_second_half.pt"
+    assert args_ds.iterations == 50 and args_ds.target_temp == 1.5 and args_ds.stop_score == 0.460
+    assert args_ds.optimizer == "muon" and args_ds.teacher == "selfplay/models/soup_second_half.pt"
 
     # 5b. Explicit CLI override takes precedence over TOML
     args_ov = parse_args_with_config(["/tmp/v13_test_ov", "--config", cfg_path, "--mode", "rl", "--kl-coef", "0.25", "--pool-frac", "0.15"])
