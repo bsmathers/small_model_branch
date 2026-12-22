@@ -1,0 +1,153 @@
+# v13 OakRby5Model (~19.4M) + clean oak Expected-SARSA PPO configuration.
+#
+# Usage:
+#   bash selfplay/launch_v13_vast.sh run selfplay/configs/v13_oak.toml
+#   bash selfplay/launch_v13_vast.sh status selfplay/configs/v13_oak.toml
+#   bash selfplay/launch_v13_vast.sh stop selfplay/configs/v13_oak.toml
+#
+# Edit this file (or copy it to a new .toml file) to tune any parameter.
+# Shell environment variables for hyperparameters are intentionally ignored.
+
+[paths]
+out_dir = "/root/work/v13"                       # output dir: distill/, rl/, vast.log, config_used.toml
+deps_dir = "/root/work/deps"                     # Zig + build deps cache
+inductor_cache = "/root/work/inductor_cache"
+triton_cache = "/root/work/triton_cache"
+tables = "selfplay/data/tables"
+init = ""                                        # optional explicit RL init checkpoint (skips Stage 0 distill)
+
+[runtime]
+background = true                                # true: detach via nohup; false: foreground
+compile = "auto"                                 # "auto" | "on" | "off"
+seed = 0
+threads = 0                                      # 0 = auto-detect CPUs
+lanes = 2
+max_turns = 300
+
+[teams]
+teams_a = "selfplay/teams/superpool/gen1ou"
+teams_b = "selfplay/data/teams/hl_05_26/gen1ou"
+teams_c = "selfplay/teams/strong_teams2/gen1ou"
+shares = "1,1,1"
+team_exp3 = true
+team_exp3_gamma = 0.20
+team_exp3_floor = 0.08
+team_exp3_tau = 200000.0
+
+[arch]
+d = 512
+layers = 6
+heads = 8
+ff = 1024
+emb = 64
+qk_norm = true
+manual_attn = true
+pair_bias = true
+q_head = true
+pp_aux = true
+belief_head = true                               # strictly detached (0.00 trunk gradient)
+aux_trunk_scale = 0.10                           # caps Dual PP aux trunk gradient to 0.10x
+
+[distill]
+enabled = true                                   # false = start RL directly from random weights (pure oak scratch)
+teacher = "selfplay/models/soup_second_half.pt"  # base recurrent soup (or /root/work/v11/rl/swa.pt)
+iterations = 50                                  # short half-hearted warm start (~10 min on RTX 3090)
+games = 6144
+turns = 32
+microbatch = 4096
+optimizer = "adamw"                              # "adamw" | "muon"
+muon_lr_ratio = 0.5
+lr = 3.0e-4
+lr_min = 3.0e-5
+val_weight = 1.0
+teacher_temp = 1.25
+target_temp = 1.5
+eval_temp = 0.0
+eval_every = 25
+eval_games = 2000
+stop_score = 0.480
+stop_confirm = 1
+
+[rl]
+games = 6144
+turns = 32
+minibatch = 12288
+microbatch = 4096                                # auto-halved to 2048 on <18 GiB GPUs
+optimizer = "adamw"                              # "adamw" | "muon"
+weight_decay = 0.0
+muon_lr_ratio = 0.5
+max_grad_norm = 0.267
+
+# LR schedule (exact oak power decay: clamp(lr_coef / step^lr_decay, lr_floor, lr_ceil))
+lr_schedule = "oak"                              # "oak" | "wsd"
+start_step = 50.0                                # set to 1.0 when distill.enabled = false
+schedule_decisions = 5000000.0
+lr_coef = 0.003
+lr_decay = 0.6
+lr_ceil = 3.0e-4
+lr_floor = 5.0e-6
+lr_warmup_iters = 15                             # set to 0 when distill.enabled = false
+
+# Magnet (exact oak attack_switch power decay)
+magnet_kind = "attack_switch"                    # "attack_switch" | "uniform"
+magnet_coef = 0.05
+magnet_decay = 0.3
+magnet_ceil = 0.10
+magnet_floor = 0.005
+magnet_fixed = -1.0                              # >= 0 overrides power decay with a fixed magnet
+
+# PPO + Expected SARSA + Budgeted Aux loss weights
+clip = 0.20
+policy_coef = 1.0
+vf_coef = 1.0
+kl_coef = 0.10
+q_coef = 1.0
+q_td_mix = 0.0                                   # 0.0 = pure oak Expected SARSA (q_exp[t+1])
+pp_w = 0.08
+bel_w = 0.08
+
+# GAE & TD(lambda) (raw unnormalized A in [-2, +2])
+gamma = 0.9998
+td_lambda = 0.60
+gae_lambda = 0.50
+timeout_loss = true
+adv_winsor = 0.0
+
+# Row subsampling (exact oak pre-transition q_spread by default)
+adv_filt_mode = "q_spread"                       # "q_spread" | "ht" | "abs" | "none"
+q_spread_keep = 0.50
+q_spread_floor = 0.12
+q_spread_warmup = 15
+ht_top_frac = 0.35
+ht_low_frac = 0.25
+adv_filt_rate = 0.50
+adv_filt_thresh = 0.0
+
+# Opponent pool (0.0 = 100% latest self-play, exact oak)
+pool_frac = 0.0
+pool_size = 8
+pool_every = 50
+pool_switch_every = 2
+
+# EMA, checkpoints, diagnostics, cooldown
+ema = 0.98
+iterations = 100000
+save_every = 100
+log_grad_split_every = 50
+cooldown_from = 0
+cooldown_iters = 400
+cooldown_save_every = 50
+stop_after_cooldown = true
+swa_last = 8
+
+[eval]
+every = 200
+games = 2000
+final_games = 4000
+# Opponent checkpoint paths that do not exist on disk are skipped automatically.
+opponents = [
+  "v11=sp:/root/work/v11/rl/swa.pt",
+  "base=sp:selfplay/models/soup_second_half.pt",
+  "v1=sp:selfplay/models/v1_ema_5500.pt",
+  "w10000=pv:selfplay/models/weights_10000.pt",
+]

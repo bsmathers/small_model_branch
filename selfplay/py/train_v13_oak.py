@@ -33,6 +33,7 @@ import os
 import signal
 import sys
 import time
+import tomllib
 from dataclasses import asdict
 from pathlib import Path
 
@@ -1095,13 +1096,20 @@ def set_opt_lr(opt, lr: float, kind: str) -> None:
             g["lr"] = lr
 
 
-def _load_eval_opponents(specs: list[str], device: torch.device) -> list[tuple[str, object]]:
+def _load_eval_opponents(specs: list[str], device: torch.device, log_file: Path | None = None) -> list[tuple[str, object]]:
     out = []
     for spec in specs:
         if "=" in spec:
             name, rest = spec.split("=", 1)
         else:
             name, rest = Path(spec.split(":")[-1]).stem, spec
+        # Check underlying checkpoint file exists; skip gracefully if optional (e.g., v11 on a fresh machine)
+        path_part = rest.split("@", 1)[0]
+        ckpt_path = path_part.split(":", 1)[1] if ":" in path_part else path_part
+        if not os.path.exists(ckpt_path):
+            if log_file is not None:
+                log(f"eval opponent '{name}' skipped (checkpoint not found: {ckpt_path})", log_file)
+            continue
         out.append((name, evalmod.make_player(rest, device)))
     return out
 
@@ -1435,7 +1443,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         pool_model.load_state_dict(pool_snaps[-1][1])
         pool_cur_iter = start_it
 
-    eval_opps = _load_eval_opponents(args.eval_opponent, device) if args.eval_opponent else []
+    eval_opps = _load_eval_opponents(args.eval_opponent or [], device, log_file=log_file) if args.eval_opponent else []
 
     pb = param_breakdown(model)
     log(
@@ -1712,12 +1720,148 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
 
 
 # --------------------------------------------------------------------------- #
-# CLI
+# Strict TOML Config Loader + CLI
 # --------------------------------------------------------------------------- #
+
+_CONFIG_SCHEMA: dict[str, set[str]] = {
+    "paths": {"out_dir", "deps_dir", "inductor_cache", "triton_cache", "tables", "init"},
+    "runtime": {"background", "compile", "seed", "threads", "lanes", "max_turns", "device"},
+    "teams": {
+        "teams_a", "teams_b", "teams_c", "shares",
+        "team_exp3", "team_exp3_gamma", "team_exp3_floor", "team_exp3_tau",
+    },
+    "arch": {
+        "d", "layers", "heads", "ff", "emb",
+        "qk_norm", "manual_attn", "pair_bias", "q_head", "pp_aux", "belief_head", "aux_trunk_scale",
+    },
+    "distill": {
+        "enabled", "teacher", "iterations", "games", "turns", "microbatch",
+        "optimizer", "muon_lr_ratio", "lr", "lr_min", "val_weight",
+        "teacher_temp", "target_temp", "eval_temp", "eval_every", "eval_games",
+        "stop_score", "stop_confirm",
+    },
+    "rl": {
+        "games", "turns", "minibatch", "microbatch",
+        "optimizer", "weight_decay", "muon_lr_ratio", "max_grad_norm",
+        "lr_schedule", "start_step", "schedule_decisions", "lr_coef", "lr_decay", "lr_ceil", "lr_floor", "lr_warmup_iters",
+        "magnet_kind", "magnet_coef", "magnet_decay", "magnet_ceil", "magnet_floor", "magnet_fixed",
+        "clip", "policy_coef", "vf_coef", "kl_coef", "q_coef", "q_td_mix", "pp_w", "bel_w",
+        "gamma", "td_lambda", "gae_lambda", "timeout_loss", "adv_winsor",
+        "adv_filt_mode", "q_spread_keep", "q_spread_floor", "q_spread_warmup",
+        "ht_top_frac", "ht_low_frac", "adv_filt_rate", "adv_filt_thresh",
+        "pool_frac", "pool_size", "pool_every", "pool_switch_every",
+        "ema", "iterations", "save_every", "log_grad_split_every",
+        "cooldown_from", "cooldown_iters", "cooldown_save_every", "stop_after_cooldown", "swa_last",
+    },
+    "eval": {"every", "games", "final_games", "opponents"},
+}
+
+
+def load_v13_config(path: str | Path, mode: str) -> tuple[dict, dict]:
+    """Load and strictly validate a v13 TOML config file.
+
+    Returns (raw_toml_dict, argparse_defaults_dict) for the requested mode ('rl' or 'distill').
+    Raises ValueError immediately on any unknown section or key so typos fail fast.
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"v13 config file not found: {p}")
+    with p.open("rb") as f:
+        raw = tomllib.load(f)
+
+    unknown_secs = set(raw.keys()) - set(_CONFIG_SCHEMA.keys())
+    if unknown_secs:
+        raise ValueError(f"{p}: unknown config section(s): {sorted(unknown_secs)}")
+    for sec, tbl in raw.items():
+        if not isinstance(tbl, dict):
+            raise ValueError(f"{p}: section [{sec}] must be a TOML table")
+        bad_keys = set(tbl.keys()) - _CONFIG_SCHEMA[sec]
+        if bad_keys:
+            raise ValueError(f"{p}: unknown key(s) in [{sec}]: {sorted(bad_keys)}")
+
+    paths = raw.get("paths", {})
+    rt = raw.get("runtime", {})
+    tm = raw.get("teams", {})
+    ar = raw.get("arch", {})
+    ds = raw.get("distill", {})
+    rl = raw.get("rl", {})
+    ev = raw.get("eval", {})
+
+    d: dict = {}
+    if "tables" in paths:
+        d["tables"] = str(paths["tables"])
+    if "init" in paths:
+        d["init"] = str(paths["init"])
+
+    for k in ("compile", "seed", "threads", "lanes", "max_turns", "device"):
+        if k in rt:
+            d[k] = rt[k]
+
+    for k in ("teams_a", "teams_b", "teams_c", "shares", "team_exp3", "team_exp3_gamma", "team_exp3_floor", "team_exp3_tau"):
+        if k in tm:
+            d[k] = tm[k]
+
+    for k in ("d", "layers", "heads", "ff", "emb", "aux_trunk_scale"):
+        if k in ar:
+            d[k] = ar[k]
+    for flag, dest in (
+        ("qk_norm", "no_qk_norm"),
+        ("manual_attn", "no_manual_attn"),
+        ("pair_bias", "no_pair_bias"),
+        ("q_head", "no_q_head"),
+        ("pp_aux", "no_pp_aux"),
+        ("belief_head", "no_belief_head"),
+    ):
+        if flag in ar:
+            d[dest] = not bool(ar[flag])
+
+    # Shared aux weights & EMA come from [rl] so distill and RL stay aligned
+    for k in ("pp_w", "bel_w", "ema"):
+        if k in rl:
+            d[k] = rl[k]
+
+    if mode == "distill":
+        key_map = {
+            "teacher": "teacher",
+            "iterations": "iterations",
+            "games": "games",
+            "turns": "turns",
+            "microbatch": "microbatch",
+            "optimizer": "optimizer",
+            "muon_lr_ratio": "muon_lr_ratio",
+            "lr": "distill_lr",
+            "lr_min": "distill_lr_min",
+            "val_weight": "distill_val_w",
+            "teacher_temp": "teacher_temp",
+            "target_temp": "target_temp",
+            "eval_temp": "eval_temp",
+            "eval_every": "eval_every",
+            "eval_games": "eval_games",
+            "stop_score": "stop_score",
+            "stop_confirm": "stop_confirm",
+        }
+        for src, dst in key_map.items():
+            if src in ds:
+                d[dst] = ds[src]
+    else:
+        for k, v in rl.items():
+            if k == "swa_last":
+                continue
+            d[k] = v
+        if "every" in ev:
+            d["eval_every"] = int(ev["every"])
+        if "games" in ev:
+            d["eval_games"] = int(ev["games"])
+        if "opponents" in ev:
+            d["eval_opponent"] = list(ev["opponents"])
+
+    return raw, d
+
 
 def build_argparser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out_dir", help="Output directory for checkpoints & logs")
+    ap.add_argument("--config", default="", help="Path to TOML config file (e.g. selfplay/configs/v13_oak.toml)")
     ap.add_argument("--mode", choices=["rl", "distill"], default="rl")
 
     # Architecture (OakRby5Config)
@@ -1831,7 +1975,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--save-every", type=int, default=100)
     ap.add_argument("--eval-every", type=int, default=200)
     ap.add_argument("--eval-games", type=int, default=2000)
-    ap.add_argument("--eval-opponent", action="append", default=[])
+    ap.add_argument("--eval-opponent", action="append", default=None)
     ap.add_argument("--log-grad-split-every", type=int, default=50)
     ap.add_argument("--compile", choices=["auto", "on", "off"], default="auto")
     ap.add_argument("--device", default="")
@@ -1839,9 +1983,25 @@ def build_argparser() -> argparse.ArgumentParser:
     return ap
 
 
+def parse_args_with_config(argv: list[str] | None = None) -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", default="")
+    pre.add_argument("--mode", choices=["rl", "distill"], default="rl")
+    known, _ = pre.parse_known_args(argv)
+
+    ap = build_argparser()
+    if known.config:
+        _, cfg_defaults = load_v13_config(known.config, known.mode)
+        ap.set_defaults(**cfg_defaults)
+    args = ap.parse_args(argv)
+    if args.eval_opponent is None:
+        args.eval_opponent = []
+    return args
+
+
 def main() -> None:
     faulthandler.enable()
-    args = build_argparser().parse_args()
+    args = parse_args_with_config()
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))

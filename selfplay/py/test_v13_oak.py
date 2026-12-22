@@ -31,8 +31,10 @@ from train_v13_oak import (  # noqa: E402
     compute_sarsa_targets,
     flat_distill_step_v13,
     flat_rl_step_v13,
+    load_v13_config,
     lr_and_magnet_v13,
     measure_trunk_grad_split,
+    parse_args_with_config,
 )
 
 IDS_DIM = sum(v for _, v in ID_SPLITS)
@@ -303,9 +305,44 @@ def test_4_targets_rl_distill_and_eval_loader():
     print(f"[PASS] test_4 targets + RL/distill step + grad_split({gs}) + evaluate.py loader")
 
 
+def test_5_toml_config_loading_and_validation():
+    cfg_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "v13_oak.toml"))
+    assert os.path.isfile(cfg_path), f"missing config: {cfg_path}"
+
+    # 5a. RL & distill modes parse cleanly from the production config
+    args_rl = parse_args_with_config(["/tmp/v13_test_rl", "--config", cfg_path, "--mode", "rl"])
+    assert args_rl.d == 512 and args_rl.layers == 6 and args_rl.ff == 1024 and args_rl.emb == 64
+    assert args_rl.no_pair_bias is False and args_rl.no_q_head is False and args_rl.no_pp_aux is False
+    assert args_rl.kl_coef == 0.10 and args_rl.minibatch == 12288 and args_rl.adv_filt_mode == "q_spread"
+    assert args_rl.pool_frac == 0.0 and args_rl.ema == 0.98 and len(args_rl.eval_opponent) == 4
+
+    args_ds = parse_args_with_config(["/tmp/v13_test_ds", "--config", cfg_path, "--mode", "distill"])
+    assert args_ds.iterations == 50 and args_ds.target_temp == 1.5 and args_ds.stop_score == 0.480
+    assert args_ds.teacher == "selfplay/models/soup_second_half.pt"
+
+    # 5b. Explicit CLI override takes precedence over TOML
+    args_ov = parse_args_with_config(["/tmp/v13_test_ov", "--config", cfg_path, "--mode", "rl", "--kl-coef", "0.25", "--pool-frac", "0.15"])
+    assert abs(args_ov.kl_coef - 0.25) < 1e-8 and abs(args_ov.pool_frac - 0.15) < 1e-8
+
+    # 5c. Unknown/misspelled key MUST fail fast with ValueError
+    with tempfile.TemporaryDirectory() as td:
+        bad_cfg = os.path.join(td, "bad.toml")
+        with open(bad_cfg, "w") as f:
+            f.write("[rl]\nkl_coeff = 0.10\n")
+        raised = False
+        try:
+            load_v13_config(bad_cfg, "rl")
+        except ValueError as e:
+            raised = "kl_coeff" in str(e)
+        assert raised, "expected ValueError on misspelled TOML key 'kl_coeff'"
+
+    print("[PASS] test_5 TOML config loading, CLI overrides, and strict typo rejection")
+
+
 if __name__ == "__main__":
     test_1_params_and_fast_paths()
     test_2_permutation_equivariance()
     test_3_gradient_isolation_and_budget()
     test_4_targets_rl_distill_and_eval_loader()
+    test_5_toml_config_loading_and_validation()
     print("\nALL v13 OAK TESTS PASSED!")
