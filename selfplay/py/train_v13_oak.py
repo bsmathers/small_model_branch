@@ -811,6 +811,9 @@ class OakCollector:
 
                 q_pick = q_p.gather(1, action.unsqueeze(1)).squeeze(1) if q_p is not None else q_exp
 
+                priv_ids_t = _to(raw["priv_ids"]) if self.collect_priv else None
+                priv_fl_t = _to(raw["priv_floats"]).half() if self.collect_priv else None
+
                 act_host = action.to(torch.uint8).cpu()
                 self.workers[i].submit(act_host)
 
@@ -828,8 +831,8 @@ class OakCollector:
                 b["q_spread"][t, r0:r1] = q_sp
                 b["learner_mask"][t, r0:r1] = ~is_opp
                 if self.collect_priv:
-                    b["priv_ids"][t, r0:r1] = _to(raw["priv_ids"])
-                    b["priv_floats"][t, r0:r1] = _to(raw["priv_floats"]).half()
+                    b["priv_ids"][t, r0:r1] = priv_ids_t
+                    b["priv_floats"][t, r0:r1] = priv_fl_t
 
         # Finish final step + compute bootstrap state at t = T
         boot_valid = torch.zeros(self.R, dtype=torch.bool, device=self.device)
@@ -1028,6 +1031,9 @@ class DistillCollectorV13:
                 _, _, act_p = _safe_policy_probs(act_logits, legal_b)
                 action = torch.multinomial(act_p.clamp_min(1e-12), 1, generator=gen).squeeze(-1)
 
+                priv_ids_t = _to(raw["priv_ids"]) if self.collect_priv else None
+                priv_fl_t = _to(raw["priv_floats"]).half() if self.collect_priv else None
+
                 self.workers[i].submit(action.to(torch.uint8).cpu())
                 b["ids"][t, r0:r1] = ids
                 b["floats"][t, r0:r1] = floats.half()
@@ -1038,8 +1044,8 @@ class DistillCollectorV13:
                 b["t_safe_logp"][t, r0:r1] = t_safe_logp
                 b["t_probs"][t, r0:r1] = t_probs.half()
                 if self.collect_priv:
-                    b["priv_ids"][t, r0:r1] = _to(raw["priv_ids"])
-                    b["priv_floats"][t, r0:r1] = _to(raw["priv_floats"]).half()
+                    b["priv_ids"][t, r0:r1] = priv_ids_t
+                    b["priv_floats"][t, r0:r1] = priv_fl_t
 
         for i in range(len(self.envs)):
             g0, g1 = self.gm[i]
@@ -1549,10 +1555,16 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
 
             # Diagnostics before subsampling: Q_adv vs GAE correlation & Q spread
             q_sp_mean = float(f_q_sp.mean().item())
-            adv_rms = float(f_adv.float().pow(2).mean().sqrt().item())
+            raw_adv_rms = float(f_adv.float().pow(2).mean().sqrt().item())
             qa_c = f_q_adv.float() - f_q_adv.float().mean()
             ad_c = f_adv.float() - f_adv.float().mean()
             q_cor = float(((qa_c * ad_c).sum() / (qa_c.norm() * ad_c.norm()).clamp_min(1e-8)).item())
+
+            if args.adv_target_rms > 0.0:
+                f_adv = ad_c * (float(args.adv_target_rms) / max(raw_adv_rms, 1e-4))
+                if args.adv_winsor > 0.0:
+                    f_adv = f_adv.clamp(-args.adv_winsor, args.adv_winsor)
+            adv_rms = float(f_adv.float().pow(2).mean().sqrt().item())
 
             # Advantage / row filtering
             all_true = torch.ones(n_dec, dtype=torch.bool, device=device)
@@ -1680,7 +1692,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             dt_tot = max(t2 - t0, 1e-3)
             log(
                 out_dir,
-                f"iter {it} dec {n_dec:,} (kept {n_kept:,}, {args.adv_filt_mode}, rms={adv_rms:.3f}) "
+                f"iter {it} dec {n_dec:,} (kept {n_kept:,}, {args.adv_filt_mode}, rms={raw_adv_rms:.3f}->{adv_rms:.2f}) "
                 f"games {cstats['games']:,} ({cstats['games']/dt_tot:.0f} g/s, {n_dec/dt_tot:,.0f} dec/s) | "
                 f"vce {avg.get('val', 0):.4f} qce {avg.get('q', 0):.4f}(r={q_cor:+.2f},sp={q_sp_mean:.3f}) "
                 f"pp {avg.get('pp', 0):.4f} bel {avg.get('bel', 0):.4f} | "
@@ -1757,7 +1769,7 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "lr_schedule", "start_step", "schedule_decisions", "lr_coef", "lr_decay", "lr_ceil", "lr_floor", "lr_warmup_iters",
         "magnet_kind", "magnet_coef", "magnet_decay", "magnet_ceil", "magnet_floor", "magnet_fixed",
         "clip", "policy_coef", "vf_coef", "kl_coef", "q_coef", "q_td_mix", "pp_w", "bel_w",
-        "gamma", "td_lambda", "gae_lambda", "timeout_loss", "adv_winsor",
+        "gamma", "td_lambda", "gae_lambda", "timeout_loss", "adv_winsor", "adv_target_rms",
         "adv_filt_mode", "q_spread_keep", "q_spread_floor", "q_spread_warmup",
         "ht_top_frac", "ht_low_frac", "adv_filt_rate", "adv_filt_thresh",
         "pool_frac", "pool_size", "pool_every", "pool_switch_every",
@@ -1952,7 +1964,8 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--gae-lambda", type=float, default=0.50)
     ap.add_argument("--timeout-loss", action="store_true", default=True)
     ap.add_argument("--no-timeout-loss", action="store_false", dest="timeout_loss")
-    ap.add_argument("--adv-winsor", type=float, default=0.0)
+    ap.add_argument("--adv-winsor", type=float, default=3.0)
+    ap.add_argument("--adv-target-rms", type=float, default=0.45)
 
     ap.add_argument("--adv-filt-mode", choices=["q_spread", "ht", "abs", "none"], default="q_spread")
     ap.add_argument("--q-spread-keep", type=float, default=0.50)

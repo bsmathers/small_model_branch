@@ -76,27 +76,27 @@ microbatch = 4096                                # auto-halved to 2048 on <18 Gi
 optimizer = "adamw"                              # "adamw" | "muon"
 weight_decay = 0.0
 muon_lr_ratio = 0.5
-max_grad_norm = 0.267
+max_grad_norm = 0.5
 
 # LR schedule (exact oak power decay: clamp(lr_coef / step^lr_decay, lr_floor, lr_ceil))
-# Distilled init starts at ~oak step 400 (lr=8.2e-5, mag=0.0083) so AdamW doesn't blow up distilled policy entropy.
+# Distilled init starts at lr=6.0e-5 (oak step 650) with adv_target_rms=0.45 so policy stays sharp.
 # If running from scratch (distill.enabled = false), set start_step = 1.0, lr_ceil = 3.0e-4, lr_warmup_iters = 0.
 lr_schedule = "oak"                              # "oak" | "wsd"
-start_step = 400.0
+start_step = 650.0
 schedule_decisions = 5000000.0
 lr_coef = 0.003
 lr_decay = 0.6
-lr_ceil = 1.0e-4
+lr_ceil = 6.0e-5
 lr_floor = 5.0e-6
 lr_warmup_iters = 20                             # linear warmup from 0.1x -> 1.0x when starting from distill
 
-# Magnet (exact oak attack_switch power decay)
+# Magnet: fixed 0.003 matches adv_target_rms=0.45 (mag/adv_rms = 0.0067 -> H ~ 0.45-0.55, zero entropy blowup)
 magnet_kind = "attack_switch"                    # "attack_switch" | "uniform"
 magnet_coef = 0.05
 magnet_decay = 0.3
 magnet_ceil = 0.10
 magnet_floor = 0.005
-magnet_fixed = -1.0                              # >= 0 overrides power decay with a fixed magnet
+magnet_fixed = 0.003                             # >= 0 overrides power decay with a fixed magnet
 
 # PPO + Expected SARSA + Budgeted Aux loss weights
 clip = 0.20
@@ -108,12 +108,13 @@ q_td_mix = 0.0                                   # 0.0 = pure oak Expected SARSA
 pp_w = 0.08
 bel_w = 0.08
 
-# GAE & TD(lambda) (raw unnormalized A in [-2, +2])
+# GAE & TD(lambda) (standardized to adv_target_rms=0.45 so PPO signal always dominates magnet; 0.0 = raw)
 gamma = 0.9998
 td_lambda = 0.60
 gae_lambda = 0.50
 timeout_loss = true
-adv_winsor = 0.0
+adv_target_rms = 0.45
+adv_winsor = 3.0
 
 # Row subsampling (exact oak pre-transition q_spread by default)
 adv_filt_mode = "q_spread"                       # "q_spread" | "ht" | "abs" | "none"
