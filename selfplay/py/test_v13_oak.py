@@ -316,9 +316,41 @@ def test_5_toml_config_loading_and_validation():
     # 5a. RL & distill modes parse cleanly from the production config
     args_rl = parse_args_with_config(["/tmp/v13_test_rl", "--config", cfg_path, "--mode", "rl"])
     assert args_rl.d == 512 and args_rl.layers == 6 and args_rl.ff == 1024 and args_rl.emb == 64
-    assert args_rl.no_pair_bias is False and args_rl.no_q_head is False and args_rl.no_pp_aux is False
-    assert args_rl.kl_coef == 0.10 and args_rl.minibatch == 12288 and args_rl.adv_filt_mode == "q_spread"
-    assert args_rl.pool_frac == 0.0 and args_rl.ema == 0.98 and len(args_rl.eval_opponent) == 4
+    assert args_rl.no_pair_bias is False and args_rl.no_q_head is True and args_rl.no_pp_aux is False
+    assert args_rl.kl_coef == 0.10 and args_rl.minibatch == 12288 and args_rl.adv_filt_mode == "ht"
+    assert args_rl.optimizer == "muon" and args_rl.pool_frac == 0.25 and args_rl.q_coef == 0.0
+    assert args_rl.ema == 0.98 and len(args_rl.eval_opponent) == 4
+
+    # 5a2. Verify q_head=False model loads cleanly from a q_head=True checkpoint (strict=False) and runs RL step + grad split
+    cfg_q = OakRby5Config(d=64, layers=2, heads=4, ff=128, emb=16, q_head=True)
+    cfg_nq = OakRby5Config(d=64, layers=2, heads=4, ff=128, emb=16, q_head=False)
+    m_q = OakRby5Model(cfg_q)
+    m_nq = OakRby5Model(cfg_nq)
+    missing, unexpected = m_nq.load_state_dict(m_q.state_dict(), strict=False)
+    assert len(missing) == 0 and len(unexpected) == 8, (missing, unexpected)
+    f_ids, f_fl, f_leg = _make_realistic_obs(4, seed=55)
+    f_act = torch.zeros(4, dtype=torch.long)
+    f_slp = magnet_safe_logp(f_leg > 0, "attack_switch")
+    f_adv = torch.randn(4) * 0.45
+    f_tv = torch.softmax(torch.randn(4, 3), dim=-1)
+    f_qt = torch.rand(4)
+    f_w = torch.ones(4)
+    f_ppu, f_ppm, f_ppok = torch.rand(4, 4, 2), torch.rand(4, 3), torch.ones(4, dtype=torch.bool)
+    f_pids, f_pfl = torch.randint(1, 50, (4, 36), dtype=torch.int16), torch.zeros(4, 18)
+    loss_nq, _ = flat_rl_step_v13(
+        m_nq, f_ids, f_fl, f_leg, f_act, f_slp, f_adv, f_tv, f_qt, f_w,
+        f_ppu, f_ppm, f_ppok, f_pids, f_pfl,
+        amp=False, clip=0.2, policy_coef=1.0, vf_coef=1.0, kl_coef=0.10,
+        magnet_t=torch.tensor(0.003), q_coef=0.0, pp_w=0.08, bel_w=0.08,
+    )
+    assert torch.isfinite(loss_nq)
+    loss_nq.backward()
+    gs_nq = measure_trunk_grad_split(
+        m_nq, f_ids, f_fl, f_leg, f_act, f_slp, f_adv, f_tv, f_qt,
+        f_ppu, f_ppm, f_ppok, f_pids, f_pfl,
+        amp=False, clip=0.2, kl_coef=0.10, magnet_t=torch.tensor(0.003), q_coef=0.0, pp_w=0.08, bel_w=0.08,
+    )
+    assert gs_nq["q"] == 0.0 and gs_nq["bel"] == 0.0 and gs_nq["p"] > 0.0 and gs_nq["v"] > 0.0, gs_nq
 
     args_ds = parse_args_with_config(["/tmp/v13_test_ds", "--config", cfg_path, "--mode", "distill"])
     assert args_ds.iterations == 50 and args_ds.target_temp == 1.5 and args_ds.stop_score == 0.460

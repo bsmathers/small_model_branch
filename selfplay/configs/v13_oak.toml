@@ -43,7 +43,7 @@ emb = 64
 qk_norm = true
 manual_attn = true
 pair_bias = true
-q_head = true
+q_head = false                                   # dropped (1-step SARSA Q had r=+0.01); use unbiased HT value-adv filtering
 pp_aux = true
 belief_head = true                               # strictly detached (0.00 trunk gradient)
 aux_trunk_scale = 0.10                           # caps Dual PP aux trunk gradient to 0.10x
@@ -73,24 +73,22 @@ games = 6144
 turns = 32
 minibatch = 12288
 microbatch = 4096                                # auto-halved to 2048 on <18 GiB GPUs
-optimizer = "adamw"                              # "adamw" | "muon"
+optimizer = "muon"                               # matches v11 / v12_oak (clean low-clip PPO updates)
 weight_decay = 0.0
 muon_lr_ratio = 0.5
-max_grad_norm = 0.5
+max_grad_norm = 1.0
 
-# LR schedule (exact oak power decay: clamp(lr_coef / step^lr_decay, lr_floor, lr_ceil))
-# Distilled init starts at lr=2.5e-5 (oak step 2000) with adv_target_rms=0.45 -> clip ~0.03, KL ~0.003.
-# If running from scratch (distill.enabled = false), set start_step = 1.0, lr_ceil = 3.0e-4, lr_warmup_iters = 0.
-lr_schedule = "oak"                              # "oak" | "wsd"
+# LR schedule: WSD plateau at 4.0e-5 (use `launch_v13_vast.sh cooldown 400` to decay + auto-SWA)
+lr_schedule = "wsd"                              # "oak" | "wsd"
 start_step = 2000.0
 schedule_decisions = 5000000.0
 lr_coef = 0.003
 lr_decay = 0.6
-lr_ceil = 2.5e-5
-lr_floor = 5.0e-6
+lr_ceil = 4.0e-5
+lr_floor = 3.0e-6
 lr_warmup_iters = 20                             # linear warmup from 0.1x -> 1.0x when starting from distill
 
-# Magnet: fixed 0.003 matches adv_target_rms=0.45 (mag/adv_rms = 0.0067 -> H ~ 0.45-0.55, zero entropy blowup)
+# Magnet: fixed 0.003 matches adv_target_rms=0.45 (mag/adv_rms = 0.0067 -> H ~ 0.45-0.55)
 magnet_kind = "attack_switch"                    # "attack_switch" | "uniform"
 magnet_coef = 0.05
 magnet_decay = 0.3
@@ -98,13 +96,13 @@ magnet_ceil = 0.10
 magnet_floor = 0.005
 magnet_fixed = 0.003                             # >= 0 overrides power decay with a fixed magnet
 
-# PPO + Expected SARSA + Budgeted Aux loss weights
+# PPO + Value + Budgeted Aux loss weights (Q head disabled)
 clip = 0.20
 policy_coef = 1.0
 vf_coef = 1.0
 kl_coef = 0.10
-q_coef = 1.0
-q_td_mix = 0.0                                   # 0.0 = pure oak Expected SARSA (q_exp[t+1])
+q_coef = 0.0
+q_td_mix = 0.0
 pp_w = 0.08
 bel_w = 0.08
 
@@ -116,8 +114,8 @@ timeout_loss = true
 adv_target_rms = 0.45
 adv_winsor = 3.0
 
-# Row subsampling (exact oak pre-transition q_spread by default)
-adv_filt_mode = "q_spread"                       # "q_spread" | "ht" | "abs" | "none"
+# Row subsampling: unbiased Horvitz-Thompson top-|adv| from value head (keeps ~51% of rows, exact 1/p weights)
+adv_filt_mode = "ht"                             # "q_spread" | "ht" | "abs" | "none"
 q_spread_keep = 0.50
 q_spread_floor = 0.12
 q_spread_warmup = 80
@@ -126,8 +124,8 @@ ht_low_frac = 0.25
 adv_filt_rate = 0.50
 adv_filt_thresh = 0.0
 
-# Opponent pool (0.0 = 100% latest self-play, exact oak)
-pool_frac = 0.0
+# Recent rolling EMA opponent pool (75% latest SP + 25% last 8 EMA snapshots -> prevents SP forgetting)
+pool_frac = 0.25
 pool_size = 8
 pool_every = 50
 pool_switch_every = 2
