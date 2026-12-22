@@ -1083,7 +1083,7 @@ def make_optimizer(
 ):
     if kind == "muon":
         groups = split_muon_param_groups(model, lr=lr, muon_lr_ratio=muon_lr_ratio, weight_decay=weight_decay)
-        return MuonAdamW(groups, lr=lr)
+        return MuonAdamW(groups)
     use_fused = device.type == "cuda"
     return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay, fused=use_fused)
 

@@ -33,8 +33,10 @@ from train_v13_oak import (  # noqa: E402
     flat_rl_step_v13,
     load_v13_config,
     lr_and_magnet_v13,
+    make_optimizer,
     measure_trunk_grad_split,
     parse_args_with_config,
+    set_opt_lr,
 )
 
 IDS_DIM = sum(v for _, v in ID_SPLITS)
@@ -277,6 +279,8 @@ def test_4_targets_rl_distill_and_eval_loader():
     )
     assert gs["bel"] == 0.0 and gs["p"] > 0.0 and gs["v"] > 0.0 and gs["q"] > 0.0 and gs["pp"] > 0.0, gs
 
+    opt = make_optimizer(m, kind="muon", lr=1e-3, weight_decay=0.0, muon_lr_ratio=1.5, device=torch.device("cpu"))
+    set_opt_lr(opt, 5e-4, "muon")
     opt.zero_grad()
     dloss, _ = flat_distill_step_v13(
         m, f_ids, f_fl, f_leg, f_slp, f_tv, f_ppu, f_ppm, f_ppok, f_pids, f_pfl,
