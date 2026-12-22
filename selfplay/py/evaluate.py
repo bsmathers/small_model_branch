@@ -69,6 +69,9 @@ def load_selfplay(path: str, device):
         if cfg_d.get("arch") == "loxias":
             from loxias_model import LoxiasConfig, LoxiasModel
             m = LoxiasModel(LoxiasConfig(**cfg_d))
+        elif cfg_d.get("arch") == "oak_rby5":
+            from oak_rby5_model import OakRby5Config, OakRby5Model
+            m = OakRby5Model(OakRby5Config(**cfg_d))
         else:
             m = SelfPlayModel(Config(**cfg_d))
     elif isinstance(ck, dict) and "ema" in ck:  # (train_selfplay latest.pt)
@@ -86,7 +89,7 @@ class SelfPlayPlayer:
     def __init__(self, model: SelfPlayModel):
         self.model = model
         self.d = model.cfg.d
-        self.stateless = getattr(model.cfg, "arch", None) == "loxias"
+        self.stateless = getattr(model.cfg, "arch", None) in ("loxias", "oak_rby5")
 
     def __call__(self, o: dict, rows: torch.Tensor, h: torch.Tensor, amp: bool):
         with torch.autocast(o["floats"].device.type, dtype=torch.bfloat16, enabled=amp):
