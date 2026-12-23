@@ -562,13 +562,13 @@ def _nonzero_seeds(shape: tuple[int, ...], rng: np.random.Generator) -> torch.Te
 
 
 # --------------------------------------------------------------------------- #
-# Batched Model Wrapper (OakRby5Model / LoxiasModel fast paths)
+# Batched Model Wrapper (OakRby5Model / LoxiasModel compiled fast paths)
 # --------------------------------------------------------------------------- #
 
 class StatelessNetRunner:
-    """Fast chunked GPU evaluator for OakRby5Model / LoxiasModel (`policy_only` + `value_only`)."""
+    """Compiled, static-bucketed GPU evaluator for OakRby5Model / LoxiasModel (`policy_only` + `value_only`)."""
 
-    def __init__(self, model: torch.nn.Module, device: torch.device, *, batch_size: int = 4096):
+    def __init__(self, model: torch.nn.Module, device: torch.device, *, batch_size: int = 4096, compile_mode: str = "auto"):
         self.model = model.eval()
         self.device = device
         self.amp = device.type == "cuda"
@@ -577,53 +577,110 @@ class StatelessNetRunner:
         self.eval_calls = 0
         self.eval_rows = 0
 
-    @torch.inference_mode()
-    def policy(self, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor) -> torch.Tensor:
-        """Return policy logits [N, 9] on CPU float32 using `policy_only=True` fast path."""
-        N = int(ids.shape[0])
+        is_oak = self.arch == "oak_rby5"
+        amp = self.amp
+        dev_type = device.type
+
+        def _pol_step(ids: torch.Tensor, floats: torch.Tensor, legal_s: torch.Tensor) -> torch.Tensor:
+            with torch.autocast(dev_type, dtype=torch.bfloat16, enabled=amp):
+                lg, _ = model(ids, floats.bfloat16() if amp else floats.float(), legal_s, policy_only=True)
+            return lg.float()
+
+        def _val_step(ids: torch.Tensor, floats: torch.Tensor, legal_s: torch.Tensor) -> torch.Tensor:
+            with torch.autocast(dev_type, dtype=torch.bfloat16, enabled=amp):
+                if is_oak:
+                    vl = model(ids, floats.bfloat16() if amp else floats.float(), legal_s, value_only=True)
+                else:
+                    _, vl = model(ids, floats.bfloat16() if amp else floats.float(), legal_s)
+            pr = torch.softmax(vl.float(), dim=-1)
+            return pr[:, 0] - pr[:, 1]
+
+        self.use_compile = (compile_mode == "on") or (compile_mode == "auto" and device.type == "cuda")
+        self._pol_fn = torch.compile(_pol_step) if self.use_compile else _pol_step
+        self._val_fn = torch.compile(_val_step) if self.use_compile else _val_step
+        # Static power-of-2 padding buckets <= batch_size (at most 4 compiled graphs -> zero recompiles)
+        self._buckets = tuple(b for b in (512, 1024, 2048, 4096, 8192) if b < self.batch_size) + (self.batch_size,)
+
+    def _bucket_size(self, n: int) -> int:
+        if not self.use_compile:
+            return n
+        for b in self._buckets:
+            if n <= b:
+                return b
+        return self.batch_size
+
+    def _prep_chunk(
+        self,
+        ids: torch.Tensor,
+        floats: torch.Tensor,
+        legal: torch.Tensor,
+        sl_rows: torch.Tensor | slice,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        i_c = ids[sl_rows]
+        f_c = floats[sl_rows]
+        l_c = legal[sl_rows]
+        n = int(i_c.shape[0])
+        b = self._bucket_size(n)
+        if b > n:
+            pad = b - n
+            i_c = F.pad(i_c, (0, 0, 0, pad))
+            f_c = F.pad(f_c, (0, 0, 0, pad))
+            l_c = F.pad(l_c, (0, 0, 0, pad))
+        # Fix any all-zero legal masks (including padded rows) on CPU so we avoid GPU->CPU syncs
+        no_leg = l_c.sum(dim=-1) == 0
+        if bool(no_leg.any()):
+            l_c = l_c.clone()
+            l_c[no_leg, 0] = 1
+        i_d = i_c.to(self.device, non_blocking=True)
+        f_d = f_c.to(self.device, non_blocking=True)
+        l_d = l_c.to(self.device, non_blocking=True)
+        return i_d, f_d, l_d, n
+
+    @torch.no_grad()
+    def policy(
+        self,
+        ids: torch.Tensor,
+        floats: torch.Tensor,
+        legal: torch.Tensor,
+        rows: np.ndarray | torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return policy logits [N, 9] on CPU float32 using compiled `policy_only=True` fast path."""
+        rows_t = None if rows is None else (rows if isinstance(rows, torch.Tensor) else torch.from_numpy(np.asarray(rows, dtype=np.int64)))
+        N = int(ids.shape[0]) if rows_t is None else int(rows_t.numel())
         if N == 0:
             return torch.zeros((0, 9), dtype=torch.float32)
         out = torch.empty((N, 9), dtype=torch.float32)
         self.eval_rows += N
         for s in range(0, N, self.batch_size):
             e = min(N, s + self.batch_size)
-            i_d = ids[s:e].to(self.device, non_blocking=True)
-            f_d = floats[s:e].to(self.device, non_blocking=True)
-            l_d = legal[s:e].to(self.device, non_blocking=True)
-            l_s = l_d.clone()
-            no_leg = l_s.sum(dim=-1) == 0
-            if bool(no_leg.any()):
-                l_s[no_leg, 0] = 1
-            with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.amp):
-                lg, _ = self.model(i_d, f_d.bfloat16() if self.amp else f_d.float(), l_s, policy_only=True)
-            out[s:e] = lg.float().cpu()
+            sl = slice(s, e) if rows_t is None else rows_t[s:e]
+            i_d, f_d, l_d, n = self._prep_chunk(ids, floats, legal, sl)
+            lg = self._pol_fn(i_d, f_d, l_d)
+            out[s:e] = lg[:n].cpu()
             self.eval_calls += 1
         return out
 
-    @torch.inference_mode()
-    def value(self, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor) -> torch.Tensor:
-        """Return scalar values `P(win) - P(loss)` in [-1, 1] [N] on CPU float32 using `value_only=True`."""
-        N = int(ids.shape[0])
+    @torch.no_grad()
+    def value(
+        self,
+        ids: torch.Tensor,
+        floats: torch.Tensor,
+        legal: torch.Tensor,
+        rows: np.ndarray | torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return scalar values `P(win) - P(loss)` in [-1, 1] [N] on CPU float32 using compiled `value_only=True`."""
+        rows_t = None if rows is None else (rows if isinstance(rows, torch.Tensor) else torch.from_numpy(np.asarray(rows, dtype=np.int64)))
+        N = int(ids.shape[0]) if rows_t is None else int(rows_t.numel())
         if N == 0:
             return torch.zeros((0,), dtype=torch.float32)
         out = torch.empty((N,), dtype=torch.float32)
         self.eval_rows += N
         for s in range(0, N, self.batch_size):
             e = min(N, s + self.batch_size)
-            i_d = ids[s:e].to(self.device, non_blocking=True)
-            f_d = floats[s:e].to(self.device, non_blocking=True)
-            l_d = legal[s:e].to(self.device, non_blocking=True)
-            l_s = l_d.clone()
-            no_leg = l_s.sum(dim=-1) == 0
-            if bool(no_leg.any()):
-                l_s[no_leg, 0] = 1
-            with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.amp):
-                if self.arch == "oak_rby5":
-                    vl = self.model(i_d, f_d.bfloat16() if self.amp else f_d.float(), l_s, value_only=True)
-                else:
-                    _, vl = self.model(i_d, f_d.bfloat16() if self.amp else f_d.float(), l_s)
-            pr = torch.softmax(vl.float(), dim=-1)
-            out[s:e] = (pr[:, 0] - pr[:, 1]).cpu()
+            sl = slice(s, e) if rows_t is None else rows_t[s:e]
+            i_d, f_d, l_d, n = self._prep_chunk(ids, floats, legal, sl)
+            v = self._val_fn(i_d, f_d, l_d)
+            out[s:e] = v[:n].cpu()
             self.eval_calls += 1
         return out
 
@@ -734,7 +791,7 @@ class BatchedOakSearcher:
             if np.any(need):
                 need_pos = np.flatnonzero(need)
                 need_rows = rows_both[need_pos]
-                lg = self.runner.policy(cur_obs["ids"][need_rows], cur_obs["floats"][need_rows], cur_obs["legal"][need_rows]).numpy()
+                lg = self.runner.policy(cur_obs["ids"], cur_obs["floats"], cur_obs["legal"], rows=need_rows).numpy()
                 leg = cur_obs["legal"][need_rows].numpy().astype(bool)
                 # Optionally soften opponent rollout turns (`opp_rollout_temp > 1`)
                 if opp_rollout_temp != 1.0:
@@ -765,10 +822,10 @@ class BatchedOakSearcher:
             rem_global = active_idx[rem_local]
             s_rem = sides_t[rem_global]
             my_rows = 2 * rem_local + s_rem
-            v_me = self.runner.value(cur_obs["ids"][my_rows], cur_obs["floats"][my_rows], cur_obs["legal"][my_rows]).numpy()
+            v_me = self.runner.value(cur_obs["ids"], cur_obs["floats"], cur_obs["legal"], rows=my_rows).numpy()
             if dual_pov_leaf:
                 opp_rows = 2 * rem_local + (1 - s_rem)
-                v_opp = self.runner.value(cur_obs["ids"][opp_rows], cur_obs["floats"][opp_rows], cur_obs["legal"][opp_rows]).numpy()
+                v_opp = self.runner.value(cur_obs["ids"], cur_obs["floats"], cur_obs["legal"], rows=opp_rows).numpy()
                 v_leaf = 0.5 * (v_me - v_opp)
             else:
                 v_leaf = v_me
@@ -898,39 +955,39 @@ class BatchedOakSearcher:
         out_act[search_pos[rem_g]] = acts_r
         return torch.from_numpy(out_act), {"searched": G_r, "solved_1v1": solved_1v1_cnt}
 
-    # --- Variant 1: Vanilla Ataraxos paper rollout search ---
+    # --- Variant 1: Vanilla Ataraxos paper rollout search (vectorized cell allocation) ---
     def _run_vanilla(self, env, root_ids_gw, sides_r, leg1, pi1, leg2, pi2, *, base_slot: int) -> np.ndarray:
         cfg = self.cfg
         G_r, W = root_ids_gw.shape
         budget = max(9, int(cfg.budget))
-        # Allocate `budget` rollouts evenly across legal actions i and worlds w
-        r_parents, r_sides, r_ame, r_aopp, r_g, r_i = [], [], [], [], [], []
+        g_list, i_list, w_list = [], [], []
         for g in range(G_r):
             leg_i = np.flatnonzero(leg1[g])
             n_i = len(leg_i)
             per_i = max(1, budget // n_i)
-            for i_act in leg_i:
-                w_draws = np.arange(per_i) % W
-                # Sample foe action from pi2[g, w]
-                for w in w_draws:
-                    p2w = pi2[g, w]
-                    j_act = int(np.searchsorted(np.cumsum(p2w), self.rng.random()).clip(0, 8))
-                    r_parents.append(int(root_ids_gw[g, w]))
-                    r_sides.append(int(sides_r[g]))
-                    r_ame.append(int(i_act))
-                    r_aopp.append(j_act)
-                    r_g.append(g)
-                    r_i.append(int(i_act))
+            n_tot = n_i * per_i
+            g_list.append(np.full(n_tot, g, dtype=np.int64))
+            i_list.append(np.repeat(leg_i, per_i))
+            w_list.append(np.tile(np.arange(per_i, dtype=np.int64) % W, n_i))
+        g_arr = np.concatenate(g_list)
+        i_arr = np.concatenate(i_list)
+        w_arr = np.concatenate(w_list)
+        r_parents = root_ids_gw[g_arr, w_arr].astype(np.int32)
+        r_sides = sides_r[g_arr].astype(np.int64)
+        # Vectorized opponent action sampling from pi2[g_arr, w_arr]
+        cdf2 = np.cumsum(pi2[g_arr, w_arr], axis=-1)
+        cdf2[:, -1] = 1.0
+        u2 = self.rng.random((len(g_arr), 1))
+        j_arr = (u2 > cdf2).sum(axis=-1).clip(0, 8).astype(np.uint8)
 
         vals = self._rollout_from_cells(
-            env, np.asarray(r_parents, dtype=np.int32), np.asarray(r_sides, dtype=np.int64),
-            np.asarray(r_ame, dtype=np.uint8), np.asarray(r_aopp, dtype=np.uint8),
+            env, r_parents, r_sides, i_arr.astype(np.uint8), j_arr,
             depth=cfg.depth, base_slot=base_slot,
         )
         tot = np.zeros((G_r, 9), dtype=np.float64)
         cnt = np.zeros((G_r, 9), dtype=np.float64)
-        np.add.at(tot, (np.asarray(r_g), np.asarray(r_i)), vals)
-        np.add.at(cnt, (np.asarray(r_g), np.asarray(r_i)), 1.0)
+        np.add.at(tot, (g_arr, i_arr), vals)
+        np.add.at(cnt, (g_arr, i_arr), 1.0)
         q1 = np.where(cnt > 0, tot / np.maximum(cnt, 1.0), 0.0)
         m1, lam1 = combined_magnet_logp(pi1, leg1, alpha=cfg.alpha, beta=cfg.beta, magnet_kind=cfg.magnet_kind)
         return _softmax_np(m1 + q1 / lam1, leg1)

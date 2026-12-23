@@ -28,6 +28,9 @@ PYTHON="$(command -v python || command -v python3 || true)"
 export PYTHONUNBUFFERED=1
 export PYTHONPATH="$REPO_ROOT:${PYTHONPATH:-}"
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+export TORCHINDUCTOR_CACHE_DIR="/root/work/inductor_cache"
+export TRITON_CACHE_DIR="/root/work/triton_cache"
+mkdir -p "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR"
 
 say() { echo "$(date '+%F %T') [search-bench] $*"; }
 

@@ -42,7 +42,7 @@ from cpus import available_cpus  # noqa: E402
 from distill_v65 import parse_team_mix  # noqa: E402
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def run_paired_match(
     runner: osrch.StatelessNetRunner,
     scfg: osrch.OakSearchConfig | None,
@@ -235,6 +235,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--shares", default="1,1,1")
     ap.add_argument("--max-turns", type=int, default=300)
     ap.add_argument("--eval-batch", type=int, default=4096)
+    ap.add_argument("--compile", choices=["auto", "on", "off"], default="auto", help="torch.compile policy/value fast paths (3-4x faster on CUDA)")
+    ap.add_argument("--log-every", type=int, default=15, help="Print progress every N turns during search")
     ap.add_argument("--seed", type=int, default=12345)
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--device", default="")
@@ -252,9 +254,9 @@ def main(argv: list[str] | None = None) -> None:
     shares_s = args.shares if teams_c != "none" else "1,1"
     teams, shares = parse_team_mix(args.teams_a, args.teams_b, teams_c, shares_s)
 
-    print(f"Loading candidate: {args.ckpt} on {device}...", flush=True)
+    print(f"Loading candidate: {args.ckpt} on {device} (compile={args.compile})...", flush=True)
     cand_model = evalmod.load_selfplay(args.ckpt, device)
-    runner = osrch.StatelessNetRunner(cand_model, device, batch_size=args.eval_batch)
+    runner = osrch.StatelessNetRunner(cand_model, device, batch_size=args.eval_batch, compile_mode=args.compile)
 
     print(f"Loading opponent : {args.opponent} (opp_temp={args.opp_temp})...", flush=True)
     opp_player = evalmod.make_player(args.opponent, device)
@@ -311,7 +313,7 @@ def main(argv: list[str] | None = None) -> None:
         res = run_paired_match(
             runner, scfg, opp_player, args.tables, teams, shares, device,
             games=args.games, seed=args.seed, threads=threads, max_turns=args.max_turns,
-            opp_temp=args.opp_temp, log_every=40,
+            opp_temp=args.opp_temp, log_every=args.log_every,
         )
         _record(vname, res, asdict(scfg))
 
