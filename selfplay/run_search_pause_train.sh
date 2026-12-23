@@ -83,17 +83,15 @@ sleep 2
 nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null || true
 
 # --------------------------------------------------------------------------- #
-# 2. Run Full-GPU OOS Search Benchmark (v13p + 6 variants vs base)
+# 2. Run Full-GPU OOS Search Benchmark (v13p + Round-2 variants vs base)
 # --------------------------------------------------------------------------- #
 mkdir -p "$(dirname "$OUT_LOG")"
 say "Starting full-GPU search benchmark -> log: $OUT_LOG | jsonl: $OUT_JSONL"
 "$PYTHON" selfplay/py/eval_oak_search.py \
   --ckpt "$SEARCH_CKPT" \
   --opponent "$OPPONENT" \
+  --variants round2 \
   --games 400 \
-  --worlds 4 \
-  --budget 256 \
-  --depth 4 \
   --eval-batch 4096 \
   --out-jsonl "$OUT_JSONL" \
   "$@" 2>&1 | tee -a "$OUT_LOG"

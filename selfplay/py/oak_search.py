@@ -71,14 +71,22 @@ class OakSearchConfig:
     risk_gamma: float = 0.0          # KL-ball entropic-risk soft-min over foe replies (>0)
     downside_c: float = 0.0          # downside-semideviation penalty across foe replies (>0)
     opp_rollout_temp: float = 1.0    # >1 softens foe moves inside rollouts
-    # Support / 1-ply full-width / CFR+ params (`support_cfr1p`)
+    # Support / 1-ply full-width / CFR+ params (`support_cfr1p` & Round-2 Sequential Halving / 3x3 ExMMD)
     support_thresh: float = 0.0      # prune our root actions with pi1 < thresh (min 2 kept)
     support_max_k: int = 5           # max own actions when support_thresh > 0
+    foe_support_thresh: float = 0.0  # prune foe root replies with pi2 < thresh (for compact 3x3 ExMMD)
+    foe_support_max_k: int = 9       # max foe actions per world when foe_support_thresh > 0
     tactical_seed: bool = False      # force-include legal Explosion/Counter/Rest/Sleep moves in support
     crn_rolls: int = 2               # dice rolls per (world, i, j) cell in full-width 1-ply
     dual_pov_leaf: bool = False      # average 0.5 * (V_me - V_opp) at leaves
     cfr_iters: int = 400
     cfr_kl_lam: float = 0.015
+    # Round-2 1D Ataraxos upgrades (Sequential Halving + CRN + @Spreek 3-regime + q_head shrinkage)
+    sh_stages: int = 1               # 2 -> 2-stage Sequential Halving (top-K -> top-2) with CRN
+    sh_keep_k2: int = 2              # surviving actions in Stage 2 of Sequential Halving
+    spreek_regimes: bool = False     # 3-regime opponent mixture (50% T=1.0, 25% T=0.35, 25% T=1.5+5% unif)
+    spreek_regime_c: float = 0.0     # cross-regime downside semideviation penalty weight (NOT cross-dice!)
+    q_shrink_kappa: float = 0.0      # empirical-Bayes shrinkage pseudo-count toward net's scalar q_head
     # Safe epsilon-exploitation + behavioral foe mixture (`safe_exploit_exmmd`)
     behavioral_mix: bool = False     # 50% net + 25% flat(T=1.8) + 25% greedy(T=0.4) foe types on same Q
     safe_exploit_eps: float = 0.0    # >0 maximizes E[p1^T Q p2_hat] s.t. min_{B,j} (p1^T Q_B)_j >= v_nash - eps
@@ -92,18 +100,37 @@ class OakSearchConfig:
     whole_teams: bool = True         # env.set_team_det(True) for coherent Gen 1 OU determinizations
 
 
-def make_variant_config(name: str, *, worlds: int = 4, budget: int = 256, depth: int = 4) -> OakSearchConfig:
-    """Return a clean preset `OakSearchConfig` for one of the 6 search variants."""
+def make_variant_config(
+    name: str,
+    *,
+    worlds: int = 0,
+    budget: int = 0,
+    depth: int = 0,
+) -> OakSearchConfig:
+    """Return a clean preset `OakSearchConfig` for any Round-1 or Round-2 search variant.
+
+    Passing `worlds=0` / `budget=0` / `depth=0` uses each variant's tuned preset defaults.
+    """
+    def _w(default: int) -> int:
+        return int(worlds) if worlds and worlds > 0 else default
+
+    def _b(default: int) -> int:
+        return int(budget) if budget and budget > 0 else default
+
+    def _d(default: int) -> int:
+        return int(depth) if depth and depth > 0 else default
+
+    # --- Round 1 presets ---
     if name == "vanilla_ataraxos":
         return OakSearchConfig(
             variant="vanilla_ataraxos",
-            worlds=worlds, budget=budget, rounds=1, depth=depth,
+            worlds=_w(4), budget=_b(256), rounds=1, depth=_d(4),
             alpha=0.002, beta=0.02, clip_k=1.0, sample_temp=1.0,
         )
     if name == "oak_exmmd":
         return OakSearchConfig(
             variant="oak_exmmd",
-            worlds=worlds, budget=budget, rounds=4, depth=depth, floor=0.25, shrink=1.0,
+            worlds=_w(4), budget=_b(256), rounds=4, depth=_d(4), floor=0.25, shrink=1.0,
             alpha=0.002, beta=0.02, foe_alpha=0.002, foe_beta=0.02,
             eta=1.0, mmd_iters=1000, mmd_tol=1e-4,
             clip_k=1.0, sample_temp=1.0,
@@ -111,14 +138,14 @@ def make_variant_config(name: str, *, worlds: int = 4, budget: int = 256, depth:
     if name == "oak_rd_matrix":
         return OakSearchConfig(
             variant="oak_rd_matrix",
-            worlds=worlds, budget=budget, rounds=4, depth=depth, floor=0.25, shrink=1.0,
+            worlds=_w(4), budget=_b(256), rounds=4, depth=_d(4), floor=0.25, shrink=1.0,
             alpha=0.002, beta=0.02, rd_iters=250, rd_lr=1.0,
             clip_k=1.0, sample_temp=1.0,
         )
     if name == "spreek_robust_mmd":
         return OakSearchConfig(
             variant="spreek_robust_mmd",
-            worlds=worlds, budget=budget, rounds=4, depth=depth, floor=0.25, shrink=1.0,
+            worlds=_w(4), budget=_b(256), rounds=4, depth=_d(4), floor=0.25, shrink=1.0,
             alpha=0.002, beta=0.025, foe_alpha=0.012, foe_beta=0.008,
             opp_prior_temp=1.5, opp_uniform_mix=0.08,
             risk_gamma=1.5, downside_c=0.25, opp_rollout_temp=1.25,
@@ -128,7 +155,7 @@ def make_variant_config(name: str, *, worlds: int = 4, budget: int = 256, depth:
     if name == "support_cfr1p":
         return OakSearchConfig(
             variant="support_cfr1p",
-            worlds=worlds, budget=budget, rounds=1, depth=1,
+            worlds=_w(4), budget=_b(256), rounds=1, depth=1,
             support_thresh=0.02, support_max_k=5, tactical_seed=True,
             crn_rolls=2, dual_pov_leaf=True,
             cfr_iters=400, cfr_kl_lam=0.015,
@@ -138,9 +165,78 @@ def make_variant_config(name: str, *, worlds: int = 4, budget: int = 256, depth:
     if name == "safe_exploit_exmmd":
         return OakSearchConfig(
             variant="safe_exploit_exmmd",
-            worlds=worlds, budget=budget, rounds=4, depth=depth, floor=0.25, shrink=1.0,
+            worlds=_w(4), budget=_b(256), rounds=4, depth=_d(4), floor=0.25, shrink=1.0,
             alpha=0.002, beta=0.02, foe_alpha=0.004, foe_beta=0.015,
             behavioral_mix=True, safe_exploit_eps=0.025,
+            solve_1v1_budget=4000,
+            eta=1.0, mmd_iters=1000, mmd_tol=1e-4,
+            clip_k=1.0, sample_temp=1.0,
+        )
+
+    # --- Round 2 presets (building directly on vanilla_ataraxos's 57.2% win) ---
+    if name == "ataraxos_sh_crn":
+        return OakSearchConfig(
+            variant="ataraxos_sh_crn",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            clip_k=1.0, sample_temp=1.0,
+        )
+    if name == "ataraxos_spreek":
+        return OakSearchConfig(
+            variant="ataraxos_spreek",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            spreek_regimes=True, spreek_regime_c=0.20,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            clip_k=1.0, sample_temp=1.0,
+        )
+    if name == "ataraxos_d6_sh":
+        return OakSearchConfig(
+            variant="ataraxos_d6_sh",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(6),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            clip_k=1.0, sample_temp=1.0,
+        )
+    if name == "ataraxos_d8_sh":
+        return OakSearchConfig(
+            variant="ataraxos_d8_sh",
+            worlds=_w(16), budget=_b(192), rounds=2, depth=_d(8),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            clip_k=1.0, sample_temp=1.0,
+        )
+    if name == "ataraxos_greedy_1v1":
+        return OakSearchConfig(
+            variant="ataraxos_greedy_1v1",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            alpha=0.002, beta=0.035, solve_1v1_budget=4000,
+            clip_k=-1.0, sample_temp=0.0,
+        )
+    if name == "ataraxos_q_dual":
+        return OakSearchConfig(
+            variant="ataraxos_q_dual",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            dual_pov_leaf=True, q_shrink_kappa=6.0,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            clip_k=1.0, sample_temp=1.0,
+        )
+    if name == "support_exmmd_3x3":
+        return OakSearchConfig(
+            variant="support_exmmd_3x3",
+            worlds=_w(4), budget=_b(256), rounds=2, depth=_d(4), floor=0.20, shrink=0.5,
+            support_thresh=0.03, support_max_k=3, tactical_seed=True,
+            foe_support_thresh=0.03, foe_support_max_k=3,
+            alpha=0.002, beta=0.035, foe_alpha=0.002, foe_beta=0.035,
             solve_1v1_budget=4000,
             eta=1.0, mmd_iters=1000, mmd_tol=1e-4,
             clip_k=1.0, sample_temp=1.0,
@@ -148,7 +244,7 @@ def make_variant_config(name: str, *, worlds: int = 4, budget: int = 256, depth:
     raise ValueError(f"Unknown search variant: {name!r}")
 
 
-ALL_VARIANTS: tuple[str, ...] = (
+ROUND1_VARIANTS: tuple[str, ...] = (
     "vanilla_ataraxos",
     "oak_exmmd",
     "oak_rd_matrix",
@@ -156,6 +252,18 @@ ALL_VARIANTS: tuple[str, ...] = (
     "support_cfr1p",
     "safe_exploit_exmmd",
 )
+
+ROUND2_VARIANTS: tuple[str, ...] = (
+    "ataraxos_sh_crn",
+    "ataraxos_spreek",
+    "ataraxos_d6_sh",
+    "ataraxos_d8_sh",
+    "ataraxos_greedy_1v1",
+    "ataraxos_q_dual",
+    "support_exmmd_3x3",
+)
+
+ALL_VARIANTS: tuple[str, ...] = ROUND1_VARIANTS + ROUND2_VARIANTS
 
 
 # --------------------------------------------------------------------------- #
@@ -684,6 +792,40 @@ class StatelessNetRunner:
             self.eval_calls += 1
         return out
 
+    @torch.no_grad()
+    def q_values(
+        self,
+        ids: torch.Tensor,
+        floats: torch.Tensor,
+        legal: torch.Tensor,
+        rows: np.ndarray | torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Return scalar Expected-SARSA Q-values in [-1, 1] [N, 9] on CPU float32 if `q_head` exists, else None."""
+        if not getattr(self.model.cfg, "q_head", False):
+            return None
+        rows_t = None if rows is None else (rows if isinstance(rows, torch.Tensor) else torch.from_numpy(np.asarray(rows, dtype=np.int64)))
+        N = int(ids.shape[0]) if rows_t is None else int(rows_t.numel())
+        if N == 0:
+            return torch.zeros((0, 9), dtype=torch.float32)
+        out = torch.empty((N, 9), dtype=torch.float32)
+        for s in range(0, N, self.batch_size):
+            e = min(N, s + self.batch_size)
+            sl = slice(s, e) if rows_t is None else rows_t[s:e]
+            i_c, f_c, l_c = ids[sl], floats[sl], legal[sl]
+            n = int(i_c.shape[0])
+            no_leg = l_c.sum(dim=-1) == 0
+            if bool(no_leg.any()):
+                l_c = l_c.clone()
+                l_c[no_leg, 0] = 1
+            i_d = i_c.to(self.device, non_blocking=True)
+            f_d = f_c.to(self.device, non_blocking=True)
+            l_d = l_c.to(self.device, non_blocking=True)
+            with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.amp):
+                res = self.model(i_d, f_d.bfloat16() if self.amp else f_d.float(), l_d, with_q=True)
+            q_raw = res[2].float()
+            out[s:e] = (2.0 * torch.sigmoid(q_raw) - 1.0)[:n].cpu()
+        return out
+
 
 # --------------------------------------------------------------------------- #
 # Main GPU-Batched Searcher
@@ -728,6 +870,8 @@ class BatchedOakSearcher:
         base_slot: int,
         dual_pov_leaf: bool = False,
         opp_rollout_temp: float = 1.0,
+        step_seeds: np.ndarray | None = None,
+        opp_temps_per_rollout: np.ndarray | None = None,
     ) -> np.ndarray:
         """Roll out `M` root cells `(parent_node, a_me, a_opp)` for `depth` turns, returning leaf values [M] in [-1, 1]."""
         M = int(len(root_ids))
@@ -742,15 +886,16 @@ class BatchedOakSearcher:
         alive = np.ones((M,), dtype=bool)
         sides_t = sides.astype(np.int64)  # 0=P1, 1=P2
 
-        # Turn 0: forced root actions (a_me, a_opp)
+        # Turn 0: forced root actions (a_me, a_opp), optional CRN seeds
         a1 = np.where(sides_t == 0, a_me, a_opp).astype(np.uint8)
         a2 = np.where(sides_t == 0, a_opp, a_me).astype(np.uint8)
+        s0 = torch.from_numpy(step_seeds[:, 0].astype(np.int64)) if step_seeds is not None else _nonzero_seeds((M,), self.rng)
         obs = env.tree_step(
             torch.from_numpy(root_ids.astype(np.int32)),
             torch.from_numpy(buf_a),
             torch.from_numpy(a1),
             torch.from_numpy(a2),
-            _nonzero_seeds((M,), self.rng),
+            s0,
         )
         cur_buf = buf_a
         nxt_buf = buf_b
@@ -793,24 +938,33 @@ class BatchedOakSearcher:
                 need_rows = rows_both[need_pos]
                 lg = self.runner.policy(cur_obs["ids"], cur_obs["floats"], cur_obs["legal"], rows=need_rows).numpy()
                 leg = cur_obs["legal"][need_rows].numpy().astype(bool)
-                # Optionally soften opponent rollout turns (`opp_rollout_temp > 1`)
-                if opp_rollout_temp != 1.0:
-                    # need_pos % 2 is player (0=P1, 1=P2); compare against searcher's side
-                    is_opp = (need_pos & 1) != sides_t[sub_global[need_pos >> 1]]
+                # Optionally adjust opponent rollout temperature (global or per-rollout Spreek regime)
+                if opp_temps_per_rollout is not None or opp_rollout_temp != 1.0:
+                    roll_g = sub_global[need_pos >> 1]
+                    is_opp = (need_pos & 1) != sides_t[roll_g]
                     if np.any(is_opp):
-                        lg[is_opp] = lg[is_opp] / float(opp_rollout_temp)
+                        if opp_temps_per_rollout is not None:
+                            t_opp = opp_temps_per_rollout[roll_g[is_opp]][:, None]
+                            lg[is_opp] = lg[is_opp] / t_opp
+                        else:
+                            lg[is_opp] = lg[is_opp] / float(opp_rollout_temp)
                 probs = _softmax_np(lg, leg)
                 cdf = np.cumsum(probs, axis=-1)
                 cdf[:, -1] = 1.0
                 u = self.rng.random((len(need_pos), 1))
                 act_both[need_pos] = (u > cdf).sum(axis=-1).clip(0, 8).astype(np.uint8)
 
+            s_k = (
+                torch.from_numpy(step_seeds[sub_global, _step].astype(np.int64))
+                if step_seeds is not None
+                else _nonzero_seeds((K,), self.rng)
+            )
             cur_obs = env.tree_step(
                 torch.from_numpy(cur_buf[sub_local].astype(np.int32)),
                 torch.from_numpy(nxt_buf[:K].astype(np.int32)),
                 torch.from_numpy(act_both[0::2]),
                 torch.from_numpy(act_both[1::2]),
-                _nonzero_seeds((K,), self.rng),
+                s_k,
             )
             cur_buf, nxt_buf = nxt_buf[:K], cur_buf
             active_idx = sub_global
@@ -945,11 +1099,24 @@ class BatchedOakSearcher:
         # 4. Dispatch to variant solver
         if cfg.variant == "vanilla_ataraxos":
             p_final = self._run_vanilla(env, root_ids_gw, sides_r, leg1, pi1, leg2, pi2, base_slot=N_roots)
+        elif cfg.sh_stages >= 2:
+            own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy()
+            q_net = (
+                self.runner.q_values(obs_live["ids"], obs_live["floats"], obs_live["legal"], rows=t_rows_r).numpy()
+                if cfg.q_shrink_kappa > 0.0
+                else None
+            )
+            p_final = self._run_ataraxos_sh_crn(
+                env, root_ids_gw, sides_r, leg1, pi1, leg2, pi2, own_mv_ids, q_net=q_net, base_slot=N_roots,
+            )
         elif cfg.variant == "support_cfr1p":
             own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy()
             p_final = self._run_support_cfr1p(env, root_ids_gw, sides_r, leg1, pi1, leg2, pi2, own_mv_ids, base_slot=N_roots)
         else:
-            p_final = self._run_matrix_rounds(env, root_ids_gw, sides_r, leg1, pi1, leg2, pi2, base_slot=N_roots)
+            own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy() if (cfg.support_thresh > 0.0 or cfg.tactical_seed) else None
+            p_final = self._run_matrix_rounds(
+                env, root_ids_gw, sides_r, leg1, pi1, leg2, pi2, own_mv_ids=own_mv_ids, base_slot=N_roots,
+            )
 
         acts_r = select_root_action(p_final, leg1, self.rng, clip_k=cfg.clip_k, temp=cfg.sample_temp)
         out_act[search_pos[rem_g]] = acts_r
@@ -991,6 +1158,190 @@ class BatchedOakSearcher:
         q1 = np.where(cnt > 0, tot / np.maximum(cnt, 1.0), 0.0)
         m1, lam1 = combined_magnet_logp(pi1, leg1, alpha=cfg.alpha, beta=cfg.beta, magnet_kind=cfg.magnet_kind)
         return _softmax_np(m1 + q1 / lam1, leg1)
+
+    def _build_own_support(self, leg1: np.ndarray, pi1: np.ndarray, own_mv_ids: np.ndarray | None) -> np.ndarray:
+        """Top-K own support pruning (`pi1 >= support_thresh`, min 2, max `support_max_k`) + Gen 1 tactical seeding."""
+        cfg = self.cfg
+        if cfg.support_thresh <= 0.0 and cfg.support_max_k >= 9:
+            return leg1.copy()
+        G_r = leg1.shape[0]
+        supp1 = np.zeros_like(leg1)
+        for g in range(G_r):
+            order = np.argsort(np.where(leg1[g], pi1[g], -1.0))[::-1]
+            kept: list[int] = []
+            for idx in order:
+                if not leg1[g, idx]:
+                    continue
+                if len(kept) < 2 or (len(kept) < cfg.support_max_k and pi1[g, idx] >= cfg.support_thresh):
+                    kept.append(int(idx))
+            if cfg.tactical_seed and own_mv_ids is not None and self._tactical_ids:
+                for slot in range(4):
+                    if leg1[g, slot] and int(own_mv_ids[g, slot]) in self._tactical_ids and slot not in kept:
+                        kept.append(slot)
+            supp1[g, kept] = True
+        return supp1
+
+    # --- Round-2 1D Ataraxos: Sequential Halving + CRN + optional @Spreek 3-regime + q_head shrinkage ---
+    def _run_ataraxos_sh_crn(
+        self,
+        env,
+        root_ids_gw: np.ndarray,
+        sides_r: np.ndarray,
+        leg1: np.ndarray,
+        pi1: np.ndarray,
+        leg2: np.ndarray,
+        pi2: np.ndarray,
+        own_mv_ids: np.ndarray | None,
+        *,
+        q_net: np.ndarray | None = None,
+        base_slot: int,
+    ) -> np.ndarray:
+        """2-stage Sequential Halving + Common Random Numbers on 1D Ataraxos.
+
+        When `cfg.spreek_regimes=True`, each paired CRN trial draws from a 3-regime opponent mixture:
+          - Regime 0 (50%): self-play `pi2` (T=1.0)
+          - Regime 1 (25%): sharp/greedy `pi2` (T=0.35)
+          - Regime 2 (25%): broadened trembling-hand `pi2` (T=1.5) + 5% uniform
+        Returns are averaged within each regime first (eliminating single-rollout crit noise), then
+        scored with a smooth cross-regime downside semideviation penalty (`cfg.spreek_regime_c`).
+        """
+        cfg = self.cfg
+        G_r, W = root_ids_gw.shape
+        D = max(1, int(cfg.depth))
+        budget = max(12, int(cfg.budget))
+        supp1 = self._build_own_support(leg1, pi1, own_mv_ids)
+        m1, lam1 = combined_magnet_logp(pi1, supp1, alpha=cfg.alpha, beta=cfg.beta, magnet_kind=cfg.magnet_kind)
+
+        # Build 3 opponent root distributions if @Spreek regimes are active
+        if cfg.spreek_regimes:
+            n_reg = 3
+            reg_w = np.array([0.50, 0.25, 0.25], dtype=np.float64)
+            reg_roll_temps = np.array([1.0, 0.50, 1.20], dtype=np.float32)
+            lp2 = np.where(leg2, np.log(np.maximum(pi2, 1e-30)), -1e9)
+            pi2_sharp = _softmax_np(lp2 / 0.35, leg2)
+            pi2_broad = _softmax_np(lp2 / 1.50, leg2)
+            unif2 = leg2.astype(np.float64) / np.maximum(leg2.sum(axis=-1, keepdims=True), 1.0)
+            pi2_broad = 0.95 * pi2_broad + 0.05 * unif2
+            pi2_reg = np.stack([pi2, pi2_sharp, pi2_broad], axis=0)  # [3, G_r, W, 9]
+        else:
+            n_reg = 1
+            reg_w = np.array([1.0], dtype=np.float64)
+            reg_roll_temps = np.array([1.0], dtype=np.float32)
+            pi2_reg = pi2[None, ...]                                 # [1, G_r, W, 9]
+
+        tot_r = np.zeros((G_r, n_reg, 9), dtype=np.float64)
+        cnt_r = np.zeros((G_r, n_reg, 9), dtype=np.float64)
+
+        def _score_actions(active_mask: np.ndarray) -> np.ndarray:
+            cnt_tot = cnt_r.sum(axis=1)                              # [G_r, 9]
+            if cfg.spreek_regimes:
+                q_reg = np.where(cnt_r > 0, tot_r / np.maximum(cnt_r, 1.0), 0.0)  # [G_r, 3, 9]
+                # Weight by regime probabilities normalized over observed regimes per (g, i)
+                obs_w = np.where(cnt_r > 0, reg_w[None, :, None], 0.0)
+                obs_w = obs_w / np.maximum(obs_w.sum(axis=1, keepdims=True), 1e-30)
+                q_mean = (obs_w * q_reg).sum(axis=1)                 # [G_r, 9]
+                if cfg.spreek_regime_c > 0.0:
+                    shortfall = np.maximum(0.0, q_mean[:, None, :] - q_reg)
+                    semi_var = (obs_w * (shortfall * shortfall)).sum(axis=1)
+                    semi_std = np.sqrt(semi_var + 1e-4) - 1e-2
+                    q_eff = q_mean - float(cfg.spreek_regime_c) * semi_std
+                else:
+                    q_eff = q_mean
+            else:
+                q_eff = np.where(cnt_tot > 0, tot_r[:, 0, :] / np.maximum(cnt_tot, 1.0), 0.0)
+
+            if q_net is not None and cfg.q_shrink_kappa > 0.0:
+                kap = float(cfg.q_shrink_kappa)
+                q_eff = (cnt_tot * q_eff + kap * q_net) / np.maximum(cnt_tot + kap, 1.0)
+            return np.where(active_mask, q_eff, -1e9)
+
+        def _eval_stage(active_mask: np.ndarray, stage_budget: int, stage_seed_offset: int) -> None:
+            g_list, i_list, w_list, reg_list, t_list = [], [], [], [], []
+            # Build paired CRN trials per game: each trial t shares (world w, regime r, foe move j, dice stream) across ALL active actions i!
+            trial_g_list, trial_w_list, trial_reg_list = [], [], []
+            trial_offsets = np.zeros(G_r, dtype=np.int64)
+            cur_trial_tot = 0
+            for g in range(G_r):
+                acts = np.flatnonzero(active_mask[g])
+                k = len(acts)
+                if k == 0:
+                    continue
+                n_trials = max(1, stage_budget // k)
+                trial_offsets[g] = cur_trial_tot
+                cur_trial_tot += n_trials
+                t_local = np.arange(n_trials, dtype=np.int64)
+                w_trials = (t_local + stage_seed_offset + g) % W
+                if n_reg == 3:
+                    # Deterministic balanced 2:1:1 schedule (50% net, 25% sharp, 25% broad)
+                    reg_trials = np.where((t_local & 3) < 2, 0, np.where((t_local & 3) == 2, 1, 2))
+                else:
+                    reg_trials = np.zeros(n_trials, dtype=np.int64)
+                trial_g_list.append(np.full(n_trials, g, dtype=np.int64))
+                trial_w_list.append(w_trials)
+                trial_reg_list.append(reg_trials)
+
+                # Tile each trial across all k active actions (CRN!)
+                n_tot = k * n_trials
+                g_list.append(np.full(n_tot, g, dtype=np.int64))
+                i_list.append(np.repeat(acts, n_trials))
+                w_list.append(np.tile(w_trials, k))
+                reg_list.append(np.tile(reg_trials, k))
+                t_list.append(np.tile(t_local + trial_offsets[g], k))
+
+            if not g_list:
+                return
+            tr_g = np.concatenate(trial_g_list)
+            tr_w = np.concatenate(trial_w_list)
+            tr_reg = np.concatenate(trial_reg_list)
+            # Sample ONE foe root move j and ONE depth-D dice seed stream per paired trial!
+            p2_tr = pi2_reg[tr_reg, tr_g, tr_w]                      # [T_tot, 9]
+            cdf2 = np.cumsum(p2_tr, axis=-1)
+            cdf2[:, -1] = 1.0
+            u2 = self.rng.random((len(tr_g), 1))
+            tr_j = (u2 > cdf2).sum(axis=-1).clip(0, 8).astype(np.uint8)
+            tr_seeds = _nonzero_seeds((len(tr_g), D), self.rng).numpy()  # [T_tot, D]
+
+            g_arr = np.concatenate(g_list)
+            i_arr = np.concatenate(i_list)
+            w_arr = np.concatenate(w_list)
+            reg_arr = np.concatenate(reg_list)
+            t_arr = np.concatenate(t_list)
+
+            r_parents = root_ids_gw[g_arr, w_arr].astype(np.int32)
+            r_sides = sides_r[g_arr].astype(np.int64)
+            j_arr = tr_j[t_arr]
+            seeds_arr = tr_seeds[t_arr]
+            opp_temps = reg_roll_temps[reg_arr] if cfg.spreek_regimes else None
+
+            vals = self._rollout_from_cells(
+                env, r_parents, r_sides, i_arr.astype(np.uint8), j_arr,
+                depth=D, base_slot=base_slot, dual_pov_leaf=cfg.dual_pov_leaf,
+                step_seeds=seeds_arr, opp_temps_per_rollout=opp_temps,
+            )
+            np.add.at(tot_r, (g_arr, reg_arr, i_arr), vals)
+            np.add.at(cnt_r, (g_arr, reg_arr, i_arr), 1.0)
+
+        # Stage 1: evaluate all support moves (~50% budget)
+        b1 = budget // 2 if cfg.sh_stages >= 2 else budget
+        _eval_stage(supp1, b1, stage_seed_offset=0)
+
+        # Stage 2: halve to top `sh_keep_k2` moves by KL-regularized score `m1 + q1 / lam1` (~50% budget)
+        if cfg.sh_stages >= 2:
+            q_s1 = _score_actions(supp1)
+            score_s1 = np.where(supp1, m1 + q_s1 / lam1, -1e9)
+            k2 = max(2, int(cfg.sh_keep_k2))
+            supp2 = np.zeros_like(supp1)
+            for g in range(G_r):
+                cand = np.flatnonzero(supp1[g])
+                if len(cand) <= k2:
+                    supp2[g, cand] = True
+                else:
+                    top_local = cand[np.argsort(score_s1[g, cand])[::-1][:k2]]
+                    supp2[g, top_local] = True
+            _eval_stage(supp2, budget - b1, stage_seed_offset=W // 2)
+
+        q_fin = _score_actions(supp1)
+        return _softmax_np(m1 + q_fin / lam1, supp1)
 
     # --- Variant 5: Full-Width 1-Ply Support-Restricted Exhaustive-Foe KL-CFR+ ---
     def _run_support_cfr1p(self, env, root_ids_gw, sides_r, leg1, pi1, leg2, pi2, own_mv_ids, *, base_slot: int) -> np.ndarray:
@@ -1052,15 +1403,43 @@ class BatchedOakSearcher:
         bar_p1, _, _ = kl_cfr_plus_solve(Q, w1, w2, m1, m2, supp1[:, None, :], leg2, lam=cfg.cfr_kl_lam, iters=cfg.cfr_iters)
         return bar_p1[:, 0, :]
 
-    # --- Variants 2, 3, 4, 6: Multi-Round Adaptive Cell-Table Bayesian Solvers ---
-    def _run_matrix_rounds(self, env, root_ids_gw, sides_r, leg1, pi1, leg2, pi2, *, base_slot: int) -> np.ndarray:
+    # --- Variants 2, 3, 4, 6 & Round-2 compact 3x3 ExMMD: Multi-Round Adaptive Cell-Table Bayesian Solvers ---
+    def _run_matrix_rounds(
+        self,
+        env,
+        root_ids_gw,
+        sides_r,
+        leg1,
+        pi1,
+        leg2,
+        pi2,
+        *,
+        own_mv_ids: np.ndarray | None = None,
+        base_slot: int,
+    ) -> np.ndarray:
         cfg = self.cfg
         G_r, W = root_ids_gw.shape
         foe_alpha = cfg.alpha if cfg.foe_alpha < 0.0 else cfg.foe_alpha
         foe_beta = cfg.beta if cfg.foe_beta < 0.0 else cfg.foe_beta
 
+        # Optional compact support pruning on own and/or foe actions (e.g., 3x3 dense ExMMD)
+        eff_leg1 = self._build_own_support(leg1, pi1, own_mv_ids) if (cfg.support_thresh > 0.0 or cfg.support_max_k < 9) else leg1
+        if cfg.foe_support_thresh > 0.0 or cfg.foe_support_max_k < 9:
+            eff_leg2 = np.zeros_like(leg2)
+            for g in range(G_r):
+                for w in range(W):
+                    order = np.argsort(np.where(leg2[g, w], pi2[g, w], -1.0))[::-1]
+                    kept = []
+                    for idx in order:
+                        if not leg2[g, w, idx]:
+                            continue
+                        if len(kept) < 2 or (len(kept) < cfg.foe_support_max_k and pi2[g, w, idx] >= cfg.foe_support_thresh):
+                            kept.append(int(idx))
+                    eff_leg2[g, w, kept] = True
+            leg2 = eff_leg2
+
         # Type 1 is our real team (A=1); foe types B = 0..W-1
-        l1_leg = leg1[:, None, :]  # [G_r, 1, 9]
+        l1_leg = eff_leg1[:, None, :]  # [G_r, 1, 9]
         m1, lam1 = combined_magnet_logp(pi1[:, None, :], l1_leg, alpha=cfg.alpha, beta=cfg.beta, magnet_kind=cfg.magnet_kind)
         m2, lam2 = combined_magnet_logp(
             pi2, leg2, alpha=foe_alpha, beta=foe_beta, magnet_kind=cfg.magnet_kind,
@@ -1147,6 +1526,6 @@ class BatchedOakSearcher:
         if cfg.safe_exploit_eps > 0.0:
             Q_fin = cell_means(tot, cnt, leg_cell, shrink=cfg.shrink)
             return safe_exploit_solve(
-                Q_fin[:, 0], w2, p1_cur[:, 0], p2_cur, leg1, leg2, eps=cfg.safe_exploit_eps,
+                Q_fin[:, 0], w2, p1_cur[:, 0], p2_cur, eff_leg1, leg2, eps=cfg.safe_exploit_eps,
             )
         return p1_cur[:, 0, :]

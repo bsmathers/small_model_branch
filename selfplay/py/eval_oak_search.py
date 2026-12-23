@@ -217,13 +217,13 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--opponent", default="sp:selfplay/models/soup_second_half.pt", help="Opponent spec (sp:PATH or pv:PATH)")
     ap.add_argument(
         "--variants",
-        default="all",
-        help=f"Comma-separated variants from {','.join(osrch.ALL_VARIANTS)} or 'all'",
+        default="round2",
+        help=f"Variant suite ('round2', 'round1', 'all') or comma-separated names from {','.join(osrch.ALL_VARIANTS)}",
     )
     ap.add_argument("--games", type=int, default=400, help="Paired games per variant (must be even; 400 -> SE ~2.2%%)")
-    ap.add_argument("--worlds", type=int, default=4, help="Determinized opponent worlds W")
-    ap.add_argument("--budget", type=int, default=256, help="Total rollouts per root for rollout-based variants")
-    ap.add_argument("--depth", type=int, default=4, help="Rollout depth in turns for rollout-based variants")
+    ap.add_argument("--worlds", type=int, default=0, help="Override determinized worlds W (0 = use variant preset)")
+    ap.add_argument("--budget", type=int, default=0, help="Override total rollouts per root B (0 = use variant preset)")
+    ap.add_argument("--depth", type=int, default=0, help="Override rollout depth D in turns (0 = use variant preset)")
     ap.add_argument("--clip-k", type=float, default=None, help="Override uniform-threshold clipping k (0=off, 1.0=prune <1/N, -1=argmax)")
     ap.add_argument("--sample-temp", type=float, default=None, help="Override search root sampling temp (0=argmax, 1.0=sample)")
     ap.add_argument("--opp-temp", type=float, default=0.0, help="Opponent sampling temperature (0.0=argmax strongest base, 1.0=stochastic)")
@@ -261,14 +261,25 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Loading opponent : {args.opponent} (opp_temp={args.opp_temp})...", flush=True)
     opp_player = evalmod.make_player(args.opponent, device)
 
-    variant_names = list(osrch.ALL_VARIANTS) if args.variants.strip() == "all" else [v.strip() for v in args.variants.split(",") if v.strip()]
+    v_arg = args.variants.strip()
+    if v_arg == "all":
+        variant_names = list(osrch.ALL_VARIANTS)
+    elif v_arg == "round1":
+        variant_names = list(osrch.ROUND1_VARIANTS)
+    elif v_arg == "round2":
+        variant_names = list(osrch.ROUND2_VARIANTS)
+    else:
+        variant_names = [v.strip() for v in v_arg.split(",") if v.strip()]
     for v in variant_names:
         if v not in osrch.ALL_VARIANTS:
             raise ValueError(f"Unknown variant {v!r}; valid: {osrch.ALL_VARIANTS}")
 
+    w_lbl = str(args.worlds) if args.worlds > 0 else "preset"
+    b_lbl = str(args.budget) if args.budget > 0 else "preset"
+    d_lbl = str(args.depth) if args.depth > 0 else "preset"
     print(
         f"\nOOS Search Benchmark: {Path(args.ckpt).name} vs {args.opponent} | "
-        f"games={args.games} (paired) W={args.worlds} B={args.budget} D={args.depth} opp_T={args.opp_temp} threads={threads}\n",
+        f"suite={v_arg} games={args.games} (paired) W={w_lbl} B={b_lbl} D={d_lbl} opp_T={args.opp_temp} threads={threads}\n",
         flush=True,
     )
 

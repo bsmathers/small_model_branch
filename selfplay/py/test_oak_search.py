@@ -169,6 +169,37 @@ def test_7_variants_and_clipping():
     print(f"[PASS] test_7 all {len(osrch.ALL_VARIANTS)} variants valid + uniform-threshold clipping verified")
 
 
+def test_8_round2_variants_and_spreek_ataraxos():
+    """Verify all 7 Round-2 presets (worlds/depth/budget defaults) and @Spreek 3-regime downside math."""
+    assert len(osrch.ROUND2_VARIANTS) == 7
+    assert "ataraxos_spreek" in osrch.ROUND2_VARIANTS
+    cfgs = {v: osrch.make_variant_config(v) for v in osrch.ROUND2_VARIANTS}
+    assert cfgs["ataraxos_sh_crn"].worlds == 16 and cfgs["ataraxos_sh_crn"].depth == 4 and cfgs["ataraxos_sh_crn"].sh_stages == 2
+    assert cfgs["ataraxos_spreek"].spreek_regimes and cfgs["ataraxos_spreek"].spreek_regime_c > 0.0
+    assert cfgs["ataraxos_d6_sh"].depth == 6 and cfgs["ataraxos_d8_sh"].depth == 8 and cfgs["ataraxos_d8_sh"].budget == 192
+    assert cfgs["ataraxos_greedy_1v1"].sample_temp == 0.0 and cfgs["ataraxos_greedy_1v1"].beta == 0.035
+    assert cfgs["ataraxos_q_dual"].dual_pov_leaf and cfgs["ataraxos_q_dual"].q_shrink_kappa == 6.0
+    assert cfgs["support_exmmd_3x3"].support_max_k == 3 and cfgs["support_exmmd_3x3"].foe_support_max_k == 3
+    for v, c in cfgs.items():
+        assert c.solve_1v1_budget == 4000, f"{v} missing 1v1 solver"
+
+    # Cross-regime @Spreek downside test: Action 0 steady (+0.10 across all 3 regimes);
+    # Action 1 slightly higher mean (+0.12) but gets wrecked (-0.36) vs sharp regime!
+    w = np.array([0.50, 0.25, 0.25])
+    q_reg = np.array([
+        [0.10, 0.28],  # net regime
+        [0.10, -0.36], # sharp regime (punishes brittle mirror-only move!)
+        [0.10, 0.28],  # broad regime
+    ])
+    q_mean = (w[:, None] * q_reg).sum(axis=0)
+    assert q_mean[1] > q_mean[0], q_mean  # raw EV prefers brittle move 1 (+0.12 > +0.10)
+    shortfall = np.maximum(0.0, q_mean[None, :] - q_reg)
+    semi_std = np.sqrt((w[:, None] * shortfall ** 2).sum(axis=0) + 1e-4) - 1e-2
+    q_spreek = q_mean - 0.20 * semi_std
+    assert q_spreek[0] > q_spreek[1], f"Expected steady move 0 to beat brittle move 1: {q_spreek}"
+    print(f"[PASS] test_8 Round-2 presets (7 variants) & @Spreek 3-regime penalty: EV={np.round(q_mean, 3)} -> Q_spreek={np.round(q_spreek, 3)}")
+
+
 if __name__ == "__main__":
     test_1_exmmd_bayesian_nash_and_extragradient()
     test_2_rd_matrix_recovers_bne()
@@ -177,4 +208,5 @@ if __name__ == "__main__":
     test_5_spreek_robust_risk_aversion()
     test_6_kl_cfr_plus_and_safe_exploit()
     test_7_variants_and_clipping()
+    test_8_round2_variants_and_spreek_ataraxos()
     print("\nALL OAK SEARCH TESTS PASSED!")
