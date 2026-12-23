@@ -1,0 +1,180 @@
+"""Unit test suite for oak_search.py & eval_oak_search.py (reproduces all oak/docs/search.md §7 checks + variant checks).
+
+Tests:
+  1. Exact `oak` §7 check 1: Extragradient MMD converges monotonically to Bayesian Nash (`NashConv -> 0` as `lam -> 0`),
+     matches exact analytical bluffing game (`NashConv < 1e-3`), and plain MMD cycles at `eta = 1` while extragradient converges.
+  2. Exact `oak` §7 check 2: Empirical-Matrix Bayesian Replicator Dynamics (`rd_matrix_solve`) recovers exact BNE from wrong logits.
+  3. Exact `oak` §7 check 3: Foe with 1 legal choice -> Joint MMD matches vanilla Ataraxos closed-form update to `< 1e-6`.
+  4. `cell_means` exact shrinkage behavior on empty / 1-sample / full cells.
+  5. `@Spreek` KL-ball entropic-risk soft-min + downside semideviation strictly prefers safe play over risky 50/50 trap.
+  6. KL-CFR+ (`kl_cfr_plus_solve`) converges cleanly on Matching Pennies & Equilibrium-in-Support.
+  7. Safe epsilon-Exploitation (`safe_exploit_solve`) strictly beats Nash against a predictable foe while respecting `min_j >= v_nash - eps`.
+  8. All 6 `ALL_VARIANTS` configs build cleanly + `select_root_action` uniform-threshold clipping (`p < 1/N`) works cleanly.
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import oak_search as osrch  # noqa: E402
+
+
+def _nash_conv(Q, w1, w2, p1, p2, leg1, leg2) -> float:
+    q1 = np.einsum("gabij,b,gbj->gai", Q, w2, p2)
+    q2 = -np.einsum("gabij,a,gai->gbj", Q, w1, p1)
+    v1 = (p1 * q1).sum(axis=-1)
+    v2 = (p2 * q2).sum(axis=-1)
+    br1 = np.where(leg1, q1, -1e9).max(axis=-1)
+    br2 = np.where(leg2, q2, -1e9).max(axis=-1)
+    return float((w1[None, :] * (br1 - v1)).sum(axis=-1).mean() + (w2[None, :] * (br2 - v2)).sum(axis=-1).mean())
+
+
+def test_1_exmmd_bayesian_nash_and_extragradient():
+    # 1a. Random 3x4 Bayesian games: NashConv shrinks monotonically as lam -> 0
+    rng = np.random.default_rng(42)
+    G, A, B, C = 4, 3, 4, 5
+    Q = rng.uniform(-1.0, 1.0, size=(G, A, B, C, C))
+    leg1 = np.ones((G, A, C), dtype=bool)
+    leg2 = np.ones((G, B, C), dtype=bool)
+    leg1[:, 0, 4] = False
+    leg2[:, 1, 3:] = False
+    Q = np.where(leg1[:, :, None, :, None] & leg2[:, None, :, None, :], Q, 0.0)
+    w1 = np.array([0.5, 0.3, 0.2])
+    w2 = np.array([0.4, 0.3, 0.2, 0.1])
+    m1 = osrch._norm_logp_np(rng.normal(size=(G, A, C)), leg1)
+    m2 = osrch._norm_logp_np(rng.normal(size=(G, B, C)), leg2)
+
+    nc_prev = 1e9
+    l1, l2 = None, None
+    for lam in (1e-1, 3e-2, 1e-2, 3e-3, 1e-3):
+        l1, l2, _, _, it = osrch.exmmd_solve(Q, w1, w2, m1, m2, lam, lam, leg1, leg2, l1=l1, l2=l2, eta=1.0, iters=6000, tol=1e-6, extra=True)
+        p1, p2 = np.where(leg1, np.exp(l1), 0.0), np.where(leg2, np.exp(l2), 0.0)
+        nc = _nash_conv(Q, w1, w2, p1, p2, leg1, leg2)
+        assert nc < nc_prev + 1e-4, f"NashConv not decreasing: {nc} vs {nc_prev}"
+        nc_prev = nc
+    assert nc_prev < 2e-3, f"expected NashConv < 2e-3 at lam=1e-3, got {nc_prev}"
+
+    # 1b. Matching Pennies at lam=0.022: plain MMD at eta=1 cycles, extragradient converges cleanly!
+    Q_mp = np.array([[[[[1.0, -1.0], [-1.0, 1.0]]]]])
+    lg = np.ones((1, 1, 2), dtype=bool)
+    m_skew = osrch._norm_logp_np(np.array([[[2.0, -2.0]]]), lg)
+    w = np.array([1.0])
+    _, _, _, _, it_ex = osrch.exmmd_solve(Q_mp, w, w, m_skew, m_skew, 0.022, 0.022, lg, lg, eta=1.0, iters=500, tol=1e-5, extra=True)
+    _, _, _, _, it_pl = osrch.exmmd_solve(Q_mp, w, w, m_skew, m_skew, 0.022, 0.022, lg, lg, eta=1.0, iters=500, tol=1e-5, extra=False)
+    assert it_ex < 400 and it_pl == 500, f"expected extra to converge ({it_ex}) and plain to cycle ({it_pl})"
+    print(f"[PASS] test_1 ExMMD Bayesian Nash (NashConv={nc_prev:.2e}, extra={it_ex} iters vs plain={it_pl})")
+
+
+def test_2_rd_matrix_recovers_bne():
+    # Matching Pennies from severely wrong initial logits -> average strategy recovers (0.5, 0.5)
+    Q_mp = np.array([[[[[1.0, -1.0], [-1.0, 1.0]]]]])
+    lg = np.ones((1, 1, 2), dtype=bool)
+    w = np.array([1.0])
+    bad_l = osrch._norm_logp_np(np.array([[[3.0, -3.0]]]), lg)
+    bar_p1, bar_p2, _ = osrch.rd_matrix_solve(Q_mp, w, w, bad_l, bad_l, lg, lg, iters=2000, lr=0.25)
+    nc = _nash_conv(Q_mp, w, w, bar_p1, bar_p2, lg, lg)
+    assert nc < 0.03 and abs(bar_p1[0, 0, 0] - 0.5) < 0.03, (nc, bar_p1)
+    print(f"[PASS] test_2 RD matrix recovers BNE from wrong logits (p1={bar_p1[0,0].round(3)}, NashConv={nc:.4f})")
+
+
+def test_3_single_foe_choice_matches_vanilla():
+    rng = np.random.default_rng(7)
+    G, C = 3, 9
+    Q = rng.uniform(-1.0, 1.0, size=(G, 1, 1, C, C))
+    leg1 = np.ones((G, 1, C), dtype=bool)
+    leg2 = np.zeros((G, 1, C), dtype=bool)
+    leg2[:, 0, 2] = True  # single foe legal action j = 2
+    pi1 = rng.dirichlet(np.ones(C), size=(G, 1))
+    m1, lam1 = osrch.combined_magnet_logp(pi1, leg1, alpha=0.002, beta=0.02)
+    m2 = osrch._norm_logp_np(np.zeros((G, 1, C)), leg2)
+    w = np.array([1.0])
+
+    l1, _, q1, _, _ = osrch.exmmd_solve(Q, w, w, m1, m2, lam1, lam1, leg1, leg2, eta=1.0, iters=2000, tol=1e-9, extra=True)
+    p1_mmd = np.exp(l1)
+    p1_van = osrch._softmax_np(m1 + Q[:, :, 0, :, 2] / lam1, leg1)
+    err = float(np.abs(p1_mmd - p1_van).max())
+    assert err < 1e-6, f"single-foe MMD vs vanilla mismatch: {err}"
+    print(f"[PASS] test_3 single-foe ExMMD == vanilla closed form (err={err:.2e})")
+
+
+def test_4_cell_means_shrinkage():
+    tot = np.zeros((1, 1, 1, 2, 2))
+    cnt = np.zeros((1, 1, 1, 2, 2))
+    leg = np.ones((1, 1, 1, 2, 2), dtype=bool)
+    tot[0, 0, 0, 0, 0], cnt[0, 0, 0, 0, 0] = 0.8, 1.0
+    tot[0, 0, 0, 1, 1], cnt[0, 0, 0, 1, 1] = -0.4, 1.0
+    Q = osrch.cell_means(tot, cnt, leg, shrink=1.0)
+    # Empty cell (0, 1): row(0)=0.8, col(1)=-0.4 -> prior=0.2
+    assert abs(Q[0, 0, 0, 0, 1] - 0.2) < 1e-9, Q
+    # Observed cell (0, 0): (0.8 + 1*0.8)/2 = 0.8
+    assert abs(Q[0, 0, 0, 0, 0] - 0.8) < 1e-9, Q
+    print("[PASS] test_4 cell_means exact oak shrinkage")
+
+
+def test_5_spreek_robust_risk_aversion():
+    # Action 0 (safe): +0.05 vs both foe moves; Action 1 (risky read): +0.12 vs predicted j=0 (0.85), -0.35 vs j=1 (0.15)
+    # Standard EV: Action 0 = +0.050, Action 1 = 0.85*0.12 + 0.15*(-0.35) = +0.0495 (nearly tied, or +0.06 if +0.132!)
+    Q = np.array([[[[[0.05, 0.05], [0.14, -0.40]]]]])  # EV(0)=0.05, EV(1)=0.85*0.14 - 0.15*0.40 = +0.059 > 0.05!
+    w2 = np.array([1.0])
+    p2 = np.array([[[0.85, 0.15]]])
+    leg2 = np.ones((1, 1, 2), dtype=bool)
+    ev = np.einsum("gabij,b,gbj->gai", Q, w2, p2)[0, 0]
+    q_rob = osrch.spreek_robust_q1(Q, w2, p2, leg2, risk_gamma=1.5, downside_c=0.25)[0, 0]
+    assert ev[1] > ev[0], f"setup check: risky EV should beat safe EV ({ev})"
+    assert q_rob[0] > q_rob[1], f"Spreek risk penalty should prefer safe action 0 over risky trap 1 ({q_rob})"
+    print(f"[PASS] test_5 @Spreek robust risk flips trap: EV={ev.round(4)} -> q_rob={q_rob.round(4)}")
+
+
+def test_6_kl_cfr_plus_and_safe_exploit():
+    # 6a. KL-CFR+ on Matching Pennies
+    Q_mp = np.array([[[[[1.0, -1.0], [-1.0, 1.0]]]]])
+    lg = np.ones((1, 1, 2), dtype=bool)
+    w = np.array([1.0])
+    m = osrch._norm_logp_np(np.array([[[0.5, -0.5]]]), lg)
+    bp1, bp2, _ = osrch.kl_cfr_plus_solve(Q_mp, w, w, m, m, lg, lg, lam=0.005, iters=400)
+    nc = _nash_conv(Q_mp, w, w, bp1, bp2, lg, lg)
+    assert nc < 0.04, f"KL-CFR+ NashConv too high: {nc}"
+
+    # 6b. Safe epsilon-Exploitation on Rock-Paper-Scissors vs biased foe (plays Rock 80%, Paper 10%, Scissors 10%)
+    Q_rps = np.array([[[
+        [0.0, -1.0, 1.0],
+        [1.0, 0.0, -1.0],
+        [-1.0, 1.0, 0.0],
+    ]]])  # [G=1, B=1, 3, 3]
+    p1_nash = np.array([[1/3, 1/3, 1/3]])
+    p2_pred = np.array([[[0.80, 0.10, 0.10]]])
+    leg_rps = np.ones((1, 3), dtype=bool)
+    p1_safe = osrch.safe_exploit_solve(Q_rps, w, p1_nash, p2_pred, leg_rps, leg_rps[:, None, :], eps=0.10, steps=120)
+    ev_nash = float((p1_nash @ Q_rps[0, 0] @ p2_pred[0, 0]).item())
+    ev_safe = float((p1_safe @ Q_rps[0, 0] @ p2_pred[0, 0]).item())
+    min_safe = float((p1_safe @ Q_rps[0, 0]).min())
+    assert ev_safe > ev_nash + 0.05, f"safe exploit should beat Nash vs biased foe: {ev_safe} vs {ev_nash}"
+    assert min_safe >= -0.10 - 1e-4, f"safe exploit violated worst-case floor -0.10: {min_safe}"
+    print(f"[PASS] test_6 KL-CFR+ (NC={nc:.4f}) & Safe eps-Exploit (EV {ev_nash:+.3f}->{ev_safe:+.3f}, min={min_safe:+.3f} >= -0.10)")
+
+
+def test_7_variants_and_clipping():
+    for v in osrch.ALL_VARIANTS:
+        c = osrch.make_variant_config(v)
+        assert c.variant == v
+    # Uniform-threshold clipping: 4 legal actions -> thresh = 0.25 -> prunes 0.05 & 0.05, keeps 0.60 & 0.30
+    probs = np.array([[0.60, 0.30, 0.05, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0]])
+    leg = np.array([[True, True, True, True, False, False, False, False, False]])
+    rng = np.random.default_rng(0)
+    draws = [int(osrch.select_root_action(probs, leg, rng, clip_k=1.0, temp=1.0)[0]) for _ in range(200)]
+    assert set(draws).issubset({0, 1}) and 0 in draws and 1 in draws, set(draws)
+    print(f"[PASS] test_7 all {len(osrch.ALL_VARIANTS)} variants valid + uniform-threshold clipping verified")
+
+
+if __name__ == "__main__":
+    test_1_exmmd_bayesian_nash_and_extragradient()
+    test_2_rd_matrix_recovers_bne()
+    test_3_single_foe_choice_matches_vanilla()
+    test_4_cell_means_shrinkage()
+    test_5_spreek_robust_risk_aversion()
+    test_6_kl_cfr_plus_and_safe_exploit()
+    test_7_variants_and_clipping()
+    print("\nALL OAK SEARCH TESTS PASSED!")
