@@ -228,8 +228,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--opponent", default="sp:selfplay/models/soup_second_half.pt", help="Opponent spec (sp:PATH or pv:PATH)")
     ap.add_argument(
         "--variants",
-        default="belief",
-        help=f"Variant suite ('belief', 'round2', 'round1', 'all') or comma-separated names from {','.join(osrch.ALL_VARIANTS)}",
+        default="round3",
+        help=f"Variant suite ('round3', 'belief', 'round2', 'round1', 'all') or comma-separated names from {','.join(osrch.ALL_VARIANTS)}",
     )
     ap.add_argument("--belief", action="store_true", help="Force causal belief-model determinization on all selected variants")
     ap.add_argument("--games", type=int, default=400, help="Paired games per variant (must be even; 400 -> SE ~2.2%%)")
@@ -276,6 +276,8 @@ def main(argv: list[str] | None = None) -> None:
     v_arg = args.variants.strip()
     if v_arg == "all":
         variant_names = list(osrch.ALL_VARIANTS)
+    elif v_arg == "round3":
+        variant_names = list(osrch.ROUND3_VARIANTS)
     elif v_arg == "belief":
         variant_names = list(osrch.BELIEF_VARIANTS)
     elif v_arg == "round1":
