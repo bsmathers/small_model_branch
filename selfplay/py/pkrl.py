@@ -89,6 +89,9 @@ def _load(path: Path) -> ctypes.CDLL:
     lib.pkrl_tree_reserve.restype = ctypes.c_int32
     lib.pkrl_tree_root.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 4 + [ctypes.POINTER(_Buffers)]
     lib.pkrl_tree_root.restype = ctypes.c_int32
+    if hasattr(lib, "pkrl_tree_root_belief"):
+        lib.pkrl_tree_root_belief.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 9 + [ctypes.POINTER(_Buffers)]
+        lib.pkrl_tree_root_belief.restype = ctypes.c_int32
     lib.pkrl_tree_step.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 5 + [ctypes.POINTER(_Buffers)]
     lib.pkrl_tree_step.restype = ctypes.c_int32
     if hasattr(lib, "pkrl_total_teams"):
@@ -281,6 +284,46 @@ class Env:
         tb = self._tree_bufs(n)
         a = [self._arr(ids, torch.int32), self._arr(games, torch.int32), self._arr(det_seeds, torch.int64), self._arr(det_for, torch.uint8)]
         code = self.lib.pkrl_tree_root(self.handle, n, *[ctypes.c_void_p(x.data_ptr()) for x in a], ctypes.byref(tb["bufs"]))
+        if code != 0:
+            raise RuntimeError(self.lib.pkrl_error().decode())
+        return {k: (v[: 2 * n] if v.shape[0] == 2 * tb["n"] else v[:n]) for k, v in tb["obs"].items()}
+
+    def tree_root_belief(
+        self,
+        ids: torch.Tensor,
+        games: torch.Tensor,
+        det_seeds: torch.Tensor,
+        det_for: torch.Tensor,
+        opp_sp: torch.Tensor,
+        opp_mv: torch.Tensor,
+        own_override: torch.Tensor | None = None,
+        own_sp: torch.Tensor | None = None,
+        own_mv: torch.Tensor | None = None,
+    ) -> dict:
+        """Belief-sampled tree roots: fills opponent side `1 - det_for[i]` from `(opp_sp[i], opp_mv[i])`
+        and, when `own_override[i] != 0`, also determinizes own side `det_for[i]` from `(own_sp[i], own_mv[i])`
+        strictly preserving public knowledge on both sides."""
+        if not hasattr(self.lib, "pkrl_tree_root_belief"):
+            raise RuntimeError("libpkrl was built without pkrl_tree_root_belief; rebuild selfplay/zig first")
+        n = int(ids.numel())
+        tb = self._tree_bufs(n)
+        ov = torch.zeros(n, dtype=torch.uint8) if own_override is None else self._arr(own_override, torch.uint8)
+        osp = self._arr(opp_sp, torch.uint16).reshape(n, 6)
+        omv = self._arr(opp_mv, torch.uint16).reshape(n, 6, 4)
+        wsp = torch.zeros((n, 6), dtype=torch.uint16) if own_sp is None else self._arr(own_sp, torch.uint16).reshape(n, 6)
+        wmv = torch.zeros((n, 6, 4), dtype=torch.uint16) if own_mv is None else self._arr(own_mv, torch.uint16).reshape(n, 6, 4)
+        a = [
+            self._arr(ids, torch.int32),
+            self._arr(games, torch.int32),
+            self._arr(det_seeds, torch.int64),
+            self._arr(det_for, torch.uint8),
+            osp,
+            omv,
+            ov,
+            wsp,
+            wmv,
+        ]
+        code = self.lib.pkrl_tree_root_belief(self.handle, n, *[ctypes.c_void_p(x.data_ptr()) for x in a], ctypes.byref(tb["bufs"]))
         if code != 0:
             raise RuntimeError(self.lib.pkrl_error().decode())
         return {k: (v[: 2 * n] if v.shape[0] == 2 * tb["n"] else v[:n]) for k, v in tb["obs"].items()}

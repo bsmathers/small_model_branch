@@ -1,0 +1,21 @@
+config input_vocab_size 1620
+config species_count 134
+config move_count 108
+config embedding_dim 96
+config hidden_dim 256
+tensor token_embedding.weight 1620 96 0
+tensor frame_norm.weight 96 1 155520
+tensor frame_norm.bias 96 1 155616
+tensor encoder.weight_ih_l0 768 96 155712
+tensor encoder.weight_hh_l0 768 256 229440
+tensor encoder.bias_ih_l0 768 1 426048
+tensor encoder.bias_hh_l0 768 1 426816
+tensor species_head.weight 134 256 427584
+tensor species_head.bias 134 1 461888
+tensor species_embedding.weight 134 256 462022
+tensor move_head.0.weight 256 256 496326
+tensor move_head.0.bias 256 1 561862
+tensor move_head.2.weight 256 1 562118
+tensor move_head.2.bias 256 1 562374
+tensor move_head.3.weight 108 256 562630
+tensor move_head.3.bias 108 1 590278

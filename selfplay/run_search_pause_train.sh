@@ -83,14 +83,28 @@ sleep 2
 nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null || true
 
 # --------------------------------------------------------------------------- #
-# 2. Run Full-GPU OOS Search Benchmark (v13p + Round-2 variants vs base)
+# 2. Ensure libpkrl.so is up-to-date (rebuilds if env.zig is newer, e.g. pkrl_tree_root_belief)
+# --------------------------------------------------------------------------- #
+LIB_SO="selfplay/zig/zig-out/lib/libpkrl.so"
+if [ ! -f "$LIB_SO" ] || [ "selfplay/zig/src/env.zig" -nt "$LIB_SO" ]; then
+  ZIG_BIN="${ZIG:-/root/work/deps/zig-x86_64-linux-0.16.0/zig}"
+  if [ ! -x "$ZIG_BIN" ]; then
+    ZIG_BIN="$(command -v zig || true)"
+  fi
+  [ -x "$ZIG_BIN" ] || { echo "ERROR: zig binary not found to rebuild $LIB_SO"; exit 1; }
+  say "Rebuilding libpkrl.so (env.zig updated) using $ZIG_BIN..."
+  (cd selfplay/zig && "$ZIG_BIN" build -Doptimize=ReleaseFast)
+fi
+
+# --------------------------------------------------------------------------- #
+# 3. Run Full-GPU OOS Search Benchmark (v13p + belief-backed variants vs base)
 # --------------------------------------------------------------------------- #
 mkdir -p "$(dirname "$OUT_LOG")"
 say "Starting full-GPU search benchmark -> log: $OUT_LOG | jsonl: $OUT_JSONL"
 "$PYTHON" selfplay/py/eval_oak_search.py \
   --ckpt "$SEARCH_CKPT" \
   --opponent "$OPPONENT" \
-  --variants round2 \
+  --variants belief \
   --games 400 \
   --eval-batch 4096 \
   --out-jsonl "$OUT_JSONL" \

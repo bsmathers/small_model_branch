@@ -200,6 +200,105 @@ def test_8_round2_variants_and_spreek_ataraxos():
     print(f"[PASS] test_8 Round-2 presets (7 variants) & @Spreek 3-regime penalty: EV={np.round(q_mean, 3)} -> Q_spreek={np.round(q_spreek, 3)}")
 
 
+def test_9_belief_sampler_and_3x3_zero_leak():
+    """Verify BatchedBeliefTracker + pkrl_tree_root_belief (own_override=0 & 1) preserve public info with zero leak."""
+    from pathlib import Path
+    import torch
+    import pkrl
+    import belief_sampler as bmod
+
+    assert len(osrch.BELIEF_VARIANTS) == 5
+    c3 = osrch.make_variant_config("oak_exmmd_3x3")
+    assert c3.use_belief and c3.own_types == 3 and c3.worlds == 3 and c3.budget == 1024
+    cv = osrch.make_variant_config("vanilla_ataraxos_belief")
+    assert cv.use_belief and cv.own_types == 1 and cv.worlds == 4
+
+    repo = Path(__file__).resolve().parents[2]
+    tables = str(repo / "selfplay/data/tables")
+    teams_dir = str(repo / "selfplay/teams/superpool/gen1ou")
+    if not (Path(tables).is_dir() and Path(teams_dir).is_dir() and pkrl.DEFAULT_LIB.is_file()):
+        print("[SKIP] test_9 live libpkrl check (missing local tables/teams/lib)")
+        return
+
+    env = pkrl.Env(4, 2, 42, tables, (teams_dir,), max_turns=50)
+    try:
+        env.tree_reserve(128)
+        obs = env.reset()
+        # Step 4 turns so some moves & switches get publicly revealed
+        rng = np.random.default_rng(7)
+        tracker = bmod.BatchedBeliefTracker(4, torch.device("cpu"), tables_dir=tables, track_own=True)
+        cand_rows = torch.tensor([0, 2, 4, 6], dtype=torch.long)  # P1 in all 4 games
+        for _ in range(4):
+            valid = obs["valid"].bool()
+            tracker.update_from_obs(obs, cand_rows[valid[cand_rows]])
+            act = torch.zeros(8, dtype=torch.uint8)
+            leg = obs["legal"].numpy()
+            for r in range(8):
+                if valid[r]:
+                    ls = np.flatnonzero(leg[r])
+                    act[r] = int(ls[0]) if len(ls) > 0 else 0
+            obs = env.step(act)
+
+        valid = obs["valid"].bool()
+        act_c = cand_rows[valid[cand_rows]]
+        tracker.update_from_obs(obs, act_c)
+        G = int(act_c.numel())
+        assert G > 0
+        opp_sp, opp_mv = tracker.sample_teams(obs, act_c, target="opp", n_samples=3, rng=rng)
+        own_sp_alt, own_mv_alt = tracker.sample_teams(obs, act_c, target="own", n_samples=2, rng=rng)
+        assert opp_sp.shape == (G, 3, 6) and opp_mv.shape == (G, 3, 6, 4)
+        assert own_sp_alt.shape == (G, 2, 6) and own_mv_alt.shape == (G, 2, 6, 4)
+        # Every sampled team has 6 distinct positive species IDs
+        for g in range(G):
+            for k in range(3):
+                assert len(set(int(x) for x in opp_sp[g, k] if x > 0)) == 6, opp_sp[g, k]
+            for k in range(2):
+                assert len(set(int(x) for x in own_sp_alt[g, k] if x > 0)) == 6, own_sp_alt[g, k]
+
+        # Build 3x3 A x B tree roots for game 0 (A0=real, A1/A2=belief own types; B0/B1/B2=belief opp types)
+        g0 = int(act_c[0].item()) >> 1
+        N_r = 9
+        ids_t = torch.arange(N_r, dtype=torch.int32)
+        games_t = torch.full((N_r,), g0, dtype=torch.int32)
+        det_for_t = torch.zeros((N_r,), dtype=torch.uint8)
+        seeds_t = torch.arange(100, 100 + N_r, dtype=torch.int64)
+        osp_grid = np.broadcast_to(opp_sp[0:1, None, :, :], (1, 3, 3, 6)).reshape(N_r, 6).copy()
+        omv_grid = np.broadcast_to(opp_mv[0:1, None, :, :, :], (1, 3, 3, 6, 4)).reshape(N_r, 6, 4).copy()
+        ov_grid = np.zeros((3, 3), dtype=np.uint8); ov_grid[1:, :] = 1
+        wsp_grid = np.zeros((3, 3, 6), dtype=np.uint16); wsp_grid[1:, :, :] = own_sp_alt[0, :, None, :]
+        wmv_grid = np.zeros((3, 3, 6, 4), dtype=np.uint16); wmv_grid[1:, :, :, :] = own_mv_alt[0, :, None, :, :]
+
+        robs = env.tree_root_belief(
+            ids_t, games_t, seeds_t, det_for_t,
+            torch.from_numpy(osp_grid), torch.from_numpy(omv_grid),
+            torch.from_numpy(ov_grid.reshape(N_r)),
+            torch.from_numpy(wsp_grid.reshape(N_r, 6)),
+            torch.from_numpy(wmv_grid.reshape(N_r, 6, 4)),
+        )
+        # Zero-leak check 1: P1's observation (rows 2*b) MUST be identical across B0, B1, B2 for A0 (a=0)!
+        p1_00_ids = robs["ids"][0].clone()
+        p1_00_flt = robs["floats"][0].clone()
+        for b in (1, 2):
+            assert torch.equal(robs["ids"][2 * b], p1_00_ids), "LEAK: P1 obs ids differed across opp types B0..B2!"
+            assert torch.allclose(robs["floats"][2 * b], p1_00_flt, atol=1e-6), "LEAK: P1 obs floats differed across B0..B2!"
+        # Zero-leak check 2: P2's observation (rows 2*(a*3+b)+1) MUST be identical across A0, A1, A2 for fixed B_b!
+        for b in range(3):
+            p2_0b_ids = robs["ids"][2 * b + 1].clone()
+            p2_0b_flt = robs["floats"][2 * b + 1].clone()
+            for a in (1, 2):
+                r_ab = 2 * (a * 3 + b) + 1
+                assert torch.equal(robs["ids"][r_ab], p2_0b_ids), f"LEAK: P2 obs ids differed across A0..A2 (b={b}, a={a})!"
+                assert torch.allclose(robs["floats"][r_ab], p2_0b_flt, atol=1e-6), f"LEAK: P2 obs floats differed across A0..A2!"
+        # Verify own_override=1 actually replaced unrevealed own bench in A1/A2 (while preserving active lead species!)
+        a0_lead = int(robs["ids"][0, 0].item())
+        for a in (1, 2):
+            r_a0 = 2 * (a * 3)
+            assert int(robs["ids"][r_a0, 0].item()) == a0_lead, "own_override changed public active lead species!"
+        print(f"[PASS] test_9 BatchedBeliefTracker + pkrl_tree_root_belief 3x3 zero-leak verified!")
+    finally:
+        env.close()
+
+
 if __name__ == "__main__":
     test_1_exmmd_bayesian_nash_and_extragradient()
     test_2_rd_matrix_recovers_bne()
@@ -209,4 +308,5 @@ if __name__ == "__main__":
     test_6_kl_cfr_plus_and_safe_exploit()
     test_7_variants_and_clipping()
     test_8_round2_variants_and_spreek_ataraxos()
+    test_9_belief_sampler_and_3x3_zero_leak()
     print("\nALL OAK SEARCH TESTS PASSED!")

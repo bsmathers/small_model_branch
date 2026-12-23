@@ -690,6 +690,9 @@ pub const Env = struct {
     random_lead_frac: f32 = 0.0,
     /// v12: probability of adding a random visual turn offset (500..850) to extra[60] (turn-count anti-shortcut)
     turn_offset_frac: f32 = 0.0,
+    /// Reverse lookup tables (rmodel species/move ID -> engine enum) for belief-sampled determinization
+    id_to_species: [256]pkmn.gen1.Species = @splat(.None),
+    id_to_move: [256]pkmn.gen1.Move = @splat(.None),
 };
 
 var last_error: [256:0]u8 = @splat(0);
@@ -811,6 +814,15 @@ fn createMulti(n_games: u32, threads: u32, seed: u64, tables_dir: []const u8, di
             const pm = pkmn.gen1.helpers.Pokemon.init(.{ .species = sp, .moves = &.{.Splash}, .level = 100 });
             env.std_hp[f.value] = pm.stats.hp;
             env.std_spe[f.value] = pm.stats.spe;
+            const rid = env.tables.species_id[f.value];
+            if (rid > 0 and rid < env.id_to_species.len) env.id_to_species[rid] = sp;
+        }
+    }
+    inline for (@typeInfo(pkmn.gen1.Move).@"enum".fields) |f| {
+        const mv: pkmn.gen1.Move = @enumFromInt(f.value);
+        if (mv != .None and mv != .SKIP_TURN) {
+            const rid = env.tables.move_id[f.value];
+            if (rid > 0 and rid < env.id_to_move.len) env.id_to_move[rid] = mv;
         }
     }
     @memset(env.starts, 0);
@@ -1840,6 +1852,237 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
     resampleDurations(game, dur_prng.random());
 }
 
+/// Determinizes side `q` of `game` strictly conditioned on what `1 - q` has publicly seen (`k.seen[q]`,
+/// `k.moves[q]`), filling unseen bench Pokemon and unseen moves of seen Pokemon from belief-model samples
+/// `(spec_sp[6], spec_mv[6][4])` (rmodel IDs; falls back to pool sets if a species/move is missing).
+/// Never reads private information of side `q` beyond public HP%, status, boosts, volatiles, and `k`.
+fn determinizeSideBelief(
+    env: *const Env,
+    game: *Game,
+    q: usize,
+    r: std.Random,
+    spec_sp: [*]const u16,
+    spec_mv: [*]const u16,
+    fallbacks: *u32,
+) void {
+    const k = &game.knowledge;
+    var slot_prng: [6]std.Random.DefaultPrng = undefined;
+    for (&slot_prng) |*sp| sp.* = std.Random.DefaultPrng.init(r.int(u64));
+    const side = &game.battle.sides[q];
+    const active: usize = if (side.order[0] > 0) side.order[0] - 1 else 6;
+    const disabled_move_id: pkmn.gen1.Move = if (active < 6 and side.active.volatiles.disable_move != 0 and side.active.volatiles.disable_move <= 4)
+        side.active.moves[side.active.volatiles.disable_move - 1].id
+    else
+        .None;
+
+    var used: [6]pkmn.gen1.Species = @splat(.None);
+    var nu: usize = 0;
+    for (0..6) |s| if (side.pokemon[s].species != .None and k.seen[q][s]) {
+        used[nu] = side.pokemon[s].species;
+        nu += 1;
+    };
+
+    // Decode belief-sampled team entries into engine enums
+    const BeliefMon = struct {
+        sp: pkmn.gen1.Species = .None,
+        moves: [4]pkmn.gen1.Move = @splat(.None),
+        nm: usize = 0,
+    };
+    var bmons: [6]BeliefMon = @splat(.{});
+    var nb: usize = 0;
+    for (0..6) |j| {
+        const rid_sp = spec_sp[j];
+        if (rid_sp == 0 or rid_sp >= env.id_to_species.len) continue;
+        const esp = env.id_to_species[rid_sp];
+        if (esp == .None) continue;
+        var bm = BeliefMon{ .sp = esp };
+        for (0..4) |mj| {
+            const rid_mv = spec_mv[j * 4 + mj];
+            if (rid_mv == 0 or rid_mv >= env.id_to_move.len) continue;
+            const emv = env.id_to_move[rid_mv];
+            if (emv == .None or emv == .SKIP_TURN) continue;
+            if (std.mem.indexOfScalar(pkmn.gen1.Move, bm.moves[0..bm.nm], emv) != null) continue;
+            bm.moves[bm.nm] = emv;
+            bm.nm += 1;
+        }
+        bmons[nb] = bm;
+        nb += 1;
+    }
+
+    // Collect unseen belief species (deduplicated against `used` and against each other) & shuffle order
+    var unseen: [6]BeliefMon = undefined;
+    var n_unseen: usize = 0;
+    for (bmons[0..nb]) |bm| {
+        if (bm.nm == 0) continue;
+        if (std.mem.indexOfScalar(pkmn.gen1.Species, used[0..nu], bm.sp) != null) continue;
+        var dup = false;
+        for (unseen[0..n_unseen]) |u| if (u.sp == bm.sp) {
+            dup = true;
+        };
+        if (dup) continue;
+        unseen[n_unseen] = bm;
+        n_unseen += 1;
+    }
+    if (n_unseen > 1) r.shuffle(BeliefMon, unseen[0..n_unseen]);
+
+    var unseen_i: usize = 0;
+    for (0..6) |s| {
+        const mon = &side.pokemon[s];
+        if (mon.species == .None) continue;
+        const rs = slot_prng[s].random();
+
+        // Unseen bench Pokemon: replace completely with belief-sampled mon (or pool fallback)
+        if (!k.seen[q][s]) {
+            if (unseen_i < n_unseen) {
+                const cand = unseen[unseen_i];
+                unseen_i += 1;
+                mon.* = pkmn.gen1.helpers.Pokemon.init(.{ .species = cand.sp, .moves = cand.moves[0..cand.nm], .level = 100 });
+                used[nu] = cand.sp;
+                nu += 1;
+                continue;
+            }
+            var tries: usize = 0;
+            while (tries < 64) : (tries += 1) {
+                const team = pickTeam(env, rs).mons;
+                const cand = team[rs.uintLessThan(usize, team.len)];
+                if (std.mem.indexOfScalar(pkmn.gen1.Species, used[0..nu], cand.species) != null) continue;
+                mon.* = pkmn.gen1.helpers.Pokemon.init(cand);
+                used[nu] = cand.species;
+                nu += 1;
+                break;
+            }
+            continue;
+        }
+
+        // Seen Pokemon: preserve known moves & exact revealed PP, replace hidden moves/stats/bucket HP
+        const known = k.moves[q][s][0..];
+        var matched: ?BeliefMon = null;
+        for (bmons[0..nb]) |bm| if (bm.sp == mon.species and bm.nm > 0) {
+            matched = bm;
+            break;
+        };
+        // Count how many non-known moves we need to fill without leaking any true hidden move
+        var n_known_on_mon: usize = 0;
+        var n_total_slots: usize = 0;
+        for (mon.moves) |ms| {
+            if (ms.id != .None) n_total_slots += 1;
+            if (knownMove(ms.id, known)) n_known_on_mon += 1;
+        }
+        var extra_buf: [4]pkmn.gen1.Move = @splat(.None);
+        var ne: usize = 0;
+        if (matched) |bm| {
+            for (bm.moves[0..bm.nm]) |mv| {
+                if (!knownMove(mv, known) and std.mem.indexOfScalar(pkmn.gen1.Move, extra_buf[0..ne], mv) == null and ne < 4) {
+                    extra_buf[ne] = mv;
+                    ne += 1;
+                }
+            }
+        }
+        // Top up from matching pool set if belief entry was absent or short on distinct moves
+        if (ne + n_known_on_mon < n_total_slots) {
+            const list = env.by_species[@intFromEnum(mon.species)];
+            var pick: ?pkmn.gen1.helpers.Pokemon = null;
+            var tries: usize = 0;
+            while (list.len > 0 and tries < 64) : (tries += 1) {
+                const cand = list[rs.uintLessThan(usize, list.len)];
+                if (hasAll(cand.moves, known)) {
+                    pick = cand;
+                    break;
+                }
+            }
+            if (pick == null) {
+                var count: usize = 0;
+                for (list) |cand| {
+                    if (!hasAll(cand.moves, known)) continue;
+                    count += 1;
+                    if (rs.uintLessThan(usize, count) == 0) pick = cand;
+                }
+            }
+            if (pick) |pset| {
+                for (pset.moves) |mv| {
+                    if (!knownMove(mv, known) and std.mem.indexOfScalar(pkmn.gen1.Move, extra_buf[0..ne], mv) == null and ne < 4) {
+                        extra_buf[ne] = mv;
+                        ne += 1;
+                    }
+                }
+            }
+        }
+        // Build combined moves slice [known..., extra...] and apply standard L100 stats + sameBucketHp
+        var all_mvs: [4]pkmn.gen1.Move = @splat(.None);
+        var n_all: usize = 0;
+        for (known) |km| if (km != .None and n_all < 4) {
+            all_mvs[n_all] = km;
+            n_all += 1;
+        };
+        for (extra_buf[0..ne]) |em| if (n_all < 4) {
+            all_mvs[n_all] = em;
+            n_all += 1;
+        };
+        if (n_all > 0) {
+            const set = pkmn.gen1.helpers.Pokemon{ .species = mon.species, .moves = all_mvs[0..n_all], .level = mon.level };
+            applySet(mon, set, known, rs, fallbacks);
+        } else {
+            fallbacks.* += 1;
+        }
+
+        if (s == active) {
+            const a = &side.active;
+            if (!a.volatiles.Transform) {
+                a.moves = mon.moves;
+                a.stats.hp = mon.stats.hp;
+                a.stats.atk = boostedStat(mon.stats.atk, a.boosts.atk);
+                a.stats.def = boostedStat(mon.stats.def, a.boosts.def);
+                a.stats.spe = boostedStat(mon.stats.spe, a.boosts.spe);
+                a.stats.spc = boostedStat(mon.stats.spc, a.boosts.spc);
+                if (pkmn.gen1.Status.is(mon.status, .BRN)) a.stats.atk = @max(1, a.stats.atk / 2);
+                if (pkmn.gen1.Status.is(mon.status, .PAR)) a.stats.spe = @max(1, a.stats.spe / 4);
+            }
+            if (a.volatiles.Substitute) a.volatiles.substitute = 1 + rs.uintLessThan(u8, @as(u8, @intCast(@max(1, @min(255, mon.stats.hp / 4)))));
+            if (a.volatiles.Bide) a.volatiles.state = 0;
+            if (disabled_move_id != .None) {
+                var at: ?usize = null;
+                for (a.moves, 0..) |m, j| if (m.id == disabled_move_id) {
+                    at = j;
+                };
+                if (at == null) {
+                    var j: usize = 4;
+                    while (j > 0) {
+                        j -= 1;
+                        if (!knownMove(a.moves[j].id, known)) break;
+                    }
+                    var used_n: u8 = 0;
+                    for (k.moves[q][s], k.used[q][s]) |km, cnt| if (km == disabled_move_id) {
+                        used_n = cnt;
+                    };
+                    const mx: u16 = @min(@as(u16, pkmn.gen1.Move.pp(disabled_move_id)) / 5 * 8, 61);
+                    a.moves[j] = .{ .id = disabled_move_id, .pp = @intCast(mx -| used_n) };
+                    if (!a.volatiles.Transform) mon.moves[j] = a.moves[j];
+                    at = j;
+                }
+                a.volatiles.disable_move = @intCast(at.? + 1);
+            }
+        }
+    }
+
+    const av = side.active.volatiles;
+    if (!(av.Thrashing or av.Rage or av.Charging or av.Binding or av.Bide)) side.last_selected_move = side.last_used_move;
+    var last_idx: u8 = 0;
+    if (side.last_selected_move != .None and side.last_selected_move != .SKIP_TURN) {
+        for (side.active.moves, 0..) |m, j| {
+            if (m.id == side.last_selected_move) {
+                last_idx = @intCast(j + 1);
+                break;
+            }
+        }
+    }
+    var counterable: u8 = 0;
+    if (side.last_used_move != .None and side.last_used_move != .SKIP_TURN) {
+        const info = pkmn.gen1.Move.get(side.last_used_move);
+        counterable = @intFromBool(side.last_used_move != .Counter and info.bp > 0 and (info.type == .Normal or info.type == .Fighting));
+    }
+    game.battle.last_moves[q] = .{ .index = @intCast(last_idx), .counterable = @intCast(counterable) };
+}
+
 /// Every hidden random duration, on BOTH sides (a player sees neither its own nor its opponent's remaining sleep,
 /// confusion, Thrash, Bide, binding or Disable turns), resampled from the engine's prior (Rolls in gen1/mechanics.zig,
 /// Pokemon Showdown mode) conditioned on the public tick count (Elapsed): the initial draw d, then d - k left after k
@@ -2205,6 +2448,11 @@ const TreeJob = struct {
     games: [*]const u32 = undefined, // (roots)
     det_seeds: [*]const u64 = undefined,
     det_for: [*]const u8 = undefined,
+    opp_sp: ?[*]const u16 = null, // (optional belief-sampled opponent species [n * 6])
+    opp_mv: ?[*]const u16 = null, // (optional belief-sampled opponent moves [n * 6 * 4])
+    own_override: ?[*]const u8 = null, // (optional 0/1: also determinize det_for's own side for 3x3 A1..A2 types)
+    own_sp: ?[*]const u16 = null, // (optional belief-sampled own species [n * 6])
+    own_mv: ?[*]const u16 = null, // (optional belief-sampled own moves [n * 6 * 4])
     parents: [*]const u32 = undefined, // (steps)
     a1: [*]const u8 = undefined,
     a2: [*]const u8 = undefined,
@@ -2217,6 +2465,39 @@ const TreeJob = struct {
 /// without one (no log events: the caller has the real ones, public to both).
 pub export fn pkrl_tree_root(env: *Env, n: u32, ids: [*]const u32, games: [*]const u32, det_seeds: [*]const u64, det_for: [*]const u8, bufs: *const Buffers) i32 {
     return treeAll(env, n, .{ .job = undefined, .root = true, .ids = ids, .games = games, .det_seeds = det_seeds, .det_for = det_for }, bufs);
+}
+
+/// Belief-sampled roots: like pkrl_tree_root, but fills opponent side q = 1 - det_for[i] from caller-supplied
+/// belief-model team completions `(opp_sp[6i..], opp_mv[24i..])` strictly preserving public knowledge `k.seen[q]` and
+/// `k.moves[q]`. When `own_override[i] != 0`, ALSO determinizes own side `p = det_for[i]` from `(own_sp[6i..], own_mv[24i..])`
+/// strictly preserving `k.seen[p]` and `k.moves[p]` (for oak 3x3 own-type worlds A1..A_{nA-1}).
+pub export fn pkrl_tree_root_belief(
+    env: *Env,
+    n: u32,
+    ids: [*]const u32,
+    games: [*]const u32,
+    det_seeds: [*]const u64,
+    det_for: [*]const u8,
+    opp_sp: [*]const u16,
+    opp_mv: [*]const u16,
+    own_override: [*]const u8,
+    own_sp: [*]const u16,
+    own_mv: [*]const u16,
+    bufs: *const Buffers,
+) i32 {
+    return treeAll(env, n, .{
+        .job = undefined,
+        .root = true,
+        .ids = ids,
+        .games = games,
+        .det_seeds = det_seeds,
+        .det_for = det_for,
+        .opp_sp = opp_sp,
+        .opp_mv = opp_mv,
+        .own_override = own_override,
+        .own_sp = own_sp,
+        .own_mv = own_mv,
+    }, bufs);
 }
 
 /// Steps: node children[i] = node parents[i] after one update with P1 playing slot a1[i] and P2 slot a2[i] (a forced or
@@ -2273,7 +2554,23 @@ fn treeRoot(tj: *TreeJob, i: usize) !void {
     if (tj.det_seeds[i] != 0) {
         var dr = std.Random.DefaultPrng.init(tj.det_seeds[i]);
         var fb: u32 = 0;
-        determinize(env, game, tj.det_for[i], dr.random(), &fb);
+        if (tj.opp_sp) |osp| {
+            const p: usize = tj.det_for[i];
+            const q: usize = 1 - p;
+            var dur_prng = std.Random.DefaultPrng.init(dr.random().int(u64));
+            determinizeSideBelief(env, game, q, dr.random(), osp + i * 6, tj.opp_mv.? + i * 24, &fb);
+            if (tj.own_override) |ov| {
+                if (ov[i] != 0) {
+                    determinizeSideBelief(env, game, p, dr.random(), tj.own_sp.? + i * 6, tj.own_mv.? + i * 24, &fb);
+                }
+            }
+            game.battle.last_damage = game.public_damage[p];
+            game.public_damage[q] = game.public_damage[p];
+            game.battle.rng = @TypeOf(game.battle.rng).init(dur_prng.random().int(u64));
+            resampleDurations(game, dur_prng.random());
+        } else {
+            determinize(env, game, tj.det_for[i], dr.random(), &fb);
+        }
     }
     bufs.ended[i] = 0;
     bufs.outcome[i] = 0;

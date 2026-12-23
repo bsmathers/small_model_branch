@@ -98,6 +98,9 @@ class OakSearchConfig:
     # Inference batching
     eval_batch: int = 4096
     whole_teams: bool = True         # env.set_team_det(True) for coherent Gen 1 OU determinizations
+    # Causal belief-model determinization & symmetric A x B Bayesian types (oak 3x3)
+    use_belief: bool = False         # use BatchedBeliefTracker + pkrl_tree_root_belief instead of pool rejection
+    own_types: int = 1               # A: 1 = only real team A0; 3 = [A0 (real), A1, A2] opponent-POV own types
 
 
 def make_variant_config(
@@ -241,6 +244,56 @@ def make_variant_config(
             eta=1.0, mmd_iters=1000, mmd_tol=1e-4,
             clip_k=1.0, sample_temp=1.0,
         )
+
+    # --- Causal Belief-Model + True 3x3 A x B Bayesian presets ---
+    if name == "vanilla_ataraxos_belief":
+        return OakSearchConfig(
+            variant="vanilla_ataraxos_belief",
+            worlds=_w(4), budget=_b(256), rounds=1, depth=_d(4),
+            alpha=0.002, beta=0.02, clip_k=1.0, sample_temp=1.0,
+            use_belief=True, own_types=1,
+        )
+    if name == "ataraxos_sh_crn_belief":
+        return OakSearchConfig(
+            variant="ataraxos_sh_crn_belief",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            clip_k=1.0, sample_temp=1.0,
+            use_belief=True, own_types=1,
+        )
+    if name == "ataraxos_spreek_belief":
+        return OakSearchConfig(
+            variant="ataraxos_spreek_belief",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            spreek_regimes=True, spreek_regime_c=0.20,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            clip_k=1.0, sample_temp=1.0,
+            use_belief=True, own_types=1,
+        )
+    if name == "oak_exmmd_3x3_b256":
+        return OakSearchConfig(
+            variant="oak_exmmd_3x3_b256",
+            worlds=_w(3), budget=_b(256), rounds=4, depth=_d(4), floor=0.25, shrink=1.0,
+            alpha=0.002, beta=0.02, foe_alpha=0.002, foe_beta=0.02,
+            solve_1v1_budget=4000,
+            eta=1.0, mmd_iters=1000, mmd_tol=1e-4,
+            clip_k=1.0, sample_temp=1.0,
+            use_belief=True, own_types=3,
+        )
+    if name == "oak_exmmd_3x3":
+        return OakSearchConfig(
+            variant="oak_exmmd_3x3",
+            worlds=_w(3), budget=_b(1024), rounds=4, depth=_d(4), floor=0.25, shrink=1.0,
+            alpha=0.002, beta=0.02, foe_alpha=0.002, foe_beta=0.02,
+            solve_1v1_budget=4000,
+            eta=1.0, mmd_iters=1000, mmd_tol=1e-4,
+            clip_k=1.0, sample_temp=1.0,
+            use_belief=True, own_types=3,
+        )
     raise ValueError(f"Unknown search variant: {name!r}")
 
 
@@ -263,7 +316,15 @@ ROUND2_VARIANTS: tuple[str, ...] = (
     "support_exmmd_3x3",
 )
 
-ALL_VARIANTS: tuple[str, ...] = ROUND1_VARIANTS + ROUND2_VARIANTS
+BELIEF_VARIANTS: tuple[str, ...] = (
+    "vanilla_ataraxos_belief",
+    "ataraxos_sh_crn_belief",
+    "ataraxos_spreek_belief",
+    "oak_exmmd_3x3_b256",
+    "oak_exmmd_3x3",
+)
+
+ALL_VARIANTS: tuple[str, ...] = ROUND1_VARIANTS + ROUND2_VARIANTS + BELIEF_VARIANTS
 
 
 # --------------------------------------------------------------------------- #
@@ -991,6 +1052,8 @@ class BatchedOakSearcher:
         env,
         obs_live: dict,
         rows: torch.Tensor,
+        *,
+        belief=None,
     ) -> tuple[torch.Tensor, dict]:
         """Choose actions [len(rows)] uint8 for live rows `rows` using `self.cfg.variant`."""
         cfg = self.cfg
@@ -1017,34 +1080,78 @@ class BatchedOakSearcher:
         s_rows = rows_np[search_pos]
         s_games = s_rows >> 1
         s_sides = s_rows & 1
-        W = max(1, int(cfg.worlds))
-        N_roots = G * W
+        A = max(1, int(cfg.own_types))
+        B = max(1, int(cfg.worlds))
+        if A > 1 and not cfg.use_belief:
+            raise ValueError("own_types > 1 requires use_belief=True and a BatchedBeliefTracker(track_own=True)")
+        W_tot = A * B
+        N_roots = G * W_tot
         self._ensure_tree(env, N_roots + 64)
 
-        # 1. Create W determinized worlds per searching game strictly from searcher's POV
+        # 1. Create A x B determinized worlds per searching game strictly from searcher's POV
         root_ids = np.arange(N_roots, dtype=np.int32)
-        det_games = np.repeat(s_games.astype(np.int32), W)
-        det_sides = np.repeat(s_sides.astype(np.uint8), W)
+        det_games = np.repeat(s_games.astype(np.int32), W_tot)
+        det_sides = np.repeat(s_sides.astype(np.uint8), W_tot)
         det_seeds = _nonzero_seeds((N_roots,), self.rng)
-        root_obs = env.tree_root(
-            torch.from_numpy(root_ids),
-            torch.from_numpy(det_games),
-            det_seeds,
-            torch.from_numpy(det_sides),
-        )
+        if cfg.use_belief:
+            if belief is None:
+                raise RuntimeError("cfg.use_belief=True requires passing a BatchedBeliefTracker to search()")
+            opp_sp_gb, opp_mv_gb = belief.sample_teams(obs_live, s_rows, target="opp", n_samples=B, rng=self.rng)
+            # Share each opponent type B_b across all A own types (true A x B Bayesian product grid!)
+            opp_sp_flat = np.broadcast_to(opp_sp_gb[:, None, :, :], (G, A, B, 6)).reshape(N_roots, 6).copy()
+            opp_mv_flat = np.broadcast_to(opp_mv_gb[:, None, :, :, :], (G, A, B, 6, 4)).reshape(N_roots, 6, 4).copy()
+            if A > 1:
+                own_sp_alt, own_mv_alt = belief.sample_teams(obs_live, s_rows, target="own", n_samples=A - 1, rng=self.rng)
+                own_ov_gab = np.zeros((G, A, B), dtype=np.uint8)
+                own_ov_gab[:, 1:, :] = 1
+                own_sp_gab = np.zeros((G, A, B, 6), dtype=np.uint16)
+                own_mv_gab = np.zeros((G, A, B, 6, 4), dtype=np.uint16)
+                # Share each own type A_a (a >= 1) across all B opponent types
+                own_sp_gab[:, 1:, :, :] = own_sp_alt[:, :, None, :]
+                own_mv_gab[:, 1:, :, :, :] = own_mv_alt[:, :, None, :, :]
+                root_obs = env.tree_root_belief(
+                    torch.from_numpy(root_ids),
+                    torch.from_numpy(det_games),
+                    det_seeds,
+                    torch.from_numpy(det_sides),
+                    torch.from_numpy(opp_sp_flat),
+                    torch.from_numpy(opp_mv_flat),
+                    torch.from_numpy(own_ov_gab.reshape(N_roots)),
+                    torch.from_numpy(own_sp_gab.reshape(N_roots, 6)),
+                    torch.from_numpy(own_mv_gab.reshape(N_roots, 6, 4)),
+                )
+            else:
+                root_obs = env.tree_root_belief(
+                    torch.from_numpy(root_ids),
+                    torch.from_numpy(det_games),
+                    det_seeds,
+                    torch.from_numpy(det_sides),
+                    torch.from_numpy(opp_sp_flat),
+                    torch.from_numpy(opp_mv_flat),
+                )
+        else:
+            root_obs = env.tree_root(
+                torch.from_numpy(root_ids),
+                torch.from_numpy(det_games),
+                det_seeds,
+                torch.from_numpy(det_sides),
+            )
 
-        # 2. Optional exact 1v1 Zig Nash root solver (0 GPU rollouts, zero-leak!)
+        # 2. Optional exact 1v1 Zig Nash root solver on real team A0's worlds (0 GPU rollouts, zero-leak!)
         solved_1v1_cnt = 0
         still_mask = np.ones(G, dtype=bool)
+        root_ids_gab_all = root_ids.reshape(G, A, B)
         if cfg.solve_1v1_budget > 0:
+            a0_ids = root_ids_gab_all[:, 0, :].reshape(-1)
+            a0_sides = np.repeat(s_sides.astype(np.uint8), B)
             sol_ok, _, sol_pol, _ = env.solve_1v1_nodes(
-                torch.from_numpy(root_ids),
-                torch.from_numpy(det_sides),
-                _nonzero_seeds((N_roots,), self.rng),
+                torch.from_numpy(a0_ids.copy()),
+                torch.from_numpy(a0_sides),
+                _nonzero_seeds((G * B,), self.rng),
                 node_budget=cfg.solve_1v1_budget,
             )
-            sol_ok_g = sol_ok.numpy().reshape(G, W)
-            sol_pol_g = sol_pol.numpy().reshape(G, W, 9)
+            sol_ok_g = sol_ok.numpy().reshape(G, B)
+            sol_pol_g = sol_pol.numpy().reshape(G, B, 9)
             any_sol = sol_ok_g.any(axis=1)
             if np.any(any_sol):
                 for gi in np.flatnonzero(any_sol):
@@ -1063,19 +1170,44 @@ class BatchedOakSearcher:
 
         # Filter down to games still needing neural search
         G_r = len(rem_g)
-        root_ids_gw = root_ids.reshape(G, W)[rem_g]   # [G_r, W]
+        root_ids_gab = root_ids_gab_all[rem_g]        # [G_r, A, B]
+        root_ids_gw = root_ids_gab[:, 0, :]           # [G_r, B] (for A=1 solvers)
         sides_r = s_sides[rem_g]                      # [G_r]
         s_rows_r = s_rows[rem_g]                      # [G_r]
 
-        # 3. Evaluate root priors pi1 [G_r, 9] (from live obs) and pi2 [G_r, W, 9] (from determinized foe POV)
+        # 3. Evaluate root priors pi1_A [G_r, A, 9] and pi2_B [G_r, B, 9]
         t_rows_r = torch.from_numpy(s_rows_r)
-        lg1 = self.runner.policy(obs_live["ids"][t_rows_r], obs_live["floats"][t_rows_r], obs_live["legal"][t_rows_r]).numpy()
-        leg1 = obs_live["legal"][t_rows_r].numpy().astype(bool)  # [G_r, 9]
-        pi1 = _softmax_np(lg1, leg1)                              # [G_r, 9]
+        lg1_0 = self.runner.policy(obs_live["ids"][t_rows_r], obs_live["floats"][t_rows_r], obs_live["legal"][t_rows_r]).numpy()
+        leg1_0 = obs_live["legal"][t_rows_r].numpy().astype(bool)  # [G_r, 9]
+        pi1_0 = _softmax_np(lg1_0, leg1_0)                         # [G_r, 9]
 
-        # Opponent root observations inside `root_obs`
-        foe_world_flat = root_ids_gw.reshape(-1)                  # indices into root_obs (0..N_roots-1)
-        foe_sides_flat = np.repeat(1 - sides_r, W)
+        if A > 1:
+            leg1_A = np.zeros((G_r, A, 9), dtype=bool)
+            pi1_A = np.zeros((G_r, A, 9), dtype=np.float64)
+            leg1_A[:, 0, :] = leg1_0
+            pi1_A[:, 0, :] = pi1_0
+            # Own types A1..A_{A-1} read from root_obs at world (a, 0) on searcher's own side
+            alt_world_flat = root_ids_gab[:, 1:, 0].reshape(-1)
+            alt_sides_flat = np.repeat(sides_r, A - 1)
+            alt_rows_flat = 2 * alt_world_flat + alt_sides_flat
+            alt_leg_raw = root_obs["legal"][alt_rows_flat].numpy().astype(bool)
+            alt_leg = alt_leg_raw.copy()
+            no_alt = alt_leg.sum(axis=-1) == 0
+            if np.any(no_alt):
+                alt_leg[no_alt, 0] = True
+            lg1_alt = self.runner.policy(
+                root_obs["ids"], root_obs["floats"], root_obs["legal"], rows=alt_rows_flat,
+            ).numpy()
+            pi1_alt = _softmax_np(lg1_alt, alt_leg)
+            leg1_A[:, 1:, :] = alt_leg.reshape(G_r, A - 1, 9)
+            pi1_A[:, 1:, :] = pi1_alt.reshape(G_r, A - 1, 9)
+        else:
+            leg1_A = leg1_0[:, None, :]
+            pi1_A = pi1_0[:, None, :]
+
+        # Opponent root observations inside `root_obs` (at world (0, b): identical across a=0..A-1!)
+        foe_world_flat = root_ids_gab[:, 0, :].reshape(-1)
+        foe_sides_flat = np.repeat(1 - sides_r, B)
         foe_rows_flat = 2 * foe_world_flat + foe_sides_flat
         foe_valid = root_obs["valid"][foe_rows_flat].numpy().astype(bool)
         foe_forced = root_obs["forced"][foe_rows_flat].numpy().astype(bool)
@@ -1091,14 +1223,14 @@ class BatchedOakSearcher:
         if np.any(need_foe):
             nf_idx = np.flatnonzero(need_foe)
             nf_rows = foe_rows_flat[nf_idx]
-            lg2 = self.runner.policy(root_obs["ids"][nf_rows], root_obs["floats"][nf_rows], root_obs["legal"][nf_rows]).numpy()
+            lg2 = self.runner.policy(root_obs["ids"], root_obs["floats"], root_obs["legal"], rows=nf_rows).numpy()
             pi2_flat[nf_idx] = _softmax_np(lg2, foe_leg[nf_idx])
-        leg2 = foe_leg.reshape(G_r, W, 9)
-        pi2 = pi2_flat.reshape(G_r, W, 9)
+        leg2 = foe_leg.reshape(G_r, B, 9)
+        pi2 = pi2_flat.reshape(G_r, B, 9)
 
         # 4. Dispatch to variant solver
-        if cfg.variant == "vanilla_ataraxos":
-            p_final = self._run_vanilla(env, root_ids_gw, sides_r, leg1, pi1, leg2, pi2, base_slot=N_roots)
+        if cfg.variant in ("vanilla_ataraxos", "vanilla_ataraxos_belief"):
+            p_final = self._run_vanilla(env, root_ids_gw, sides_r, leg1_0, pi1_0, leg2, pi2, base_slot=N_roots)
         elif cfg.sh_stages >= 2:
             own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy()
             q_net = (
@@ -1107,18 +1239,18 @@ class BatchedOakSearcher:
                 else None
             )
             p_final = self._run_ataraxos_sh_crn(
-                env, root_ids_gw, sides_r, leg1, pi1, leg2, pi2, own_mv_ids, q_net=q_net, base_slot=N_roots,
+                env, root_ids_gw, sides_r, leg1_0, pi1_0, leg2, pi2, own_mv_ids, q_net=q_net, base_slot=N_roots,
             )
         elif cfg.variant == "support_cfr1p":
             own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy()
-            p_final = self._run_support_cfr1p(env, root_ids_gw, sides_r, leg1, pi1, leg2, pi2, own_mv_ids, base_slot=N_roots)
+            p_final = self._run_support_cfr1p(env, root_ids_gw, sides_r, leg1_0, pi1_0, leg2, pi2, own_mv_ids, base_slot=N_roots)
         else:
-            own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy() if (cfg.support_thresh > 0.0 or cfg.tactical_seed) else None
+            own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy() if (A == 1 and (cfg.support_thresh > 0.0 or cfg.tactical_seed)) else None
             p_final = self._run_matrix_rounds(
-                env, root_ids_gw, sides_r, leg1, pi1, leg2, pi2, own_mv_ids=own_mv_ids, base_slot=N_roots,
+                env, root_ids_gab, sides_r, leg1_A, pi1_A, leg2, pi2, own_mv_ids=own_mv_ids, base_slot=N_roots,
             )
 
-        acts_r = select_root_action(p_final, leg1, self.rng, clip_k=cfg.clip_k, temp=cfg.sample_temp)
+        acts_r = select_root_action(p_final, leg1_0, self.rng, clip_k=cfg.clip_k, temp=cfg.sample_temp)
         out_act[search_pos[rem_g]] = acts_r
         return torch.from_numpy(out_act), {"searched": G_r, "solved_1v1": solved_1v1_cnt}
 
@@ -1403,14 +1535,14 @@ class BatchedOakSearcher:
         bar_p1, _, _ = kl_cfr_plus_solve(Q, w1, w2, m1, m2, supp1[:, None, :], leg2, lam=cfg.cfr_kl_lam, iters=cfg.cfr_iters)
         return bar_p1[:, 0, :]
 
-    # --- Variants 2, 3, 4, 6 & Round-2 compact 3x3 ExMMD: Multi-Round Adaptive Cell-Table Bayesian Solvers ---
+    # --- Variants 2, 3, 4, 6 & True A x B Joint Bayesian ExMMD: Multi-Round Adaptive Cell-Table Solvers ---
     def _run_matrix_rounds(
         self,
         env,
-        root_ids_gw,
+        root_ids_gab,
         sides_r,
-        leg1,
-        pi1,
+        leg1_A,
+        pi1_A,
         leg2,
         pi2,
         *,
@@ -1418,12 +1550,19 @@ class BatchedOakSearcher:
         base_slot: int,
     ) -> np.ndarray:
         cfg = self.cfg
-        G_r, W = root_ids_gw.shape
+        G_r, A, W = root_ids_gab.shape
         foe_alpha = cfg.alpha if cfg.foe_alpha < 0.0 else cfg.foe_alpha
         foe_beta = cfg.beta if cfg.foe_beta < 0.0 else cfg.foe_beta
 
         # Optional compact support pruning on own and/or foe actions (e.g., 3x3 dense ExMMD)
-        eff_leg1 = self._build_own_support(leg1, pi1, own_mv_ids) if (cfg.support_thresh > 0.0 or cfg.support_max_k < 9) else leg1
+        if cfg.support_thresh > 0.0 or cfg.support_max_k < 9:
+            l1_leg = np.zeros_like(leg1_A)
+            for a in range(A):
+                l1_leg[:, a, :] = self._build_own_support(
+                    leg1_A[:, a, :], pi1_A[:, a, :], own_mv_ids if a == 0 else None,
+                )
+        else:
+            l1_leg = leg1_A
         if cfg.foe_support_thresh > 0.0 or cfg.foe_support_max_k < 9:
             eff_leg2 = np.zeros_like(leg2)
             for g in range(G_r):
@@ -1438,68 +1577,74 @@ class BatchedOakSearcher:
                     eff_leg2[g, w, kept] = True
             leg2 = eff_leg2
 
-        # Type 1 is our real team (A=1); foe types B = 0..W-1
-        l1_leg = eff_leg1[:, None, :]  # [G_r, 1, 9]
-        m1, lam1 = combined_magnet_logp(pi1[:, None, :], l1_leg, alpha=cfg.alpha, beta=cfg.beta, magnet_kind=cfg.magnet_kind)
+        # Own types A = 0..A-1 (A0 = real team, A1..A_{A-1} = opponent-POV belief types); foe types B = 0..W-1
+        m1, lam1 = combined_magnet_logp(pi1_A, l1_leg, alpha=cfg.alpha, beta=cfg.beta, magnet_kind=cfg.magnet_kind)
         m2, lam2 = combined_magnet_logp(
             pi2, leg2, alpha=foe_alpha, beta=foe_beta, magnet_kind=cfg.magnet_kind,
             prior_temp=cfg.opp_prior_temp, uniform_mix=cfg.opp_uniform_mix,
         )
-        w1 = np.ones((1,), dtype=np.float64)
+        w1 = np.full((A,), 1.0 / float(A), dtype=np.float64)
         w2 = np.full((W,), 1.0 / float(W), dtype=np.float64)
 
-        tot = np.zeros((G_r, 1, W, 9, 9), dtype=np.float64)
-        cnt = np.zeros((G_r, 1, W, 9, 9), dtype=np.float64)
+        tot = np.zeros((G_r, A, W, 9, 9), dtype=np.float64)
+        cnt = np.zeros((G_r, A, W, 9, 9), dtype=np.float64)
         leg_cell = l1_leg[:, :, None, :, None] & leg2[:, None, :, None, :]
 
         l1_cur, l2_cur = None, None
-        p1_cur = _softmax_np(m1, l1_leg)   # [G_r, 1, 9]
+        p1_cur = _softmax_np(m1, l1_leg)   # [G_r, A, 9]
         p2_cur = _softmax_np(m2, leg2)     # [G_r, W, 9]
 
         rounds = max(1, int(cfg.rounds))
         per_round = max(8, int(cfg.budget) // rounds)
         unif1 = l1_leg.astype(np.float64) / np.maximum(l1_leg.sum(axis=-1, keepdims=True), 1.0)
         unif2 = leg2.astype(np.float64) / np.maximum(leg2.sum(axis=-1, keepdims=True), 1.0)
+        n_cells = A * W * 81
 
         for _rd in range(rounds):
-            s1 = (1.0 - cfg.floor) * p1_cur + cfg.floor * unif1  # [G_r, 1, 9]
+            s1 = (1.0 - cfg.floor) * p1_cur + cfg.floor * unif1  # [G_r, A, 9]
             s2 = (1.0 - cfg.floor) * p2_cur + cfg.floor * unif2  # [G_r, W, 9]
-            # Vectorized multinomial cell sampling across all G_r games at once
-            P_cell = w2[None, :, None, None] * s1[:, 0, None, :, None] * s2[:, :, None, :]  # [G_r, W, 9, 9]
-            P_cell = np.where(leg_cell[:, 0], P_cell, 0.0).reshape(G_r, W * 81)
+            # Vectorized multinomial cell sampling over (a, b, i, j) across all G_r games at once
+            P_cell = (
+                w1[None, :, None, None, None]
+                * w2[None, None, :, None, None]
+                * s1[:, :, None, :, None]
+                * s2[:, None, :, None, :]
+            )  # [G_r, A, W, 9, 9]
+            P_cell = np.where(leg_cell, P_cell, 0.0).reshape(G_r, n_cells)
             P_cell = P_cell / np.maximum(P_cell.sum(axis=-1, keepdims=True), 1e-30)
             cdf = np.cumsum(P_cell, axis=-1)
             cdf[:, -1] = 1.0
             u = self.rng.random((G_r, per_round))
-            # Binary search per game
             flat_idx = np.empty((G_r, per_round), dtype=np.int64)
             for g in range(G_r):
-                flat_idx[g] = np.searchsorted(cdf[g], u[g]).clip(0, W * 81 - 1)
+                flat_idx[g] = np.searchsorted(cdf[g], u[g]).clip(0, n_cells - 1)
 
-            w_idx = flat_idx // 81
-            rem81 = flat_idx % 81
+            a_idx = flat_idx // (W * 81)
+            rem_a = flat_idx % (W * 81)
+            w_idx = rem_a // 81
+            rem81 = rem_a % 81
             i_idx = rem81 // 9
             j_idx = rem81 % 9
             g_grid = np.broadcast_to(np.arange(G_r)[:, None], (G_r, per_round))
 
-            r_parents = root_ids_gw[g_grid, w_idx].reshape(-1)
+            r_parents = root_ids_gab[g_grid, a_idx, w_idx].reshape(-1)
             r_sides = np.broadcast_to(sides_r[:, None], (G_r, per_round)).reshape(-1)
             vals = self._rollout_from_cells(
                 env, r_parents, r_sides, i_idx.reshape(-1).astype(np.uint8), j_idx.reshape(-1).astype(np.uint8),
                 depth=cfg.depth, base_slot=base_slot, opp_rollout_temp=cfg.opp_rollout_temp,
             )
-            np.add.at(tot, (g_grid.reshape(-1), 0, w_idx.reshape(-1), i_idx.reshape(-1), j_idx.reshape(-1)), vals)
-            np.add.at(cnt, (g_grid.reshape(-1), 0, w_idx.reshape(-1), i_idx.reshape(-1), j_idx.reshape(-1)), 1.0)
+            np.add.at(tot, (g_grid.reshape(-1), a_idx.reshape(-1), w_idx.reshape(-1), i_idx.reshape(-1), j_idx.reshape(-1)), vals)
+            np.add.at(cnt, (g_grid.reshape(-1), a_idx.reshape(-1), w_idx.reshape(-1), i_idx.reshape(-1), j_idx.reshape(-1)), 1.0)
 
             Q = cell_means(tot, cnt, leg_cell, shrink=cfg.shrink)
 
             if cfg.variant == "oak_rd_matrix":
-                init_l1 = _norm_logp_np(np.log(np.maximum(pi1[:, None, :], 1e-30)), l1_leg)
+                init_l1 = _norm_logp_np(np.log(np.maximum(pi1_A, 1e-30)), l1_leg)
                 init_l2 = _norm_logp_np(np.log(np.maximum(pi2, 1e-30)), leg2)
                 p1_cur, p2_cur, _ = rd_matrix_solve(Q, w1, w2, init_l1, init_l2, l1_leg, leg2, iters=cfg.rd_iters, lr=cfg.rd_lr)
             elif cfg.behavioral_mix:
                 # Replicate Q across 3 behavioral foe types (50% net, 25% flat T=1.8, 25% sharp T=0.4) at zero rollout cost!
-                Q_beh = np.concatenate([Q, Q, Q], axis=2)                      # [G_r, 1, 3W, 9, 9]
+                Q_beh = np.concatenate([Q, Q, Q], axis=2)                      # [G_r, A, 3W, 9, 9]
                 leg2_beh = np.concatenate([leg2, leg2, leg2], axis=1)          # [G_r, 3W, 9]
                 m2_eq, _ = combined_magnet_logp(pi2, leg2, alpha=foe_alpha, beta=foe_beta, magnet_kind=cfg.magnet_kind, prior_temp=1.0)
                 m2_fl, _ = combined_magnet_logp(pi2, leg2, alpha=foe_alpha, beta=foe_beta, magnet_kind=cfg.magnet_kind, prior_temp=1.8, uniform_mix=0.05)
@@ -1526,6 +1671,6 @@ class BatchedOakSearcher:
         if cfg.safe_exploit_eps > 0.0:
             Q_fin = cell_means(tot, cnt, leg_cell, shrink=cfg.shrink)
             return safe_exploit_solve(
-                Q_fin[:, 0], w2, p1_cur[:, 0], p2_cur, eff_leg1, leg2, eps=cfg.safe_exploit_eps,
+                Q_fin[:, 0], w2, p1_cur[:, 0], p2_cur, l1_leg[:, 0], leg2, eps=cfg.safe_exploit_eps,
             )
         return p1_cur[:, 0, :]

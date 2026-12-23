@@ -35,6 +35,7 @@ if str(HERE) not in sys.path:
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+import belief_sampler as bmod  # noqa: E402
 import evaluate as evalmod  # noqa: E402
 import oak_search as osrch  # noqa: E402
 import pkrl  # noqa: E402
@@ -59,6 +60,7 @@ def run_paired_match(
     plain_temp: float = 0.0,
     opp_temp: float = 0.0,
     log_every: int = 40,
+    belief_model: bmod.TrajectoryBeliefModel | None = None,
 ) -> dict:
     """Run `games` paired games (even = cand P1, odd = cand P2; same teams swapped per pair)."""
     if games % 2 != 0:
@@ -68,6 +70,13 @@ def run_paired_match(
     opp_needs_events = (not opp_stateless) and (not isinstance(opp_player, evalmod.PolicyValuePlayer))
 
     searcher = osrch.BatchedOakSearcher(runner, scfg, seed=seed + 77) if scfg is not None else None
+    belief_tracker = (
+        bmod.BatchedBeliefTracker(
+            games, device, tables_dir=tables, track_own=(scfg.own_types > 1), model=belief_model,
+        )
+        if (scfg is not None and scfg.use_belief)
+        else None
+    )
     runner.eval_calls = 0
     runner.eval_rows = 0
 
@@ -109,11 +118,13 @@ def run_paired_match(
             if c_act.numel() > 0:
                 decisions += int(c_act.numel())
                 ts = time.perf_counter()
+                if belief_tracker is not None:
+                    belief_tracker.update_from_obs(obs, c_act)
                 if searcher is not None:
                     if opp_needs_events:
                         env.set_skip_events(True)
                     try:
-                        c_picks, sinfo = searcher.search(env, obs, c_act)
+                        c_picks, sinfo = searcher.search(env, obs, c_act, belief=belief_tracker)
                     finally:
                         if opp_needs_events:
                             env.set_skip_events(False)
@@ -217,9 +228,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--opponent", default="sp:selfplay/models/soup_second_half.pt", help="Opponent spec (sp:PATH or pv:PATH)")
     ap.add_argument(
         "--variants",
-        default="round2",
-        help=f"Variant suite ('round2', 'round1', 'all') or comma-separated names from {','.join(osrch.ALL_VARIANTS)}",
+        default="belief",
+        help=f"Variant suite ('belief', 'round2', 'round1', 'all') or comma-separated names from {','.join(osrch.ALL_VARIANTS)}",
     )
+    ap.add_argument("--belief", action="store_true", help="Force causal belief-model determinization on all selected variants")
     ap.add_argument("--games", type=int, default=400, help="Paired games per variant (must be even; 400 -> SE ~2.2%%)")
     ap.add_argument("--worlds", type=int, default=0, help="Override determinized worlds W (0 = use variant preset)")
     ap.add_argument("--budget", type=int, default=0, help="Override total rollouts per root B (0 = use variant preset)")
@@ -264,6 +276,8 @@ def main(argv: list[str] | None = None) -> None:
     v_arg = args.variants.strip()
     if v_arg == "all":
         variant_names = list(osrch.ALL_VARIANTS)
+    elif v_arg == "belief":
+        variant_names = list(osrch.BELIEF_VARIANTS)
     elif v_arg == "round1":
         variant_names = list(osrch.ROUND1_VARIANTS)
     elif v_arg == "round2":
@@ -273,6 +287,13 @@ def main(argv: list[str] | None = None) -> None:
     for v in variant_names:
         if v not in osrch.ALL_VARIANTS:
             raise ValueError(f"Unknown variant {v!r}; valid: {osrch.ALL_VARIANTS}")
+
+    # Load belief GRU once on device if any selected variant uses belief determinization
+    belief_model = None
+    need_belief = bool(args.belief) or any(osrch.make_variant_config(v).use_belief for v in variant_names)
+    if need_belief:
+        print(f"Loading causal belief GRU: {bmod.DEFAULT_BELIEF_DIR} on {device}...", flush=True)
+        belief_model = bmod.TrajectoryBeliefModel().to(device)
 
     w_lbl = str(args.worlds) if args.worlds > 0 else "preset"
     b_lbl = str(args.budget) if args.budget > 0 else "preset"
@@ -316,15 +337,18 @@ def main(argv: list[str] | None = None) -> None:
     for vname in variant_names:
         scfg = osrch.make_variant_config(vname, worlds=args.worlds, budget=args.budget, depth=args.depth)
         scfg.eval_batch = args.eval_batch
+        if args.belief:
+            scfg.use_belief = True
         if args.clip_k is not None:
             scfg.clip_k = args.clip_k
         if args.sample_temp is not None:
             scfg.sample_temp = args.sample_temp
-        print(f"\nRunning {vname} ({scfg.worlds}w, B={scfg.budget}, R={scfg.rounds}, D={scfg.depth})...", flush=True)
+        bel_tag = f" belief(A={scfg.own_types}xB={scfg.worlds})" if scfg.use_belief else f" {scfg.worlds}w"
+        print(f"\nRunning {vname} ({bel_tag.strip()}, B={scfg.budget}, R={scfg.rounds}, D={scfg.depth})...", flush=True)
         res = run_paired_match(
             runner, scfg, opp_player, args.tables, teams, shares, device,
             games=args.games, seed=args.seed, threads=threads, max_turns=args.max_turns,
-            opp_temp=args.opp_temp, log_every=args.log_every,
+            opp_temp=args.opp_temp, log_every=args.log_every, belief_model=belief_model,
         )
         _record(vname, res, asdict(scfg))
 
