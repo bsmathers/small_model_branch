@@ -893,7 +893,9 @@ class StatelessNetRunner:
 # --------------------------------------------------------------------------- #
 
 class BatchedOakSearcher:
-    """Runs any of the 6 `OakSearchConfig` variants across `G` concurrent games in lockstep."""
+    """Runs any of the `OakSearchConfig` variants across `G` concurrent games in lockstep."""
+
+    MAX_ROLLOUT_CHUNK = 32768
 
     def __init__(self, runner: StatelessNetRunner, cfg: OakSearchConfig, *, seed: int = 12345):
         self.runner = runner
@@ -934,12 +936,40 @@ class BatchedOakSearcher:
         step_seeds: np.ndarray | None = None,
         opp_temps_per_rollout: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Roll out `M` root cells `(parent_node, a_me, a_opp)` for `depth` turns, returning leaf values [M] in [-1, 1]."""
-        M = int(len(root_ids))
-        if M == 0:
-            return np.zeros((0,), dtype=np.float64)
+        """Roll out `M` root cells `(parent_node, a_me, a_opp)` for `depth` turns, returning leaf values [M] in [-1, 1].
 
-        self._ensure_tree(env, base_slot + 2 * M)
+        Chunks large batches at `MAX_ROLLOUT_CHUNK` (32768) so tree RAM stays <= ~1.5 GiB and NEVER calls
+        `env.tree_reserve` after root nodes have been populated.
+        """
+        M_total = int(len(root_ids))
+        if M_total == 0:
+            return np.zeros((0,), dtype=np.float64)
+        chunk = self.MAX_ROLLOUT_CHUNK
+        if M_total > chunk:
+            out = np.empty((M_total,), dtype=np.float64)
+            for s in range(0, M_total, chunk):
+                e = min(M_total, s + chunk)
+                out[s:e] = self._rollout_from_cells(
+                    env,
+                    root_ids[s:e],
+                    sides[s:e],
+                    a_me[s:e],
+                    a_opp[s:e],
+                    depth=depth,
+                    base_slot=base_slot,
+                    dual_pov_leaf=dual_pov_leaf,
+                    opp_rollout_temp=opp_rollout_temp,
+                    step_seeds=None if step_seeds is None else step_seeds[s:e],
+                    opp_temps_per_rollout=None if opp_temps_per_rollout is None else opp_temps_per_rollout[s:e],
+                )
+            return out
+
+        M = M_total
+        if base_slot + 2 * M > self._reserved_cap:
+            raise RuntimeError(
+                f"tree buffer too small ({self._reserved_cap} < {base_slot + 2 * M}); "
+                "must pre-reserve BEFORE tree_root/tree_root_belief"
+            )
         buf_a = np.arange(base_slot, base_slot + M, dtype=np.int32)
         buf_b = np.arange(base_slot + M, base_slot + 2 * M, dtype=np.int32)
 
@@ -1086,7 +1116,15 @@ class BatchedOakSearcher:
             raise ValueError("own_types > 1 requires use_belief=True and a BatchedBeliefTracker(track_own=True)")
         W_tot = A * B
         N_roots = G * W_tot
-        self._ensure_tree(env, N_roots + 64)
+        # Pre-reserve enough tree slots for ALL roots + 2x chunked rollout ping-pong buffers BEFORE
+        # calling tree_root / tree_root_belief (calling tree_reserve afterward frees and wipes root nodes!).
+        if cfg.variant == "support_cfr1p":
+            est_M = G * B * 81 * max(1, int(cfg.crn_rolls))
+        elif cfg.variant in ("vanilla_ataraxos", "vanilla_ataraxos_belief") or cfg.sh_stages >= 2:
+            est_M = G * (max(12, int(cfg.budget)) + 9)
+        else:
+            est_M = G * (max(8, int(cfg.budget) // max(1, int(cfg.rounds))) + 8)
+        self._ensure_tree(env, N_roots + 2 * min(est_M, self.MAX_ROLLOUT_CHUNK) + 128)
 
         # 1. Create A x B determinized worlds per searching game strictly from searcher's POV
         root_ids = np.arange(N_roots, dtype=np.int32)
