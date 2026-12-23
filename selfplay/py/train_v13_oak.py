@@ -2320,6 +2320,20 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 opt_steps += 1
 
             update_ema(ema, model, args.ema)
+            # Loxias-style post-update end-of-iter KL probe: KL(pi_new || pi_old) on a 4096-row slice
+            kl_iter = 0.0
+            if n_kept > 0 and opt_steps > 0:
+                with torch.no_grad():
+                    sl_k = perm[:min(4096, n_kept)]
+                    model.eval()
+                    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                        fl_k = f_fl[sl_k].bfloat16() if amp else f_fl[sl_k].float()
+                        lg_k, _ = model(f_ids[sl_k], fl_k, f_leg[sl_k], policy_only=True)
+                    leg_k = f_leg[sl_k] > 0
+                    lp_new = torch.log_softmax(lg_k.float().masked_fill(~leg_k, NEG_LOGIT), dim=-1)
+                    p_new = torch.where(leg_k, lp_new.exp(), torch.zeros_like(lp_new))
+                    kl_rows = torch.where(leg_k, p_new * (lp_new - f_slp[sl_k].float()), torch.zeros_like(lp_new)).sum(dim=-1)
+                    kl_iter = float(kl_rows.mean().item())
             seen += n_dec
             t2 = time.perf_counter()
             t2_w = time.time()
@@ -2363,11 +2377,13 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
 
             avg = {k: v / max(opt_steps, 1) for k, v in sums.items()}
 
-            # Standard rsl_rl / rl_games KL-adaptive LR update (post-warmup, outside WSD cooldown)
+            # Loxias-style KL-adaptive LR update: kl_ctrl = max(kl_iter, 0.5 * kl_step) (post-warmup, outside cooldown)
+            kl_step = avg.get("kl_data", 0.0)
+            kl_ctrl = max(kl_iter, 0.5 * kl_step)
             if args.lr_schedule == "adaptive" and not in_cd and it > args.lr_warmup_iters and opt_steps > 0:
                 adaptive_lr = update_adaptive_lr(
                     adaptive_lr,
-                    avg.get("kl_data", 0.0),
+                    kl_ctrl,
                     desired_kl=args.desired_kl,
                     factor=args.kl_lr_factor,
                     high_mult=args.kl_high_mult,
@@ -2385,7 +2401,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 f"vce {avg.get('val', 0):.4f} qce {avg.get('q', 0):.4f}(r={q_cor:+.2f},sp={q_sp_mean:.3f}) "
                 f"pp {avg.get('pp', 0):.4f} bel {avg.get('bel', 0):.4f} | "
                 f"H {avg.get('H', 0):.3f} Hn {avg.get('Hn', 0):.3f} p99 {100*avg.get('p99', 0):.1f}% "
-                f"clip {avg.get('clip', 0):.3f} KL {avg.get('kl_data', 0):.4f} mag {magnet:.4f} gn {grad_norm_sum/max(opt_steps,1):.2f} | "
+                f"clip {avg.get('clip', 0):.3f} KL {kl_step:.4f}/{kl_iter:.4f} mag {magnet:.4f} gn {grad_norm_sum/max(opt_steps,1):.2f} | "
                 f"lr {lr:.2e} steps {opt_steps} | act {t1-t0:.1f}s tr {t2-t1:.1f}s mem {mem_gb:.1f}GiB"
                 f"{gpu_str}{g_str}{eg_str}{pool_str}{exp3_str}",
             )

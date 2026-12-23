@@ -92,22 +92,24 @@ ovo_per_step = 32
 minibatch = 12288
 microbatch = 4096
 optimizer = "adamw"
-weight_decay = 0.0
+weight_decay = 1.0e-4
 muon_lr_ratio = 0.5
 max_grad_norm = 0.267
 
-# Exact oak power-decay curve starting from 0 decisions:
-#   step = seen / 5e6
-#   lr = clamp(0.003 / (step + 1)^0.6, 5e-6, 3e-4)
-#   magnet = clamp(0.05 / (step + 1)^0.3, 0.005, 0.10)
-lr_schedule = "oak"
+# Loxias-style KL-adaptive LR schedule: kl_ctrl = max(kl_iter, 0.5 * kl_step), target=0.005, x/÷ 1.5
+lr_schedule = "adaptive"
+lr_init = 8.0e-5
+lr_ceil = 2.0e-4
+lr_floor = 1.0e-5
+lr_warmup_iters = 20
+desired_kl = 0.005
+kl_lr_factor = 1.5
+kl_high_mult = 2.0
+kl_low_mult = 0.5
 start_step = 0.0
 schedule_decisions = 5000000.0
 lr_coef = 0.003
 lr_decay = 0.6
-lr_ceil = 3.0e-4
-lr_floor = 5.0e-6
-lr_warmup_iters = 25
 
 magnet_kind = "attack_switch"
 magnet_coef = 0.05

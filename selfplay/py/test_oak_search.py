@@ -207,7 +207,7 @@ def test_9_belief_sampler_and_3x3_zero_leak():
     import pkrl
     import belief_sampler as bmod
 
-    assert len(osrch.BELIEF_VARIANTS) == 5
+    assert len(osrch.BELIEF_VARIANTS) == 7
     c3 = osrch.make_variant_config("oak_exmmd_3x3")
     assert c3.use_belief and c3.own_types == 3 and c3.worlds == 3 and c3.budget == 1024
     cv = osrch.make_variant_config("vanilla_ataraxos_belief")

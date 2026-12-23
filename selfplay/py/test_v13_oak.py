@@ -625,7 +625,7 @@ def test_7_extra_obs_v2_shrink_perturb_and_eg1v1():
     a2 = parse_args_with_config(["/tmp/v13_v2_test", "--config", v2_cfg, "--mode", "rl"])
     assert a2.extra_obs_v2 is True and a2.no_pair_bias is False and a2.complete_games is True
     assert a2.start_step == 0.0 and a2.shrink_alpha == 0.80 and a2.perturb_beta == 0.20
-    assert a2.eg_rescore == 10000 and a2.ovo_per_step == 32 and a2.lr_warmup_iters == 25
+    assert a2.eg_rescore == 10000 and a2.ovo_per_step == 32 and a2.lr_schedule == "adaptive" and a2.desired_kl == 0.005
     lr0, mag0, st0, _ = lr_and_magnet_v13(0, 1, start_step=0.0, lr_warmup_iters=0)
     assert abs(lr0 - 3e-4) < 1e-9 and abs(mag0 - 0.05) < 1e-9 and st0 == 0.0
     print(f"[PASS] test_7 extra_obs_v2 S_4xS_5xS_6 + exact expansion({err_exp:.2e}) + shrink&perturb + eg1v1 + v13_oak_v2.toml")

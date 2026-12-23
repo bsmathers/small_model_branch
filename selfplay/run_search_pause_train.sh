@@ -14,7 +14,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-TRAIN_CFG="selfplay/configs/v13_oak_v2.toml"
+TRAIN_CFG="selfplay/configs/v13_oak_v3_adaptive.toml"
 SEARCH_CKPT="/root/work/v13_pure_oak/rl/swa.pt"
 OPPONENT="sp:selfplay/models/soup_second_half.pt"
 OUT_LOG="/root/work/v13_pure_oak/search_oos_vs_base.log"

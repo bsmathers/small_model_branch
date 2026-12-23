@@ -26,7 +26,7 @@ export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 PYTHON="$(command -v python || command -v python3 || true)"
 [ -n "$PYTHON" ] || { echo "ERROR: no python or python3 found"; exit 1; }
 
-DEFAULT_CFG="selfplay/configs/v13_oak.toml"
+DEFAULT_CFG="selfplay/configs/v13_oak_v3_adaptive.toml"
 
 # --------------------------------------------------------------------------- #
 # 1. Parse Subcommand + Config Path (strictly positional, zero env-var magic)

@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Standalone full-GPU OOS Search Benchmark for all 7 belief-backed search variants vs base.
+# DOES NOT start, stop, or touch any training process.
+#
+# Usage:
+#   bash selfplay/run_search_bench.sh [EXTRA eval_oak_search.py ARGS...]
+#
+# Examples:
+#   bash selfplay/run_search_bench.sh
+#   bash selfplay/run_search_bench.sh --games 200
+#   bash selfplay/run_search_bench.sh --variants vanilla_ataraxos_belief,oak_exmmd_3x3 --games 400
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT"
+
+SEARCH_CKPT="${SEARCH_CKPT:-/root/work/v13_pure_oak/rl/swa.pt}"
+OPPONENT="${OPPONENT:-sp:selfplay/models/soup_second_half.pt}"
+OUT_LOG="/root/work/v13_pure_oak/search_oos_vs_base.log"
+OUT_JSONL="/root/work/v13_pure_oak/search_oos_vs_base.jsonl"
+
+PYTHON="$(command -v python || command -v python3 || true)"
+[ -n "$PYTHON" ] || { echo "ERROR: no python or python3 found"; exit 1; }
+[ -f "$SEARCH_CKPT" ] || { echo "ERROR: search checkpoint not found: $SEARCH_CKPT"; exit 1; }
+
+unset PYTORCH_ALLOC_CONF
+export PYTHONUNBUFFERED=1
+export PYTHONPATH="$REPO_ROOT:${PYTHONPATH:-}"
+export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+export TORCHINDUCTOR_CACHE_DIR="/root/work/inductor_cache"
+export TRITON_CACHE_DIR="/root/work/triton_cache"
+mkdir -p "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR" "$(dirname "$OUT_LOG")"
+
+say() { echo "$(date '+%F %T') [search-bench] $*"; }
+
+# Ensure libpkrl.so is built and up-to-date (auto-rebuilds if env.zig is newer or missing)
+LIB_SO="selfplay/zig/zig-out/lib/libpkrl.so"
+if [ ! -f "$LIB_SO" ] || [ "selfplay/zig/src/env.zig" -nt "$LIB_SO" ]; then
+  ZIG_BIN="${ZIG:-/root/work/deps/zig-x86_64-linux-0.16.0/zig}"
+  if [ ! -x "$ZIG_BIN" ]; then
+    ZIG_BIN="$(command -v zig || true)"
+  fi
+  if [ -x "$ZIG_BIN" ]; then
+    say "Building libpkrl.so using $ZIG_BIN..."
+    (cd selfplay/zig && "$ZIG_BIN" build -Doptimize=ReleaseFast)
+  else
+    say "Bootstrapping Zig + libpkrl.so via selfplay/launch.py..."
+    "$PYTHON" selfplay/launch.py --work /root/work/deps --build-only
+  fi
+fi
+
+nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null || true
+
+say "Running all 7 belief-backed search variants (+ plain_T0/T1) -> log: $OUT_LOG | jsonl: $OUT_JSONL"
+"$PYTHON" selfplay/py/eval_oak_search.py \
+  --ckpt "$SEARCH_CKPT" \
+  --opponent "$OPPONENT" \
+  --variants belief \
+  --games 400 \
+  --eval-batch 4096 \
+  --out-jsonl "$OUT_JSONL" \
+  "$@" 2>&1 | tee -a "$OUT_LOG"
+
+say "Search benchmark complete! (Training was NOT started.)"

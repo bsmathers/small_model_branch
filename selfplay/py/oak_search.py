@@ -274,6 +274,27 @@ def make_variant_config(
             clip_k=1.0, sample_temp=1.0,
             use_belief=True, own_types=1,
         )
+    if name == "ataraxos_d6_sh_belief":
+        return OakSearchConfig(
+            variant="ataraxos_d6_sh_belief",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(6),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            clip_k=1.0, sample_temp=1.0,
+            use_belief=True, own_types=1,
+        )
+    if name == "ataraxos_q_dual_belief":
+        return OakSearchConfig(
+            variant="ataraxos_q_dual_belief",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            dual_pov_leaf=True, q_shrink_kappa=6.0,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            clip_k=1.0, sample_temp=1.0,
+            use_belief=True, own_types=1,
+        )
     if name == "oak_exmmd_3x3_b256":
         return OakSearchConfig(
             variant="oak_exmmd_3x3_b256",
@@ -320,6 +341,8 @@ BELIEF_VARIANTS: tuple[str, ...] = (
     "vanilla_ataraxos_belief",
     "ataraxos_sh_crn_belief",
     "ataraxos_spreek_belief",
+    "ataraxos_d6_sh_belief",
+    "ataraxos_q_dual_belief",
     "oak_exmmd_3x3_b256",
     "oak_exmmd_3x3",
 )
