@@ -26,6 +26,9 @@ import evaluate as evalmod  # noqa: E402
 from model import FLOAT_SPLITS, ID_SPLITS  # noqa: E402
 from oak_rby5_model import OakRby5Config, OakRby5Model, magnet_safe_logp, param_breakdown  # noqa: E402
 from train_v13_oak import (  # noqa: E402
+    CompleteGameBuffer,
+    complete_game_returns_and_advantages,
+    complete_game_sarsa_targets,
     compute_gae_and_returns,
     compute_pp_targets,
     compute_sarsa_targets,
@@ -375,10 +378,156 @@ def test_5_toml_config_loading_and_validation():
     print("[PASS] test_5 TOML config loading, CLI overrides, and strict typo rejection")
 
 
+def test_6_exact_oak_complete_games():
+    import numpy as np
+
+    # 6a. Bit-for-bit equivalence vs oak/src/oak/rl/buffer.py & oak/src/oak/nn/rby5.py (if sibling oak/ repo present)
+    g = torch.Generator().manual_seed(2026)
+    lengths = torch.tensor([1, 5, 12, 3, 27, 8, 2, 19], dtype=torch.long)
+    starts = torch.cumsum(lengths, dim=0) - lengths
+    N = int(lengths.sum().item())
+    rewards = torch.tensor([1, -1, 0, 1, -1, 0, 1, -1], dtype=torch.int8)
+    truncated = torch.tensor([False, False, True, False, False, False, False, True], dtype=torch.bool)
+
+    val_logits_oak = torch.randn(N, 3, generator=g)  # oak order: (loss, draw, win)
+    probs_oak = torch.softmax(val_logits_oak, dim=-1)
+    # Our order is (win, loss, draw) -> permute [2, 0, 1]
+    probs_ours = probs_oak[:, [2, 0, 1]].contiguous()
+    q_exp = torch.rand(N, generator=g)
+    q_pick = torch.rand(N, generator=g)
+
+    ret_ours, adv_ours = complete_game_returns_and_advantages(
+        probs_ours, starts, lengths, rewards, truncated, td_lambda=0.6, gae_lambda=0.5,
+    )
+    qt_ours, qa_ours = complete_game_sarsa_targets(q_exp, q_pick, starts, lengths, rewards, truncated)
+
+    oak_buf_py = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "oak", "src", "oak", "rl", "buffer.py"))
+    oak_rby5_py = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "oak", "src", "oak", "nn", "rby5.py"))
+    if os.path.isfile(oak_buf_py) and os.path.isfile(oak_rby5_py):
+        import importlib.util
+
+        def _load_py(name: str, path: str):
+            spec = importlib.util.spec_from_file_location(name, path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+        obuf = _load_py("_oak_buffer_ref", oak_buf_py)
+        orby = _load_py("_oak_rby5_ref", oak_rby5_py)
+        OakData, oak_ret_adv = obuf.Data, obuf.returns_and_advantages
+        oak_sarsa_scalar = orby.sarsa_targets_scalar
+
+        dummy = np.zeros(1)
+        odata = OakData(
+            tokens=dummy, offsets=dummy, request=dummy, choices=dummy, n=dummy,
+            pick=dummy, logp=dummy, value=val_logits_oak.numpy(),
+            start=starts.numpy(), length=lengths.numpy(),
+            reward=rewards.numpy().astype(np.int64),
+            player=np.zeros(len(lengths), dtype=np.int64),
+            truncated=truncated.numpy(),
+        )
+        ret_oak, adv_oak = oak_ret_adv(odata, td_lambda=0.6, gae_lambda=0.5)
+        ret_oak_ours = ret_oak[:, [2, 0, 1]]
+        qt_oak, qa_oak = oak_sarsa_scalar(q_exp, q_pick, starts, lengths, rewards, truncated)
+
+        err_ret = (ret_ours - ret_oak_ours).abs().max().item()
+        err_adv = (adv_ours - adv_oak).abs().max().item()
+        err_qt = (qt_ours - qt_oak).abs().max().item()
+        err_qa = (qa_ours - qa_oak).abs().max().item()
+        assert max(err_ret, err_adv, err_qt, err_qa) < 1e-6, (err_ret, err_adv, err_qt, err_qa)
+        oak_msg = f"exact oak diff: ret={err_ret:.2e} adv={err_adv:.2e} qt={err_qt:.2e} qa={err_qa:.2e}"
+    else:
+        oak_msg = "oak repo not present (skipped cross-repo check)"
+
+    # Manual sanity check on 1-step win (traj 0) and truncated traj 2
+    assert abs(ret_ours[0, 0].item() - 1.0) < 1e-6 and abs(qt_ours[0].item() - 1.0) < 1e-6
+    t2_end = int(starts[2].item() + lengths[2].item() - 1)
+    assert abs(adv_ours[t2_end].item()) < 1e-6, f"truncated last adv must be 0, got {adv_ours[t2_end].item()}"
+    assert abs(qt_ours[t2_end].item() - q_exp[t2_end].item()) < 1e-6
+
+    # 6b. CompleteGameBuffer: staggered finishes, forced skips, open-game carry-over, at_cap="drop" zero leak
+    buf = CompleteGameBuffer(n_games=3, at_cap="drop", max_turns=10)
+    def _step_buf(turn_id: int, keep_rows: list[bool]):
+        m = torch.tensor(keep_rows, dtype=torch.bool)
+        k = int(m.sum().item())
+        ids_t = torch.full((k, IDS_DIM), turn_id, dtype=torch.int16)
+        fl_t = torch.zeros((k, FLOATS_DIM), dtype=torch.float16)
+        leg_t = torch.ones((k, 9), dtype=torch.uint8)
+        act_t = torch.zeros((k,), dtype=torch.int16)
+        slp_t = torch.zeros((k, 9), dtype=torch.float32)
+        pr_t = torch.full((k, 3), 1.0 / 3.0, dtype=torch.float16)
+        z = torch.full((k,), 0.5, dtype=torch.float32)
+        buf.add_step(0, 3, m, ids_t, fl_t, leg_t, act_t, slp_t, pr_t, z, z, z)
+
+    # Turn 1: all 3 games have decisions (g0 P2 forced -> False)
+    _step_buf(1, [True, False, True, True, True, True])
+    # Turn 2: all 3 games have decisions; game 0 wins (+1), game 1 hits cap (dropped!)
+    _step_buf(2, [True, True, True, True, True, True])
+    buf.end_games(0, torch.tensor([True, True, False]), torch.tensor([1, 0, 0], dtype=torch.int8), torch.tensor([2, 9, 2], dtype=torch.int16))
+    assert buf.n_done == 1, f"expected 1 kept done game (game 1 dropped), got {buf.n_done}"
+    d1 = buf.take()
+    # Game 0: P1 had turns [1, 2], P2 had turn [2]
+    assert d1["length"].tolist() == [2, 1], d1["length"].tolist()
+    assert d1["reward"].tolist() == [1, -1], d1["reward"].tolist()
+    assert d1["ids"][:, 0].tolist() == [1, 2, 2], d1["ids"][:, 0].tolist()
+    # Open chunk MUST hold ONLY game 2 (4 rows: 2 turns x 2 players), NOT dropped game 1!
+    assert len(buf.chunks) == 1 and buf.chunks[0]["ids"].shape[0] == 4, [c["ids"].shape for c in buf.chunks]
+
+    # Turn 3: game 2 finishes with P2 win (-1); check carried-over turns [1, 2, 3] in exact order
+    _step_buf(3, [False, False, False, False, True, True])
+    buf.end_games(0, torch.tensor([False, False, True]), torch.tensor([0, 0, -1], dtype=torch.int8), torch.tensor([1, 1, 3], dtype=torch.int16))
+    d2 = buf.take()
+    assert d2["length"].tolist() == [3, 3], d2["length"].tolist()
+    assert d2["reward"].tolist() == [-1, 1], d2["reward"].tolist()
+    assert d2["ids"][:, 0].tolist() == [1, 2, 3, 1, 2, 3], d2["ids"][:, 0].tolist()
+    assert len(buf.chunks) == 0
+
+    # 6c. Pure-oak TOML parsing + pure-oak RL forward/backward with pp_usage_tgt=None
+    pure_cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "v13_pure_oak.toml"))
+    assert os.path.isfile(pure_cfg), f"missing config: {pure_cfg}"
+    a_rl = parse_args_with_config(["/tmp/v13_pure_rl", "--config", pure_cfg, "--mode", "rl"])
+    assert a_rl.complete_games is True and a_rl.games_per_iter == 4096 and a_rl.at_cap == "draw"
+    assert a_rl.no_pair_bias is True and a_rl.no_pp_aux is True and a_rl.no_belief_head is True and a_rl.no_q_head is False
+    assert a_rl.adv_filt_mode == "abs" and a_rl.adv_filt_rate == 0.50 and a_rl.adv_filt_thresh == 0.01
+    assert a_rl.adv_target_rms == 0.0 and a_rl.adv_winsor == 0.0 and a_rl.gamma == 1.0
+    assert a_rl.pool_frac == 0.0 and a_rl.optimizer == "adamw" and a_rl.weight_decay == 0.0 and a_rl.max_grad_norm == 0.267
+    assert a_rl.start_step == 2000.0 and a_rl.pp_w == 0.0 and a_rl.bel_w == 0.0
+    a_ds = parse_args_with_config(["/tmp/v13_pure_ds", "--config", pure_cfg, "--mode", "distill"])
+    assert a_ds.teacher == "selfplay/models/soup_second_half.pt" and a_ds.target_temp == 1.0 and a_ds.iterations == 80
+
+    cfg_pure = OakRby5Config(d=64, layers=2, heads=4, ff=128, emb=16, pair_bias=False, q_head=True, pp_aux=False, belief_head=False)
+    m_pure = OakRby5Model(cfg_pure)
+    B = 8
+    f_ids, f_fl, f_leg = _make_realistic_obs(B, seed=77)
+    f_act = torch.zeros(B, dtype=torch.long)
+    f_slp = magnet_safe_logp(f_leg > 0, "attack_switch")
+    f_adv = torch.randn(B) * 0.25
+    f_tv = torch.softmax(torch.randn(B, 3), dim=-1)
+    f_qt = torch.rand(B)
+    f_w = torch.ones(B)
+    loss_p, _ = flat_rl_step_v13(
+        m_pure, f_ids, f_fl, f_leg, f_act, f_slp, f_adv, f_tv, f_qt, f_w,
+        None, None, None, None, None,
+        amp=False, clip=0.2, policy_coef=1.0, vf_coef=1.0, kl_coef=0.10,
+        magnet_t=torch.tensor(0.005), q_coef=1.0, pp_w=0.0, bel_w=0.0,
+    )
+    assert torch.isfinite(loss_p)
+    loss_p.backward()
+    gs_p = measure_trunk_grad_split(
+        m_pure, f_ids, f_fl, f_leg, f_act, f_slp, f_adv, f_tv, f_qt,
+        None, None, None, None, None,
+        amp=False, clip=0.2, kl_coef=0.10, magnet_t=torch.tensor(0.005), q_coef=1.0, pp_w=0.0, bel_w=0.0,
+    )
+    assert gs_p["p"] > 0.0 and gs_p["v"] > 0.0 and gs_p["q"] > 0.0 and gs_p["pp"] == 0.0 and gs_p["bel"] == 0.0, gs_p
+    print(f"[PASS] test_6 complete_games + {oak_msg} + buffer compaction + pure oak TOML & step")
+
+
 if __name__ == "__main__":
     test_1_params_and_fast_paths()
     test_2_permutation_equivariance()
     test_3_gradient_isolation_and_budget()
     test_4_targets_rl_distill_and_eval_loader()
     test_5_toml_config_loading_and_validation()
+    test_6_exact_oak_complete_games()
     print("\nALL v13 OAK TESTS PASSED!")

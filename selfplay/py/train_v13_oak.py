@@ -269,6 +269,88 @@ def compute_sarsa_targets(
 
 
 @torch.no_grad()
+def complete_game_returns_and_advantages(
+    probs: torch.Tensor,
+    start: torch.Tensor,
+    length: torch.Tensor,
+    reward: torch.Tensor,
+    truncated: torch.Tensor | None = None,
+    *,
+    td_lambda: float = 0.6,
+    gae_lambda: float = 0.5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact oak returns_and_advantages over COMPLETE finished trajectories (gamma=1, zero chunk truncation).
+
+    probs: [N, 3] (win, loss, draw), start/length/reward/truncated: [G] contiguous trajectories.
+    Returns (ret [N, 3], adv [N]) where adv is raw unnormalized P(win) - P(loss) GAE(gae_lambda).
+    """
+    G = int(length.numel())
+    N = int(probs.shape[0])
+    dev = probs.device
+    if G == 0 or N == 0:
+        return probs.new_zeros((N, 3), dtype=torch.float32), probs.new_zeros((N,), dtype=torch.float32)
+
+    T = int(length.max().item())
+    pos = torch.arange(N, device=dev, dtype=torch.long) - torch.repeat_interleave(start.long(), length.long())
+    row = torch.repeat_interleave(torch.arange(G, device=dev, dtype=torch.long), length.long())
+
+    V = torch.zeros(G, T + 1, 3, dtype=torch.float32, device=dev)
+    V[row, pos] = probs.float()
+    r = reward.long()
+    term = torch.stack([(r == 1), (r == -1), (r == 0)], dim=-1).float()
+    V[torch.arange(G, device=dev, dtype=torch.long), length.long()] = term
+    if truncated is not None and bool(truncated.any()):
+        g_t = torch.nonzero(truncated.bool(), as_tuple=False).squeeze(1)
+        last_t = length.long()[g_t]
+        V[g_t, last_t] = V[g_t, last_t - 1]
+
+    valid = torch.zeros(G, T, dtype=torch.bool, device=dev)
+    valid[row, pos] = True
+    delta = (V[:, 1:] - V[:, :-1]) * valid.unsqueeze(-1)  # [G, T, 3]
+    e = delta[..., 0] - delta[..., 1]                     # P(win) - P(loss)
+
+    ret = torch.zeros(G, T, 3, dtype=torch.float32, device=dev)
+    adv = torch.zeros(G, T, dtype=torch.float32, device=dev)
+    acc = torch.zeros(G, 3, dtype=torch.float32, device=dev)
+    sacc = torch.zeros(G, dtype=torch.float32, device=dev)
+    zero_g = torch.zeros(G, dtype=torch.float32, device=dev)
+
+    for t in range(T - 1, -1, -1):
+        nxt = valid[:, t + 1].float() if t + 1 < T else zero_g
+        acc = delta[:, t] + td_lambda * acc * nxt.unsqueeze(-1)
+        sacc = e[:, t] + gae_lambda * sacc * nxt
+        ret[:, t] = acc
+        adv[:, t] = sacc
+
+    ret = ret + V[:, :-1]
+    return ret[row, pos], adv[row, pos]
+
+
+@torch.no_grad()
+def complete_game_sarsa_targets(
+    q_exp: torch.Tensor,
+    q_pick: torch.Tensor,
+    start: torch.Tensor,
+    length: torch.Tensor,
+    reward: torch.Tensor,
+    truncated: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact oak sarsa_targets_scalar over COMPLETE finished trajectories (gamma=1)."""
+    if q_exp.numel() == 0:
+        return q_exp.clone(), q_exp.clone()
+    last = start.long() + length.long() - 1
+    target = torch.empty_like(q_exp, dtype=torch.float32)
+    if q_exp.numel() > 1:
+        target[:-1] = q_exp[1:].float()
+    end = 0.5 * (reward.float() + 1.0)
+    if truncated is not None and bool(truncated.any()):
+        end = torch.where(truncated.bool(), q_exp[last].float(), end)
+    target[last] = end
+    q_adv = 2.0 * (q_pick.float() - q_exp.float())
+    return target, q_adv
+
+
+@torch.no_grad()
 def compute_pp_targets(b: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute Dual PP aux targets (pp_usage [T, R, 4, 2], pp_margin [T, R, 3], pp_ok [T, R]) from rollout PP trajectories."""
     T, R = b["valid"].shape
@@ -375,9 +457,9 @@ def flat_rl_step_v13(
     tgt_v: torch.Tensor,
     q_tgt: torch.Tensor,
     row_w: torch.Tensor,
-    pp_usage_tgt: torch.Tensor,
-    pp_margin_tgt: torch.Tensor,
-    pp_ok: torch.Tensor,
+    pp_usage_tgt: torch.Tensor | None,
+    pp_margin_tgt: torch.Tensor | None,
+    pp_ok: torch.Tensor | None,
     priv_ids: torch.Tensor | None,
     priv_floats: torch.Tensor | None,
     *,
@@ -395,7 +477,9 @@ def flat_rl_step_v13(
     """Single compiled oak-style PPO + Expected SARSA + capped Dual PP + detached belief step."""
     legal = legal_u8 > 0
     use_q = model.cfg.q_head and q_coef > 0.0
-    use_aux = (model.cfg.pp_aux and pp_w > 0.0) or (model.cfg.belief_head and bel_w > 0.0 and priv_ids is not None)
+    use_aux = (model.cfg.pp_aux and pp_w > 0.0 and pp_usage_tgt is not None) or (
+        model.cfg.belief_head and bel_w > 0.0 and priv_ids is not None
+    )
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
         out = model(
             ids,
@@ -440,7 +524,7 @@ def flat_rl_step_v13(
         loss = loss + q_coef * q_loss
 
     pp_loss = torch.zeros((), device=ids.device)
-    if model.cfg.pp_aux and pp_w > 0.0 and "pp_usage" in aux:
+    if model.cfg.pp_aux and pp_w > 0.0 and pp_usage_tgt is not None and "pp_usage" in aux:
         pp_loss = pp_loss_from_aux(aux, pp_usage_tgt, pp_margin_tgt, pp_ok, row_w=wn)
         loss = loss + pp_w * pp_loss
 
@@ -477,9 +561,9 @@ def flat_distill_step_v13(
     legal_u8: torch.Tensor,
     t_safe_logp: torch.Tensor,
     t_probs: torch.Tensor,
-    pp_usage_tgt: torch.Tensor,
-    pp_margin_tgt: torch.Tensor,
-    pp_ok: torch.Tensor,
+    pp_usage_tgt: torch.Tensor | None,
+    pp_margin_tgt: torch.Tensor | None,
+    pp_ok: torch.Tensor | None,
     priv_ids: torch.Tensor | None,
     priv_floats: torch.Tensor | None,
     *,
@@ -490,7 +574,9 @@ def flat_distill_step_v13(
 ):
     """Single compiled Stage 0 distillation step for OakRby5Model (pol KL + val CE + Dual PP + detached belief)."""
     legal = legal_u8 > 0
-    use_aux = (model.cfg.pp_aux and pp_w > 0.0) or (model.cfg.belief_head and bel_w > 0.0 and priv_ids is not None)
+    use_aux = (model.cfg.pp_aux and pp_w > 0.0 and pp_usage_tgt is not None) or (
+        model.cfg.belief_head and bel_w > 0.0 and priv_ids is not None
+    )
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
         out = model(
             ids,
@@ -514,7 +600,7 @@ def flat_distill_step_v13(
     loss = pol_kl + value_weight * val_ce
 
     pp_loss = torch.zeros((), device=ids.device)
-    if model.cfg.pp_aux and pp_w > 0.0 and "pp_usage" in aux:
+    if model.cfg.pp_aux and pp_w > 0.0 and pp_usage_tgt is not None and "pp_usage" in aux:
         pp_loss = pp_loss_from_aux(aux, pp_usage_tgt, pp_margin_tgt, pp_ok)
         loss = loss + pp_w * pp_loss
 
@@ -549,9 +635,9 @@ def measure_trunk_grad_split(
     adv: torch.Tensor,
     tgt_v: torch.Tensor,
     q_tgt: torch.Tensor,
-    pp_usage_tgt: torch.Tensor,
-    pp_margin_tgt: torch.Tensor,
-    pp_ok: torch.Tensor,
+    pp_usage_tgt: torch.Tensor | None,
+    pp_margin_tgt: torch.Tensor | None,
+    pp_ok: torch.Tensor | None,
     priv_ids: torch.Tensor | None,
     priv_floats: torch.Tensor | None,
     *,
@@ -567,7 +653,9 @@ def measure_trunk_grad_split(
     trunk_params = [p for p in model.blocks.parameters() if p.requires_grad]
     legal = legal_u8 > 0
     use_q = model.cfg.q_head and q_coef > 0.0
-    use_aux = model.cfg.pp_aux or model.cfg.belief_head
+    use_aux = (model.cfg.pp_aux and pp_w > 0.0 and pp_usage_tgt is not None) or (
+        model.cfg.belief_head and bel_w > 0.0 and priv_ids is not None
+    )
 
     def _gnorm(loss_scalar: torch.Tensor) -> float:
         if not loss_scalar.requires_grad:
@@ -606,7 +694,7 @@ def measure_trunk_grad_split(
         if use_q and q_taken is not None:
             q_l = q_coef * F.binary_cross_entropy_with_logits(q_taken.float(), q_tgt.float())
             res["q"] = _gnorm(q_l)
-        if model.cfg.pp_aux and pp_w > 0.0 and "pp_usage" in aux:
+        if model.cfg.pp_aux and pp_w > 0.0 and pp_usage_tgt is not None and "pp_usage" in aux:
             pp_l = pp_w * pp_loss_from_aux(aux, pp_usage_tgt, pp_margin_tgt, pp_ok)
             res["pp"] = _gnorm(pp_l)
         if model.cfg.belief_head and bel_w > 0.0 and priv_ids is not None and priv_floats is not None and "belief_species" in aux:
@@ -897,6 +985,330 @@ class OakCollector:
         boot = {"valid": boot_valid, "first": boot_first, "probs": boot_probs, "q_exp": boot_q_exp}
         stats = {"games": total_games, "pool_wins": pool_wins, "pool_games": pool_games}
         return b, boot, stats
+
+
+class CompleteGameBuffer:
+    """Vectorized CPU trajectory store matching oak/src/oak/rl/buffer.py (100% complete finished games, zero truncation).
+
+    Stores only real decision points (valid & ~forced) in compact CPU chunks, tracks per-slot game sequence IDs,
+    and pops contiguous complete trajectories when `n_done >= games_per_iter`, compacting still-open games cleanly.
+    """
+
+    COLS = ("ids", "floats", "legal", "action", "safe_logp", "probs", "q_exp", "q_pick", "q_spread", "traj_key")
+
+    def __init__(self, n_games: int, *, at_cap: str = "draw", max_turns: int = 300):
+        if at_cap not in ("draw", "drop", "bootstrap"):
+            raise ValueError(f"at_cap must be draw|drop|bootstrap, got {at_cap!r}")
+        self.n_games = int(n_games)
+        self.at_cap = at_cap
+        self.max_turns = int(max_turns)
+        self.game_seq = torch.arange(self.n_games, dtype=torch.int64)
+        self.base_seq = 0
+        self.next_seq = self.n_games
+        self.chunks: list[dict[str, torch.Tensor]] = []
+        self.done_seq: list[int] = []
+        self.done_outcome: list[int] = []
+        self.done_capped: list[bool] = []
+        self.drop_seq: list[int] = []
+
+    @property
+    def n_done(self) -> int:
+        return len(self.done_seq)
+
+    def add_step(
+        self,
+        g0: int,
+        g1: int,
+        mask_cpu: torch.Tensor,
+        ids: torch.Tensor,
+        floats: torch.Tensor,
+        legal: torch.Tensor,
+        action: torch.Tensor,
+        safe_logp: torch.Tensor,
+        probs: torch.Tensor,
+        q_exp: torch.Tensor,
+        q_pick: torch.Tensor,
+        q_spread: torch.Tensor,
+    ) -> None:
+        if not bool(mask_cpu.any()):
+            return
+        idx = torch.nonzero(mask_cpu, as_tuple=False).squeeze(1)
+        g_local = idx >> 1
+        player = idx & 1
+        seq = self.game_seq[g0 + g_local]
+        traj_key = (seq << 1) | player
+        self.chunks.append({
+            "ids": ids,
+            "floats": floats,
+            "legal": legal,
+            "action": action,
+            "safe_logp": safe_logp,
+            "probs": probs,
+            "q_exp": q_exp,
+            "q_pick": q_pick,
+            "q_spread": q_spread,
+            "traj_key": traj_key,
+        })
+
+    def end_games(self, g0: int, ended_h: torch.Tensor, outcome_h: torch.Tensor, prev_turn_h: torch.Tensor | None = None) -> int:
+        if not bool(ended_h.any()):
+            return 0
+        e_idx = torch.nonzero(ended_h, as_tuple=False).squeeze(1).tolist()
+        for lg in e_idx:
+            g = g0 + lg
+            seq = int(self.game_seq[g].item())
+            out = int(outcome_h[lg].item())
+            capped = (out == 0) and (prev_turn_h is not None and int(prev_turn_h[lg].item()) + 1 >= self.max_turns)
+            if capped and self.at_cap == "drop":
+                self.drop_seq.append(seq)
+            else:
+                self.done_seq.append(seq)
+                self.done_outcome.append(out)
+                self.done_capped.append(capped)
+            self.game_seq[g] = self.next_seq
+            self.next_seq += 1
+        return len(e_idx)
+
+    def take(self) -> dict[str, torch.Tensor]:
+        n_done = len(self.done_seq)
+        n_drop = len(self.drop_seq)
+        if (n_done == 0 and n_drop == 0) or not self.chunks:
+            self.done_seq.clear()
+            self.done_outcome.clear()
+            self.done_capped.clear()
+            self.drop_seq.clear()
+            return {}
+
+        cat = {k: torch.cat([c[k] for c in self.chunks], dim=0) for k in self.COLS}
+        self.chunks.clear()
+
+        span = max(1, self.next_seq - self.base_seq)
+        done_table = torch.full((span,), -1, dtype=torch.int32)
+        if n_done > 0:
+            ds_t = torch.tensor(self.done_seq, dtype=torch.int64)
+            done_table[ds_t - self.base_seq] = torch.arange(n_done, dtype=torch.int32)
+        if n_drop > 0:
+            dr_t = torch.tensor(self.drop_seq, dtype=torch.int64)
+            done_table[dr_t - self.base_seq] = -2
+
+        tk = cat["traj_key"]
+        c_seq = tk >> 1
+        c_p = tk & 1
+        d_idx = done_table[c_seq - self.base_seq]
+
+        is_done = d_idx >= 0
+        is_open = d_idx == -1
+
+        # Compact still-open games seamlessly for the next iteration (dropped games are discarded)
+        if bool(is_open.any()):
+            open_idx = torch.nonzero(is_open, as_tuple=False).squeeze(1)
+            open_chunk = {k: cat[k][open_idx] for k in self.COLS}
+            self.chunks.append(open_chunk)
+            self.base_seq = min(int(self.game_seq.min().item()), int((open_chunk["traj_key"] >> 1).min().item()))
+        else:
+            self.base_seq = int(self.game_seq.min().item())
+
+        done_out_t = torch.tensor(self.done_outcome, dtype=torch.int8)
+        done_cap_t = torch.tensor(self.done_capped, dtype=torch.bool)
+        self.done_seq.clear()
+        self.done_outcome.clear()
+        self.done_capped.clear()
+        self.drop_seq.clear()
+
+        if not bool(is_done.any()):
+            return {}
+
+        fin_idx = torch.nonzero(is_done, as_tuple=False).squeeze(1)
+        fin_d = d_idx[fin_idx].long()
+        fin_p = c_p[fin_idx].long()
+        fin_tid = (fin_d << 1) | fin_p
+
+        # Stable argsort groups by (done_game, player) while preserving exact chronological turn order!
+        order = torch.argsort(fin_tid, stable=True)
+        sel = fin_idx[order]
+        tid_sorted = fin_tid[order]
+
+        uniq_tid, lengths = torch.unique_consecutive(tid_sorted, return_counts=True)
+        starts = torch.cumsum(lengths, dim=0) - lengths
+        done_g = uniq_tid >> 1
+        done_p = uniq_tid & 1
+        rewards = torch.where(done_p == 0, done_out_t[done_g], -done_out_t[done_g])
+        truncated = done_cap_t[done_g] if self.at_cap == "bootstrap" else torch.zeros_like(done_g, dtype=torch.bool)
+
+        out = {k: cat[k][sel] for k in self.COLS if k != "traj_key"}
+        out["start"] = starts
+        out["length"] = lengths
+        out["reward"] = rewards
+        out["truncated"] = truncated
+        return out
+
+
+class CompleteGameCollector:
+    """Exact oak-style double-buffered libpkrl collector: runs until `games_per_iter` complete games finish."""
+
+    def __init__(
+        self,
+        envs,
+        device: torch.device,
+        cfg: OakRby5Config,
+        *,
+        act_full_fn=None,
+        at_cap: str = "draw",
+        max_turns: int = 300,
+        team_exp3: TeamExp3 | None = None,
+    ):
+        self.envs = list(envs)
+        self.device = device
+        self.cfg = cfg
+        self.act_full_fn = act_full_fn or _act_v13_full
+        self.team_exp3 = team_exp3
+
+        self.rows = [(sum(e.rows for e in self.envs[:i]), sum(e.rows for e in self.envs[:i + 1])) for i in range(len(self.envs))]
+        self.gm = [(r0 // 2, r1 // 2) for r0, r1 in self.rows]
+        self.R = self.rows[-1][1]
+        self.G = self.R // 2
+        self.workers = [_LaneWorker(e) for e in self.envs]
+        self.obs = [e.reset() for e in self.envs]
+        self.buf = CompleteGameBuffer(self.G, at_cap=at_cap, max_turns=max_turns)
+        self._pending = [False] * len(self.envs)
+        self._prev_turn = [o["turn"].clone() for o in self.obs]
+
+    def close(self) -> None:
+        for w in self.workers:
+            w.close()
+        for e in self.envs:
+            e.close()
+
+    def _sync_team_weights(self) -> None:
+        if self.team_exp3 is None:
+            return
+        probs = self.team_exp3.probs()
+        for e in self.envs:
+            e.set_team_weights(probs)
+
+    @torch.no_grad()
+    def run(self, model: OakRby5Model, amp: bool, gen: torch.Generator, *, games_per_iter: int) -> tuple[dict[str, torch.Tensor], dict]:
+        model.eval()
+        self._sync_team_weights()
+
+        total_ended = 0
+        turns_run = 0
+        team_ids_list, team_probs_list, team_out_list = [], [], []
+
+        def _to(x: torch.Tensor) -> torch.Tensor:
+            return x.clone() if self.device.type == "cpu" else x.to(self.device, non_blocking=True)
+
+        while self.buf.n_done < games_per_iter:
+            turns_run += 1
+            for i, _ in enumerate(self.envs):
+                (_, _), (g0, g1) = self.rows[i], self.gm[i]
+                if self._pending[i]:
+                    self.workers[i].wait()
+                    self._pending[i] = False
+                    raw_p = self.obs[i]
+                    ended_h = raw_p["ended"].bool()
+                    out_h = raw_p["outcome"]
+                    n_end = self.buf.end_games(g0, ended_h, out_h, self._prev_turn[i])
+                    total_ended += n_end
+                    if self.team_exp3 is not None and n_end > 0:
+                        et, ep = self.envs[i].read_ended_teams()
+                        team_ids_list.append(et[ended_h].clone())
+                        team_probs_list.append(ep[ended_h].clone())
+                        team_out_list.append(out_h[ended_h].clone())
+
+                raw = self.obs[i]
+                ids_h = raw["ids"]
+                floats_h = raw["floats"]
+                legal_h = raw["legal"]
+                valid_h = raw["valid"].bool()
+                forced_h = raw["forced"].bool()
+
+                ids = _to(ids_h)
+                floats = _to(floats_h)
+                legal_u8 = _to(legal_h)
+                valid = _to(valid_h)
+                legal_s = legal_u8.clone()
+                legal_s[~valid, 0] = 1
+                legal_b = legal_s > 0
+
+                out = self.act_full_fn(model, ids, floats, legal_s, amp)
+                if model.cfg.q_head:
+                    logits, val_logits, q_all = out
+                else:
+                    logits, val_logits = out
+                    q_all = None
+
+                logits_f = logits.float()
+                val_f = val_logits.float()
+                bad = torch.isnan(logits_f).any(-1) | ~torch.isfinite(logits_f).any(-1) | ~torch.isfinite(val_f).all(-1)
+                logits_f = torch.where(bad[:, None], torch.where(legal_b, 0.0, NEG_LOGIT), logits_f)
+                val_f = torch.where(bad[:, None], torch.zeros_like(val_f), val_f)
+
+                _, safe_logp, probs_a = _safe_policy_probs(logits_f, legal_b)
+                v_probs = torch.softmax(val_f, dim=-1)
+
+                if q_all is not None:
+                    q_p = torch.sigmoid(q_all.float())
+                    q_exp = (probs_a * q_p).sum(dim=-1)
+                    q_sp = 2.0 * (probs_a * (q_p - q_exp.unsqueeze(-1)).abs()).sum(dim=-1)
+                else:
+                    q_p = None
+                    q_exp = 0.5 * (v_probs[:, 0] - v_probs[:, 1] + 1.0)
+                    q_sp = torch.zeros_like(q_exp)
+
+                action = torch.multinomial(probs_a.clamp_min(1e-12), 1, generator=gen).squeeze(-1)
+                q_pick = q_p.gather(1, action.unsqueeze(1)).squeeze(1) if q_p is not None else q_exp
+
+                # Record ONLY real decision points (valid & ~forced) before submitting env.step()
+                keep_h = valid_h & (~forced_h)
+                act_host = action.to(torch.uint8).cpu()
+                if bool(keep_h.any()):
+                    k_idx_h = torch.nonzero(keep_h, as_tuple=False).squeeze(1)
+                    k_idx_d = k_idx_h.to(self.device) if self.device.type != "cpu" else k_idx_h
+                    self.buf.add_step(
+                        g0, g1, keep_h,
+                        ids_h[k_idx_h].clone(),
+                        floats_h[k_idx_h].half().clone(),
+                        legal_h[k_idx_h].clone(),
+                        act_host[k_idx_h].to(torch.int16),
+                        safe_logp[k_idx_d].cpu(),
+                        v_probs[k_idx_d].half().cpu(),
+                        q_exp[k_idx_d].cpu(),
+                        q_pick[k_idx_d].cpu(),
+                        q_sp[k_idx_d].cpu(),
+                    )
+
+                self._prev_turn[i].copy_(raw["turn"])
+                self.workers[i].submit(act_host)
+                self._pending[i] = True
+
+        # Drain pending lane steps cleanly so obs buffers are synced before returning
+        for i in range(len(self.envs)):
+            if self._pending[i]:
+                (_, _), (g0, _) = self.rows[i], self.gm[i]
+                self.workers[i].wait()
+                self._pending[i] = False
+                raw_p = self.obs[i]
+                ended_h = raw_p["ended"].bool()
+                out_h = raw_p["outcome"]
+                n_end = self.buf.end_games(g0, ended_h, out_h, self._prev_turn[i])
+                total_ended += n_end
+                if self.team_exp3 is not None and n_end > 0:
+                    et, ep = self.envs[i].read_ended_teams()
+                    team_ids_list.append(et[ended_h].clone())
+                    team_probs_list.append(ep[ended_h].clone())
+                    team_out_list.append(out_h[ended_h].clone())
+
+        if self.team_exp3 is not None and team_out_list:
+            self.team_exp3.update(
+                torch.cat(team_ids_list, dim=0),
+                torch.cat(team_probs_list, dim=0),
+                torch.cat(team_out_list, dim=0),
+            )
+
+        data = self.buf.take()
+        stats = {"games": total_ended, "turns": turns_run, "pool_wins": 0.0, "pool_games": 0}
+        return data, stats
 
 
 class DistillCollectorV13:
@@ -1462,6 +1874,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
 
     eval_opps = _load_eval_opponents(args.eval_opponent or [], device, out_dir=out_dir) if args.eval_opponent else []
 
+    col_mode = f"complete({args.games_per_iter}g,cap={args.at_cap})" if args.complete_games else f"{args.games}x{args.turns}"
     pb = param_breakdown(model)
     log(
         out_dir,
@@ -1471,15 +1884,22 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         f"mb={args.minibatch}/ub={args.microbatch} kl={args.kl_coef} vf={args.vf_coef} q={args.q_coef} "
         f"pp_w={args.pp_w} bel_w={args.bel_w} filt={args.adv_filt_mode} pool={args.pool_frac:.2f} "
         f"gamma={args.gamma} td={args.td_lambda} gae={args.gae_lambda} ema={args.ema} | "
-        f"{args.games}x{args.turns} on {device} ({n_threads}t)",
+        f"{col_mode} on {device} ({n_threads}t)",
     )
 
-    col = OakCollector(
-        envs, device, args.turns, cfg,
-        act_full_fn=act_full_fn, act_pol_fn=act_pol_fn,
-        collect_priv=(cfg.belief_head and args.bel_w > 0.0),
-        team_exp3=team_exp3,
-    )
+    if args.complete_games:
+        col = CompleteGameCollector(
+            envs, device, cfg,
+            act_full_fn=act_full_fn, at_cap=args.at_cap, max_turns=args.max_turns,
+            team_exp3=team_exp3,
+        )
+    else:
+        col = OakCollector(
+            envs, device, args.turns, cfg,
+            act_full_fn=act_full_fn, act_pol_fn=act_pol_fn,
+            collect_priv=(cfg.belief_head and args.bel_w > 0.0),
+            team_exp3=team_exp3,
+        )
     gen = torch.Generator(device=device).manual_seed(args.seed + 10000 + start_it)
     gpu_mon = GpuMonitor(device) if device.type == "cuda" else None
     stop_flag = {"stop": False}
@@ -1511,44 +1931,69 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
 
             t0 = time.perf_counter()
             t0_w = time.time()
-            b, boot, cstats = col.run(model, amp, gen, pool_opp=pool_model, pool_frac=args.pool_frac)
+            if args.complete_games:
+                cg_data, cstats = col.run(model, amp, gen, games_per_iter=args.games_per_iter)
+            else:
+                b, boot, cstats = col.run(model, amp, gen, pool_opp=pool_model, pool_frac=args.pool_frac)
             t1 = time.perf_counter()
             t1_w = time.time()
             total_games += cstats["games"]
 
-            # Targets (raw unnormalized GAE + Expected SARSA + Dual PP)
-            adv, tgt_v = compute_gae_and_returns(
-                b, boot, lam_adv=args.gae_lambda, lam_val=args.td_lambda,
-                gamma=args.gamma, timeout_loss=args.timeout_loss,
-            )
-            q_tgt, q_adv = compute_sarsa_targets(
-                b, boot, tgt_v=tgt_v, gamma=args.gamma,
-                timeout_loss=args.timeout_loss, q_td_mix=args.q_td_mix,
-            )
-            pp_u, pp_m, pp_ok = compute_pp_targets(b)
+            if args.complete_games:
+                if not cg_data or cg_data["ids"].shape[0] == 0:
+                    continue
+                n_dec = int(cg_data["ids"].shape[0])
+                cg_probs = cg_data["probs"].to(device)
+                cg_start = cg_data["start"].to(device)
+                cg_len = cg_data["length"].to(device)
+                cg_rew = cg_data["reward"].to(device)
+                cg_trunc = cg_data["truncated"].to(device)
+                f_tgt_v, f_adv = complete_game_returns_and_advantages(
+                    cg_probs, cg_start, cg_len, cg_rew, cg_trunc,
+                    td_lambda=args.td_lambda, gae_lambda=args.gae_lambda,
+                )
+                cg_qexp = cg_data["q_exp"].to(device)
+                cg_qpick = cg_data["q_pick"].to(device)
+                f_q_tgt, f_q_adv = complete_game_sarsa_targets(
+                    cg_qexp, cg_qpick, cg_start, cg_len, cg_rew, cg_trunc,
+                )
+                f_q_sp = cg_data["q_spread"].to(device)
+                f_ids = f_fl = f_leg = f_act = f_slp = None
+                f_ppu = f_ppm = f_ppok = f_pids = f_pfl = None
+            else:
+                # Targets (raw unnormalized GAE + Expected SARSA + Dual PP)
+                adv, tgt_v = compute_gae_and_returns(
+                    b, boot, lam_adv=args.gae_lambda, lam_val=args.td_lambda,
+                    gamma=args.gamma, timeout_loss=args.timeout_loss,
+                )
+                q_tgt, q_adv = compute_sarsa_targets(
+                    b, boot, tgt_v=tgt_v, gamma=args.gamma,
+                    timeout_loss=args.timeout_loss, q_td_mix=args.q_td_mix,
+                )
+                pp_u, pp_m, pp_ok = compute_pp_targets(b)
 
-            # Eligible decisions: valid & non-forced & learner-controlled
-            elig = b["valid"] & (~b["forced"]) & b["learner_mask"]
-            idx_elig = torch.nonzero(elig.reshape(-1), as_tuple=False).squeeze(1)
-            n_dec = int(idx_elig.numel())
-            if n_dec == 0:
-                continue
+                # Eligible decisions: valid & non-forced & learner-controlled
+                elig = b["valid"] & (~b["forced"]) & b["learner_mask"]
+                idx_elig = torch.nonzero(elig.reshape(-1), as_tuple=False).squeeze(1)
+                n_dec = int(idx_elig.numel())
+                if n_dec == 0:
+                    continue
 
-            f_ids = b["ids"].reshape(-1, b["ids"].shape[-1])[idx_elig]
-            f_fl = b["floats"].reshape(-1, b["floats"].shape[-1])[idx_elig]
-            f_leg = b["legal"].reshape(-1, b["legal"].shape[-1])[idx_elig]
-            f_act = b["action"].reshape(-1)[idx_elig]
-            f_slp = b["safe_logp"].reshape(-1, b["safe_logp"].shape[-1])[idx_elig]
-            f_adv = adv.reshape(-1)[idx_elig]
-            f_tgt_v = tgt_v.reshape(-1, 3)[idx_elig]
-            f_q_tgt = q_tgt.reshape(-1)[idx_elig]
-            f_q_sp = b["q_spread"].reshape(-1)[idx_elig]
-            f_q_adv = q_adv.reshape(-1)[idx_elig]
-            f_ppu = pp_u.reshape(-1, 4, 2)[idx_elig]
-            f_ppm = pp_m.reshape(-1, 3)[idx_elig]
-            f_ppok = pp_ok.reshape(-1)[idx_elig]
-            f_pids = b["priv_ids"].reshape(-1, b["priv_ids"].shape[-1])[idx_elig] if "priv_ids" in b else None
-            f_pfl = b["priv_floats"].reshape(-1, b["priv_floats"].shape[-1])[idx_elig] if "priv_floats" in b else None
+                f_ids = b["ids"].reshape(-1, b["ids"].shape[-1])[idx_elig]
+                f_fl = b["floats"].reshape(-1, b["floats"].shape[-1])[idx_elig]
+                f_leg = b["legal"].reshape(-1, b["legal"].shape[-1])[idx_elig]
+                f_act = b["action"].reshape(-1)[idx_elig]
+                f_slp = b["safe_logp"].reshape(-1, b["safe_logp"].shape[-1])[idx_elig]
+                f_adv = adv.reshape(-1)[idx_elig]
+                f_tgt_v = tgt_v.reshape(-1, 3)[idx_elig]
+                f_q_tgt = q_tgt.reshape(-1)[idx_elig]
+                f_q_sp = b["q_spread"].reshape(-1)[idx_elig]
+                f_q_adv = q_adv.reshape(-1)[idx_elig]
+                f_ppu = pp_u.reshape(-1, 4, 2)[idx_elig]
+                f_ppm = pp_m.reshape(-1, 3)[idx_elig]
+                f_ppok = pp_ok.reshape(-1)[idx_elig]
+                f_pids = b["priv_ids"].reshape(-1, b["priv_ids"].shape[-1])[idx_elig] if "priv_ids" in b else None
+                f_pfl = b["priv_floats"].reshape(-1, b["priv_floats"].shape[-1])[idx_elig] if "priv_floats" in b else None
 
             if args.adv_winsor > 0.0:
                 f_adv = f_adv.clamp(-args.adv_winsor, args.adv_winsor)
@@ -1591,8 +2036,23 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
 
             n_kept = int(kept_idx.numel())
             shuf = torch.randperm(n_kept, generator=gen, device=device)
-            perm = kept_idx[shuf]
-            perm_w = row_w[shuf]
+            if args.complete_games:
+                # Upload ONLY the kept rows from CPU to GPU (minimal VRAM + fast PCIe)
+                kept_cpu = kept_idx.cpu()
+                f_ids = cg_data["ids"][kept_cpu].to(device, non_blocking=True)
+                f_fl = cg_data["floats"][kept_cpu].to(device, non_blocking=True)
+                f_leg = cg_data["legal"][kept_cpu].to(device, non_blocking=True)
+                f_act = cg_data["action"][kept_cpu].to(device, non_blocking=True)
+                f_slp = cg_data["safe_logp"][kept_cpu].to(device, non_blocking=True)
+                f_adv = f_adv[kept_idx]
+                f_tgt_v = f_tgt_v[kept_idx]
+                f_q_tgt = f_q_tgt[kept_idx]
+                perm = shuf
+                perm_w = row_w[shuf]
+            else:
+                perm = kept_idx[shuf]
+                perm_w = row_w[shuf]
+            kept_adv_rms = float(f_adv[perm].float().pow(2).mean().sqrt().item())
 
             lr, magnet, sched_step, in_cd = lr_and_magnet_v13(
                 seen, it,
@@ -1633,7 +2093,9 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     loss, m = fn(
                         model, f_ids[sl], f_fl[sl], f_leg[sl], f_act[sl], f_slp[sl],
                         f_adv[sl], f_tgt_v[sl], f_q_tgt[sl], sl_w,
-                        f_ppu[sl], f_ppm[sl], f_ppok[sl],
+                        f_ppu[sl] if f_ppu is not None else None,
+                        f_ppm[sl] if f_ppm is not None else None,
+                        f_ppok[sl] if f_ppok is not None else None,
                         f_pids[sl] if f_pids is not None else None,
                         f_pfl[sl] if f_pfl is not None else None,
                         amp=amp, clip=args.clip, policy_coef=args.policy_coef,
@@ -1665,7 +2127,9 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 gs = measure_trunk_grad_split(
                     model, f_ids[sl_g], f_fl[sl_g], f_leg[sl_g], f_act[sl_g], f_slp[sl_g],
                     f_adv[sl_g], f_tgt_v[sl_g], f_q_tgt[sl_g],
-                    f_ppu[sl_g], f_ppm[sl_g], f_ppok[sl_g],
+                    f_ppu[sl_g] if f_ppu is not None else None,
+                    f_ppm[sl_g] if f_ppm is not None else None,
+                    f_ppok[sl_g] if f_ppok is not None else None,
                     f_pids[sl_g] if f_pids is not None else None,
                     f_pfl[sl_g] if f_pfl is not None else None,
                     amp=amp, clip=args.clip, kl_coef=args.kl_coef, magnet_t=magnet_t,
@@ -1692,7 +2156,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             dt_tot = max(t2 - t0, 1e-3)
             log(
                 out_dir,
-                f"iter {it} dec {n_dec:,} (kept {n_kept:,}, {args.adv_filt_mode}, rms={raw_adv_rms:.3f}->{adv_rms:.2f}) "
+                f"iter {it} dec {n_dec:,} (kept {n_kept:,}, {args.adv_filt_mode}, rms={raw_adv_rms:.3f}->{kept_adv_rms:.2f}) "
                 f"games {cstats['games']:,} ({cstats['games']/dt_tot:.0f} g/s, {n_dec/dt_tot:,.0f} dec/s) | "
                 f"vce {avg.get('val', 0):.4f} qce {avg.get('q', 0):.4f}(r={q_cor:+.2f},sp={q_sp_mean:.3f}) "
                 f"pp {avg.get('pp', 0):.4f} bel {avg.get('bel', 0):.4f} | "
@@ -1764,7 +2228,7 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "stop_score", "stop_confirm",
     },
     "rl": {
-        "games", "turns", "minibatch", "microbatch",
+        "games", "turns", "complete_games", "games_per_iter", "at_cap", "minibatch", "microbatch",
         "optimizer", "weight_decay", "muon_lr_ratio", "max_grad_norm",
         "lr_schedule", "start_step", "schedule_decisions", "lr_coef", "lr_decay", "lr_ceil", "lr_floor", "lr_warmup_iters",
         "magnet_kind", "magnet_coef", "magnet_decay", "magnet_ceil", "magnet_floor", "magnet_fixed",
@@ -1909,6 +2373,9 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--shares", default="1,1,1")
     ap.add_argument("--games", type=int, default=6144)
     ap.add_argument("--turns", type=int, default=32)
+    ap.add_argument("--complete-games", action="store_true", default=False)
+    ap.add_argument("--games-per-iter", type=int, default=4096)
+    ap.add_argument("--at-cap", choices=["draw", "drop", "bootstrap"], default="draw")
     ap.add_argument("--lanes", type=int, default=2)
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--max-turns", type=int, default=300)

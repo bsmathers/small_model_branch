@@ -1,0 +1,161 @@
+# Exact oak rby5 recipe initialized from a distilled v2 (soup_second_half.pt) model.
+# ZERO bells and whistles:
+#   - Pure 18-token oak rby5 architecture (d=512, L=6, H=8, ff=1024, emb=64, Linear(512,3) value, Q.K policy, Expected SARSA Q)
+#   - NO pair_bias, NO pp_aux, NO belief_head, NO opponent pool, NO adv_target_rms, NO winsor, NO timeout-loss
+#   - COMPLETE finished games buffer (games_per_iter = 4096 finished games, gamma = 1.0, at_cap = "draw", zero 32-turn truncation)
+#   - Exact oak adv_filt_mode = "abs" (top 50% |adv|, thresh = 0.01), raw unnormalized GAE(0.5) / TD(0.6)
+#   - Exact oak AdamW (wd=0.0, fused, max_grad_norm=0.267, minibatch=12288, microbatch=4096)
+#   - Exact oak power schedules (calibrated at start_step=2000 for distilled v2 -> lr=3.1e-5, magnet=0.0051 -> 0.005 floor)
+#
+# Launch:
+#   bash selfplay/launch_v13_vast.sh run selfplay/configs/v13_pure_oak.toml
+#   bash selfplay/launch_v13_vast.sh status selfplay/configs/v13_pure_oak.toml
+
+[paths]
+out_dir = "/root/work/v13_pure_oak"
+deps_dir = "/root/work/deps"
+inductor_cache = "/root/work/inductor_cache"
+triton_cache = "/root/work/triton_cache"
+tables = "selfplay/data/tables"
+init = ""
+
+[runtime]
+background = true
+compile = "auto"
+seed = 0
+threads = 0
+lanes = 2
+max_turns = 300
+
+[teams]
+teams_a = "selfplay/teams/superpool/gen1ou"
+teams_b = "selfplay/data/teams/hl_05_26/gen1ou"
+teams_c = "selfplay/teams/strong_teams2/gen1ou"
+shares = "1,1,1"
+team_exp3 = true
+team_exp3_gamma = 0.20
+team_exp3_floor = 0.08
+team_exp3_tau = 200000.0
+
+[arch]
+d = 512
+layers = 6
+heads = 8
+ff = 1024
+emb = 64
+qk_norm = true
+manual_attn = true
+pair_bias = false                                # zero bells & whistles (pure 18-token oak)
+q_head = true                                    # exact oak Expected SARSA scalar Q-head
+pp_aux = false                                   # zero aux heads (exact oak)
+belief_head = false                              # zero aux heads (exact oak)
+aux_trunk_scale = 0.10
+
+[distill]
+enabled = true                                   # clean distill from v2 (soup_second_half.pt) @ T=1.0 (exact oak/docs/distill.md)
+teacher = "selfplay/models/soup_second_half.pt"
+iterations = 80                                  # ~18 min on RTX 3090 -> ~48-49% vs base right out of Stage 0
+games = 6144
+turns = 32
+microbatch = 4096
+optimizer = "muon"
+muon_lr_ratio = 1.5
+lr = 3.0e-4
+lr_min = 3.0e-5
+val_weight = 1.0
+teacher_temp = 1.0
+target_temp = 1.0                                # match v2's true policy distribution (no artificial softening)
+eval_temp = 0.0
+eval_every = 20
+eval_games = 2000
+stop_score = 0.485
+stop_confirm = 1
+
+[rl]
+games = 4096                                     # concurrent battles
+turns = 32                                       # unused when complete_games = true
+complete_games = true                            # EXACT oak: collect complete finished games (100% real terminal rewards!)
+games_per_iter = 4096                            # 4,096 finished games/iter (~450k raw dec -> ~225k kept after abs 50%)
+at_cap = "draw"                                  # exact oak default
+
+minibatch = 12288                                # exact oak
+microbatch = 4096                                # 3 microbatches/step, <12 GiB VRAM
+optimizer = "adamw"                              # exact oak AdamW (wd=0.0, fused CUDA)
+weight_decay = 0.0
+muon_lr_ratio = 0.5
+max_grad_norm = 0.267                            # exact oak
+
+# Exact oak power-decay LR schedule: clamp(0.003 / step^0.6, 5e-6, 3e-4)
+# start_step=2000 starts at lr=3.13e-5 and magnet=0.0051 (matching distilled v2 strength on the oak curve)
+lr_schedule = "oak"
+start_step = 2000.0
+schedule_decisions = 5000000.0
+lr_coef = 0.003
+lr_decay = 0.6
+lr_ceil = 3.0e-4
+lr_floor = 5.0e-6
+lr_warmup_iters = 15
+
+# Exact oak attack_switch magnet power decay: clamp(0.05 / step^0.3, 0.005, 0.10)
+magnet_kind = "attack_switch"
+magnet_coef = 0.05
+magnet_decay = 0.3
+magnet_ceil = 0.10
+magnet_floor = 0.005
+magnet_fixed = -1.0
+
+# Exact oak PPO + Value + Expected SARSA weights (zero aux heads)
+clip = 0.20
+policy_coef = 1.0
+vf_coef = 1.0
+kl_coef = 0.10
+q_coef = 1.0
+q_td_mix = 0.0
+pp_w = 0.0
+bel_w = 0.0
+
+# Exact oak raw unnormalized GAE(0.5) / TD(0.6), gamma = 1.0 (complete games!)
+gamma = 1.0
+td_lambda = 0.60
+gae_lambda = 0.50
+timeout_loss = false
+adv_target_rms = 0.0                             # RAW unnormalized P(win)-P(loss) advantages (exact oak!)
+adv_winsor = 0.0
+
+# Exact oak advantage filtering: keep top 50% |adv| with floor threshold 0.01
+adv_filt_mode = "abs"
+q_spread_keep = 0.50
+q_spread_floor = 0.12
+q_spread_warmup = 15
+ht_top_frac = 0.35
+ht_low_frac = 0.25
+adv_filt_rate = 0.50
+adv_filt_thresh = 0.01
+
+# Exact oak: 100% latest self-play (0% pool)
+pool_frac = 0.0
+pool_size = 8
+pool_every = 50
+pool_switch_every = 2
+
+# Exact oak per-iteration EMA = 0.98
+ema = 0.98
+iterations = 100000
+save_every = 100
+log_grad_split_every = 50
+cooldown_from = 0
+cooldown_iters = 400
+cooldown_save_every = 50
+stop_after_cooldown = true
+swa_last = 8
+
+[eval]
+every = 200
+games = 2000
+final_games = 4000
+opponents = [
+  "v11=sp:/root/work/v11/rl/swa.pt",
+  "base=sp:selfplay/models/soup_second_half.pt",
+  "v1=sp:selfplay/models/v1_ema_5500.pt",
+  "w10000=pv:selfplay/models/weights_10000.pt",
+]
