@@ -142,6 +142,17 @@ def _parse_zig_moves(moves_zig: Path) -> dict[str, dict]:
     return out
 
 
+def _parse_zig_move_pp(moves_zig: Path) -> dict[str, int]:
+    txt = moves_zig.read_text()
+    m = re.search(r"const PP = \[\_\]u8\{(.*?)\n    \};", txt, re.S)
+    assert m is not None, f"could not locate Move.PP in {moves_zig}"
+    out: dict[str, int] = {}
+    for mm in re.finditer(r"(\d+),\s*//\s*(\w+)", m.group(1)):
+        out[_norm(mm.group(2))] = int(mm.group(1))
+    assert len(out) >= 165, f"expected >=165 Gen 1 move PPs, got {len(out)}"
+    return out
+
+
 def _gen1_l100_stats(sp: dict) -> tuple[int, int, int, int, int]:
     return (
         2 * sp["hp"] + 203,
@@ -263,6 +274,7 @@ def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAUL
     chart, type_chart = _parse_zig_type_chart(eng_dir / "types.zig")
     zig_sp = _parse_zig_species(eng_dir / "species.zig")
     zig_mv = _parse_zig_moves(eng_dir / "moves.zig")
+    zig_pp = _parse_zig_move_pp(eng_dir / "moves.zig")
 
     # 1) Species static stats [152, 6] and Gen 1 types [152, 2]
     sp_stats = np.zeros((n_sp, 6), dtype=np.float32)
@@ -279,9 +291,11 @@ def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAUL
         sp_stats[sid] = [hp / 512.0, atk / 512.0, dfn / 512.0, spc / 512.0, spe / 512.0, crit]
         sp_types[sid] = [TYPE_TO_IDX[info["type1"]], TYPE_TO_IDX[info["type2"]]]
 
-    # 2) Move static metadata [168, 12] + type/proc extras [168, 5]
+    # 2) Move static metadata [168, 12] + type/proc extras [168, 5] + max PP & Counterable [168]
     mv_meta = np.zeros((n_mv, 12), dtype=np.float32)
     mv_extra = np.zeros((n_mv, 5), dtype=np.float32)
+    mv_maxpp = np.zeros((n_mv,), dtype=np.float32)
+    mv_counterable = np.zeros((n_mv,), dtype=np.float32)
     mv_info_by_name: dict[str, dict] = {}
     for name, mid in mv_ids.items():
         key = _norm(name)
@@ -289,6 +303,13 @@ def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAUL
         if info is None:
             continue
         mv_info_by_name[key] = info
+        base_pp = zig_pp.get(key, 0)
+        mv_maxpp[mid] = float(min((base_pp // 5) * 8, 61)) if base_pp > 0 else 0.0
+        # Gen 1 Counter triggers on Normal or Fighting damaging moves (including fixed-dmg Seismic Toss / SonicBoom / Super Fang)
+        is_ctr = (info["type"] in ("Normal", "Fighting")) and (
+            info["bp"] > 0 or key in ("seismictoss", "sonicboom", "superfang", "counter", "bide")
+        )
+        mv_counterable[mid] = 1.0 if is_ctr else 0.0
         prio = 1.0 if key == "quickattack" else (-1.0 if key == "counter" else 0.0)
         mv_meta[mid] = [
             min(1.5, info["bp"] / 200.0),
@@ -430,6 +451,8 @@ def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAUL
         "type_chart": type_chart.astype(np.float32),
         "mv_meta": mv_meta.astype(np.float32),
         "mv_extra": mv_extra.astype(np.float32),
+        "mv_maxpp": mv_maxpp.astype(np.float32),
+        "mv_counterable": mv_counterable.astype(np.float32),
         "sp_roles": sp_roles.astype(np.float32),
         "pair_threat": pair_threat.astype(np.float16),
         "sp_cooccur": sp_cooccur.astype(np.float32),
@@ -447,6 +470,7 @@ def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAUL
 _CACHE: dict[str, torch.Tensor] | None = None
 _KEYS = (
     "sp_stats", "sp_types", "type_chart", "mv_meta", "mv_extra",
+    "mv_maxpp", "mv_counterable",
     "sp_roles", "pair_threat", "sp_cooccur",
     "sp_set_mvs", "sp_set_w", "sp_set_roles", "sp_set_dmg",
 )

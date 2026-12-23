@@ -1,0 +1,169 @@
+# v13_oak_v2: Shrink+Perturb warm-start from v13_pure_oak/swa.pt + upgraded Gen 1 features + exact 1v1 Nash endgame solver
+# starting at 0 decisions (start_step = 0.0) on oak's exact power-decay LR & magnet schedules.
+#
+# Upgrades over v13_pure_oak:
+#   1. Shrink + Perturb (alpha=0.80, beta=0.20) from /root/work/v13_pure_oak/rl/swa.pt to restore plasticity & escape v2's basin
+#   2. extra_obs_v2 = true (+28 exact raw PP/maxPP, exact pp==1, team PP stall margins, & Gen 1 Counterable features)
+#      + pair_bias = true (2D 6x6 matchup/speed/switch-race attention bias across all 6 layers)
+#   3. Exact 1v1 Zig Nash/expectimax endgame solver (ovo_per_step=32, eg_rescore=10000) overlapped with GPU acting
+#   4. Exact oak 0-decision power curve (start_step=0.0 -> lr: 3e-4 -> 1.25e-4 @ 1B -> 6.2e-5 @ 3.2B, magnet: 0.05 -> 0.005)
+#      with 25-iter LR warmup for fresh AdamW moments
+#
+# Launch:
+#   bash selfplay/launch_v13_vast.sh run selfplay/configs/v13_oak_v2.toml
+#   bash selfplay/launch_v13_vast.sh status selfplay/configs/v13_oak_v2.toml
+
+[paths]
+out_dir = "/root/work/v13_oak_v2"
+deps_dir = "/root/work/deps"
+inductor_cache = "/root/work/inductor_cache"
+triton_cache = "/root/work/triton_cache"
+tables = "selfplay/data/tables"
+init = "/root/work/v13_pure_oak/rl/swa.pt"
+
+[runtime]
+background = true
+compile = "auto"
+seed = 1
+threads = 0
+lanes = 2
+max_turns = 300
+
+[teams]
+teams_a = "selfplay/teams/superpool/gen1ou"
+teams_b = "selfplay/data/teams/hl_05_26/gen1ou"
+teams_c = "selfplay/teams/strong_teams2/gen1ou"
+shares = "1,1,1"
+team_exp3 = true
+team_exp3_gamma = 0.20
+team_exp3_floor = 0.08
+team_exp3_tau = 200000.0
+
+[arch]
+d = 512
+layers = 6
+heads = 8
+ff = 1024
+emb = 64
+qk_norm = true
+manual_attn = true
+pair_bias = true                                 # 2D 6x6 matchup/speed/switch-race attention bias (~20K params)
+extra_obs_v2 = true                              # +28 exact raw PP/maxPP, exact pp==1, team PP margins, & Gen 1 Counterable features
+q_head = true                                    # exact oak Expected SARSA scalar Q-head
+pp_aux = false                                   # zero aux losses competing with trunk
+belief_head = false
+aux_trunk_scale = 0.10
+
+[distill]
+enabled = false                                  # warm-starting via Shrink+Perturb from [paths].init
+teacher = "selfplay/models/soup_second_half.pt"
+iterations = 80
+games = 6144
+turns = 32
+microbatch = 4096
+optimizer = "muon"
+muon_lr_ratio = 1.5
+lr = 3.0e-4
+lr_min = 3.0e-5
+val_weight = 1.0
+teacher_temp = 1.0
+target_temp = 1.0
+eval_temp = 0.0
+eval_every = 20
+eval_games = 2000
+stop_score = 0.485
+stop_confirm = 1
+
+[rl]
+games = 4096
+turns = 32
+complete_games = true                            # exact oak: 100% complete finished games
+games_per_iter = 4096
+at_cap = "draw"
+
+# Ash & Adams Shrink + Perturb on [paths].init (applied once at iter 0; ignored on resume)
+shrink_alpha = 0.80
+perturb_beta = 0.20
+
+# Exact 1v1 Zig Nash/expectimax endgame solver (asynchronously overlapped with GPU forward pass)
+eg_rescore = 10000
+ovo_per_step = 32
+
+minibatch = 12288
+microbatch = 4096
+optimizer = "adamw"
+weight_decay = 0.0
+muon_lr_ratio = 0.5
+max_grad_norm = 0.267
+
+# Exact oak power-decay curve starting from 0 decisions:
+#   step = seen / 5e6
+#   lr = clamp(0.003 / (step + 1)^0.6, 5e-6, 3e-4)
+#   magnet = clamp(0.05 / (step + 1)^0.3, 0.005, 0.10)
+lr_schedule = "oak"
+start_step = 0.0
+schedule_decisions = 5000000.0
+lr_coef = 0.003
+lr_decay = 0.6
+lr_ceil = 3.0e-4
+lr_floor = 5.0e-6
+lr_warmup_iters = 25
+
+magnet_kind = "attack_switch"
+magnet_coef = 0.05
+magnet_decay = 0.3
+magnet_ceil = 0.10
+magnet_floor = 0.005
+magnet_fixed = -1.0
+
+clip = 0.20
+policy_coef = 1.0
+vf_coef = 1.0
+kl_coef = 0.10
+q_coef = 1.0
+q_td_mix = 0.0
+pp_w = 0.0
+bel_w = 0.0
+
+gamma = 1.0
+td_lambda = 0.60
+gae_lambda = 0.50
+timeout_loss = false
+adv_target_rms = 0.0
+adv_winsor = 0.0
+
+adv_filt_mode = "abs"
+q_spread_keep = 0.50
+q_spread_floor = 0.12
+q_spread_warmup = 15
+ht_top_frac = 0.35
+ht_low_frac = 0.25
+adv_filt_rate = 0.50
+adv_filt_thresh = 0.01
+
+pool_frac = 0.0
+pool_size = 8
+pool_every = 50
+pool_switch_every = 2
+
+ema = 0.98
+iterations = 100000
+save_every = 100
+log_grad_split_every = 50
+cooldown_from = 0
+cooldown_iters = 400
+cooldown_save_every = 50
+stop_after_cooldown = true
+swa_last = 8
+
+[eval]
+every = 200
+games = 2000
+final_games = 4000
+opponents = [
+  "v13p=sp:/root/work/v13_pure_oak/rl/swa.pt",
+  "v11=sp:/root/work/v11/rl/swa.pt",
+  "base=sp:selfplay/models/soup_second_half.pt",
+  "v1=sp:selfplay/models/v1_ema_5500.pt",
+  "w10000=pv:selfplay/models/weights_10000.pt",
+]

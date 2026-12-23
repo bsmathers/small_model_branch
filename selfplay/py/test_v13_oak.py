@@ -34,6 +34,7 @@ from train_v13_oak import (  # noqa: E402
     compute_sarsa_targets,
     flat_distill_step_v13,
     flat_rl_step_v13,
+    load_init_weights,
     load_v13_config,
     lr_and_magnet_v13,
     make_optimizer,
@@ -523,6 +524,113 @@ def test_6_exact_oak_complete_games():
     print(f"[PASS] test_6 complete_games + {oak_msg} + buffer compaction + pure oak TOML & step")
 
 
+def test_7_extra_obs_v2_shrink_perturb_and_eg1v1():
+    # 7a. Exact S_4 x S_5 x S_6 equivariance with extra_obs_v2=True + pair_bias=True
+    cfg_v2 = OakRby5Config(d=64, layers=2, heads=4, ff=128, emb=16, pair_bias=True, extra_obs_v2=True, q_head=True, pp_aux=False, belief_head=False)
+    m_v2 = OakRby5Model(cfg_v2).eval()
+    ids, floats, legal = _make_realistic_obs(3, seed=31)
+    with torch.no_grad():
+        pol0, val0, q0 = m_v2(ids, floats, legal, with_q=True, hard_mask=False)
+
+    # S_4 active moves
+    mp = torch.tensor([3, 1, 0, 2])
+    ids_m, fl_m, leg_m = ids.clone(), floats.clone(), legal.clone()
+    ids_m[:, 12:16] = ids[:, 12:16][:, mp]
+    fl_m[:, 6:10] = floats[:, 6:10][:, mp]
+    fl_m[:, 532:536] = floats[:, 532:536][:, mp]
+    dm = fl_m[:, 175:463].view(3, 6, 6, 8)
+    dm[:, 0, :, 0:4] = dm[:, 0, :, mp]
+    leg_m[:, 0:4] = legal[:, 0:4][:, mp]
+    with torch.no_grad():
+        pol_m, val_m, q_m = m_v2(ids_m, fl_m, leg_m, with_q=True, hard_mask=False)
+    assert max((val_m - val0).abs().max().item(), (pol_m[:, :4] - pol0[:, :4][:, mp]).abs().max().item(), (q_m[:, :4] - q0[:, :4][:, mp]).abs().max().item()) < 1e-4
+
+    # S_5 own bench
+    bp = torch.tensor([0, 4, 1, 5, 2, 3])
+    b_act = torch.tensor([3, 0, 4, 1, 2])
+    ids_b, fl_b, leg_b = ids.clone(), floats.clone(), legal.clone()
+    ids_b[:, 0:6] = ids[:, 0:6][:, bp]
+    ids_b[:, 6:12] = ids[:, 6:12][:, bp]
+    ids_b[:, 12:36] = ids[:, 12:36].view(3, 6, 4)[:, bp].reshape(3, 24)
+    fl_b[:, 0:60] = floats[:, 0:60].view(3, 6, 10)[:, bp].reshape(3, 60)
+    fl_b[:, 175:463] = floats[:, 175:463].view(3, 6, 6, 8)[:, bp].reshape(3, 288)
+    fl_b[:, 463:475] = floats[:, 463:475].view(3, 6, 2)[:, bp].reshape(3, 12)
+    fl_b[:, 526:532] = floats[:, 526:532][:, bp]
+    fl_b[:, 532:556] = floats[:, 532:556].view(3, 6, 4)[:, bp].reshape(3, 24)
+    leg_b[:, 4:9] = legal[:, 4:9][:, b_act]
+    with torch.no_grad():
+        pol_b, val_b, q_b = m_v2(ids_b, fl_b, leg_b, with_q=True, hard_mask=False)
+    assert max((val_b - val0).abs().max().item(), (pol_b[:, 4:9] - pol0[:, 4:9][:, b_act]).abs().max().item(), (q_b[:, 4:9] - q0[:, 4:9][:, b_act]).abs().max().item()) < 1e-4
+
+    # S_6 opp mons
+    op = torch.tensor([5, 3, 1, 4, 0, 2])
+    ids_o, fl_o = ids.clone(), floats.clone()
+    ids_o[:, 36:42] = ids[:, 36:42][:, op]
+    ids_o[:, 42:48] = ids[:, 42:48][:, op]
+    ids_o[:, 48:72] = ids[:, 48:72].view(3, 6, 4)[:, op].reshape(3, 24)
+    fl_o[:, 60:102] = floats[:, 60:102].view(3, 6, 7)[:, op].reshape(3, 42)
+    fl_o[:, 175:463] = floats[:, 175:463].view(3, 6, 6, 8)[:, :, op].reshape(3, 288)
+    fl_o[:, 475:511] = floats[:, 475:511].view(3, 6, 6)[:, op].reshape(3, 36)
+    with torch.no_grad():
+        pol_o, val_o, q_o = m_v2(ids_o, fl_o, legal, with_q=True, hard_mask=False)
+    assert max((val_o - val0).abs().max().item(), (pol_o - pol0).abs().max().item(), (q_o - q0).abs().max().item()) < 1e-4
+
+    # 7b. Exact function-preserving expansion (alpha=1, beta=0) + Shrink & Perturb (alpha=0.8, beta=0.2) from v13_pure_oak
+    cfg_v1 = OakRby5Config(d=64, layers=2, heads=4, ff=128, emb=16, pair_bias=False, extra_obs_v2=False, q_head=True, pp_aux=False, belief_head=False)
+    m_v1 = OakRby5Model(cfg_v1).eval()
+    with torch.no_grad():
+        p1, v1, q1 = m_v1(ids, floats, legal, with_q=True, hard_mask=False)
+
+    m_exp = OakRby5Model(cfg_v2).eval()
+    st_exact = load_init_weights(m_exp, m_v1.state_dict(), shrink_alpha=1.0, perturb_beta=0.0)
+    assert st_exact["expanded"] == 5 and st_exact["new"] == 2 and st_exact["skipped"] == 0, st_exact
+    with torch.no_grad():
+        pe, ve, qe = m_exp(ids, floats, legal, with_q=True, hard_mask=False)
+    err_exp = max((pe - p1).abs().max().item(), (ve - v1).abs().max().item(), (qe - q1).abs().max().item())
+    assert err_exp < 1e-5, f"function-preserving expansion mismatch: {err_exp}"
+
+    m_sp = OakRby5Model(cfg_v2)
+    st_sp = load_init_weights(m_sp, m_v1.state_dict(), shrink_alpha=0.80, perturb_beta=0.20)
+    assert st_sp["expanded"] == 5 and st_sp["new"] == 2 and st_sp["skipped"] == 0, st_sp
+    assert abs(m_sp.final_norm.weight.mean().item() - 1.0) < 0.05
+    p_sp, v_sp, q_sp = m_sp(ids, floats, legal, with_q=True, hard_mask=False)
+    assert torch.isfinite(p_sp).all() and (p_sp - p1).abs().max().item() > 1e-3
+    (p_sp.sum() + v_sp.sum() + q_sp.sum()).backward()
+    assert m_sp.pair_bias.weight.grad is not None and m_sp.pair_bias.weight.grad.abs().sum().item() > 0.0
+    assert m_sp.field_mlp[0].weight.grad[:, -10:].abs().sum().item() > 0.0
+
+    # 7c. CompleteGameBuffer eg_val / eg_ok patching across carry-over compaction
+    buf = CompleteGameBuffer(n_games=2, at_cap="draw", max_turns=50)
+    m = torch.tensor([True, True, True, True], dtype=torch.bool)
+    z4 = torch.full((4,), 0.5, dtype=torch.float32)
+    c1 = buf.add_step(
+        0, 2, m, torch.ones((4, IDS_DIM), dtype=torch.int16), torch.zeros((4, FLOATS_DIM), dtype=torch.float16),
+        torch.ones((4, 9), dtype=torch.uint8), torch.zeros((4,), dtype=torch.int16),
+        torch.zeros((4, 9), dtype=torch.float32), torch.full((4, 3), 1.0 / 3.0, dtype=torch.float16), z4, z4, z4,
+    )
+    c1["eg_val"][2] = 0.875
+    c1["eg_ok"][2] = True
+    c1["eg_val"][3] = 0.125
+    c1["eg_ok"][3] = True
+    buf.end_games(0, torch.tensor([True, False]), torch.tensor([1, 0], dtype=torch.int8), torch.tensor([5, 5], dtype=torch.int16))
+    d1 = buf.take()
+    assert not bool(d1["eg_ok"].any())
+    buf.end_games(0, torch.tensor([False, True]), torch.tensor([0, -1], dtype=torch.int8), torch.tensor([1, 6], dtype=torch.int16))
+    d2 = buf.take()
+    assert d2["eg_ok"].tolist() == [True, True] and abs(d2["eg_val"][0].item() - 0.875) < 1e-6 and abs(d2["eg_val"][1].item() - 0.125) < 1e-6
+
+    # 7d. v13_oak_v2.toml strict parsing & 0-decision exact oak schedule
+    v2_cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "v13_oak_v2.toml"))
+    assert os.path.isfile(v2_cfg), f"missing config: {v2_cfg}"
+    a2 = parse_args_with_config(["/tmp/v13_v2_test", "--config", v2_cfg, "--mode", "rl"])
+    assert a2.extra_obs_v2 is True and a2.no_pair_bias is False and a2.complete_games is True
+    assert a2.start_step == 0.0 and a2.shrink_alpha == 0.80 and a2.perturb_beta == 0.20
+    assert a2.eg_rescore == 10000 and a2.ovo_per_step == 32 and a2.lr_warmup_iters == 25
+    lr0, mag0, st0, _ = lr_and_magnet_v13(0, 1, start_step=0.0, lr_warmup_iters=0)
+    assert abs(lr0 - 3e-4) < 1e-9 and abs(mag0 - 0.05) < 1e-9 and st0 == 0.0
+    print(f"[PASS] test_7 extra_obs_v2 S_4xS_5xS_6 + exact expansion({err_exp:.2e}) + shrink&perturb + eg1v1 + v13_oak_v2.toml")
+
+
 if __name__ == "__main__":
     test_1_params_and_fast_paths()
     test_2_permutation_equivariance()
@@ -530,4 +638,5 @@ if __name__ == "__main__":
     test_4_targets_rl_distill_and_eval_loader()
     test_5_toml_config_loading_and_validation()
     test_6_exact_oak_complete_games()
+    test_7_extra_obs_v2_shrink_perturb_and_eg1v1()
     print("\nALL v13 OAK TESTS PASSED!")

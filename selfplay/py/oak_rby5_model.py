@@ -52,6 +52,7 @@ class OakRby5Config:
     qk_norm: bool = True
     manual_attn: bool = True
     pair_bias: bool = True
+    extra_obs_v2: bool = False  # True -> append exact raw PP/maxPP, exact pp==1, team PP stall margins & Gen 1 Counterable features
     q_head: bool = True
     pp_aux: bool = True
     belief_head: bool = True    # strictly detached (0.00 trunk gradient)
@@ -181,6 +182,8 @@ class OakRby5Model(nn.Module):
         g1 = load_gen1_tables()
         self.register_buffer("_g1_mv_meta", g1["mv_meta"], persistent=False)        # [168, 12]
         self.register_buffer("_g1_mv_extra", g1["mv_extra"], persistent=False)      # [168, 5]
+        self.register_buffer("_g1_mv_maxpp", g1["mv_maxpp"], persistent=False)      # [168]
+        self.register_buffer("_g1_mv_counterable", g1["mv_counterable"], persistent=False)  # [168]
         self.register_buffer("_g1_sp_stats", g1["sp_stats"], persistent=False)      # [152, 6]
         self.register_buffer("_g1_sp_types", g1["sp_types"], persistent=False)      # [152, 2]
         self.register_buffer("_g1_type_chart", g1["type_chart"].reshape(-1), persistent=False)  # [225]
@@ -207,18 +210,19 @@ class OakRby5Model(nn.Module):
         self.status_emb = nn.Embedding(cfg.n_status_buckets, cfg.status_emb)
         self.type_emb = nn.Embedding(cfg.n_types, cfg.type_emb)
 
-        # Shared oak-style 4-move set encoder (move_emb + pp_is_0/1/ratio/raw + revealed + 12 mv_meta = emb + 17)
-        self.moveset_proj = nn.Linear(cfg.emb + 17, cfg.moveset_out)
+        # Shared oak-style 4-move set encoder (move_emb + pp_is_0/1/ratio/raw + revealed + 12 mv_meta = emb + 17; +3 raw PP in v2)
+        v2 = bool(cfg.extra_obs_v2)
+        self.moveset_proj = nn.Linear(cfg.emb + 17 + (3 if v2 else 0), cfg.moveset_out)
 
-        # Exact input dimensions (verified by unit tests)
-        # [FIELD]: 2*move_emb + 2*species_emb + 2*status_emb + 34 last + 34 ring + 39 field + 15 extra + 7 gen1 + 10 gp + 7 v12
-        field_in_d = 2 * cfg.emb + 2 * cfg.emb + 2 * cfg.status_emb + 34 + 34 + 39 + 15 + 7 + 10 + 7
-        # our_moves[0..3]: move_emb + 2*type_emb(dummy? no, move type) + 5 pp/pres/legal/rev + 3 dm + 6 gen1 + 28 gp + 7 v12
-        move_in_d = cfg.emb + cfg.type_emb + 5 + 3 + 6 + 28 + 7
-        # our_mons[0..5]: species_emb + status_emb + 2*type_emb + 2*moveset_out + 6 own_base + 24 dm + 2 extra + 3 gen1 + 17 gp + 22 v12
-        own_mon_d = cfg.emb + cfg.status_emb + 2 * cfg.type_emb + 2 * cfg.moveset_out + 6 + 24 + 2 + 3 + 17 + 22
-        # opp_mons[0..5]: species_emb + status_emb + 2*type_emb + 2*moveset_out + 7 opp_base + 24 dm + 2 extra + 3 gen1 + 26 gp + 9 v12
-        opp_mon_d = cfg.emb + cfg.status_emb + 2 * cfg.type_emb + 2 * cfg.moveset_out + 7 + 24 + 2 + 3 + 26 + 9
+        # Exact input dimensions (verified by unit tests; v2 appends exact raw PP + Counterable cols at the END for clean warm-start)
+        # [FIELD]: 2*move_emb + 2*species_emb + 2*status_emb + 34 last + 34 ring + 39 field + 15 extra + 7 gen1 + 10 gp + 7 v12 (+10 v2)
+        field_in_d = 2 * cfg.emb + 2 * cfg.emb + 2 * cfg.status_emb + 34 + 34 + 39 + 15 + 7 + 10 + 7 + (10 if v2 else 0)
+        # our_moves[0..3]: move_emb + type_emb + 5 pp/pres/legal/rev + 3 dm + 6 gen1 + 28 gp + 7 v12 (+5 v2)
+        move_in_d = cfg.emb + cfg.type_emb + 5 + 3 + 6 + 28 + 7 + (5 if v2 else 0)
+        # our_mons[0..5]: species_emb + status_emb + 2*type_emb + 2*moveset_out + 6 own_base + 24 dm + 2 extra + 3 gen1 + 17 gp + 22 v12 (+5 v2)
+        own_mon_d = cfg.emb + cfg.status_emb + 2 * cfg.type_emb + 2 * cfg.moveset_out + 6 + 24 + 2 + 3 + 17 + 22 + (5 if v2 else 0)
+        # opp_mons[0..5]: species_emb + status_emb + 2*type_emb + 2*moveset_out + 7 opp_base + 24 dm + 2 extra + 3 gen1 + 26 gp + 9 v12 (+5 v2)
+        opp_mon_d = cfg.emb + cfg.status_emb + 2 * cfg.type_emb + 2 * cfg.moveset_out + 7 + 24 + 2 + 3 + 26 + 9 + (5 if v2 else 0)
         # Shared active overlay (both active mons): 4 boosts + 2 sleep/rest + 1 hp + 1 is_par + 1 is_slp + 1 is_frz + 6 sp_stats + 6 log_stats + 1 active_flag = 23
         active_in_d = 23
 
@@ -301,7 +305,7 @@ class OakRby5Model(nn.Module):
         pres_f = mv_pres.to(dt)
         pp_is_0 = (mv_pres & (mv_pp <= 1e-6)).to(dt)
         pp_is_1 = (mv_pres & (mv_pp > 1e-6) & (mv_pp <= 0.13)).to(dt)
-        x = torch.cat([
+        parts = [
             self.move_emb(mv_ids.clamp(0, self.cfg.n_moves - 1)).to(dt),
             pp_is_0.unsqueeze(-1),
             pp_is_1.unsqueeze(-1),
@@ -309,7 +313,13 @@ class OakRby5Model(nn.Module):
             (mv_pp * 0.5).unsqueeze(-1),  # scaled raw-ish proxy
             mv_rev.unsqueeze(-1),
             mv_meta,
-        ], dim=-1)
+        ]
+        if self.cfg.extra_obs_v2:
+            mx = F.embedding(mv_ids.clamp(0, self.cfg.n_moves - 1), self._g1_mv_maxpp.unsqueeze(-1)).squeeze(-1).to(dt)
+            raw_pp = mv_pp * mx
+            ex_pp1 = (mv_pres & (mx > 0.0) & (raw_pp >= 0.5) & (raw_pp < 1.5)).to(dt)
+            parts.extend([(raw_pp / 64.0).unsqueeze(-1), (mx / 64.0).unsqueeze(-1), ex_pp1.unsqueeze(-1)])
+        x = torch.cat(parts, dim=-1)
         h = F.silu(self.moveset_proj(x))
         pf = pres_f.unsqueeze(-1)
         h_sum = (h * pf).sum(dim=-2)
@@ -374,6 +384,21 @@ class OakRby5Model(nn.Module):
         opp_sp_ty = F.embedding(opp_sp_c, self._g1_sp_types).clamp(0, self.cfg.n_types - 1)
         own_mv_meta = F.embedding(own_mv_c, self._g1_mv_meta).to(dt) * own_mv_pres_b.to(dt).unsqueeze(-1)
         opp_mv_meta = F.embedding(opp_mv_c, self._g1_mv_meta).to(dt) * opp_mv_pres_b.to(dt).unsqueeze(-1)
+        # Exact raw PP & Gen 1 Counterable quantities (used when extra_obs_v2=True)
+        if self.cfg.extra_obs_v2:
+            own_mx_pp = F.embedding(own_mv_c, self._g1_mv_maxpp.unsqueeze(-1)).squeeze(-1).to(dt) * own_mv_pres_b.to(dt)
+            opp_mx_pp = F.embedding(opp_mv_c, self._g1_mv_maxpp.unsqueeze(-1)).squeeze(-1).to(dt) * opp_mv_pres_b.to(dt)
+            own_raw_pp = own_pp * own_mx_pp
+            opp_raw_pp = opp_pp * opp_mx_pp
+            own_ex_pp1 = (own_mv_pres_b & (own_mx_pp > 0.0) & (own_raw_pp >= 0.5) & (own_raw_pp < 1.5)).to(dt)
+            opp_ex_pp1 = (opp_mv_pres_b & (opp_mx_pp > 0.0) & (opp_raw_pp >= 0.5) & (opp_raw_pp < 1.5)).to(dt)
+            li_v2 = i["last"]
+            own_last_ctr = F.embedding(li_v2[:, 0].clamp(0, self.cfg.n_moves - 1), self._g1_mv_counterable.unsqueeze(-1)).to(dt)  # [B, 1]
+            opp_last_ctr = F.embedding(li_v2[:, 1].clamp(0, self.cfg.n_moves - 1), self._g1_mv_counterable.unsqueeze(-1)).to(dt)  # [B, 1]
+            own_took_dmg_v2 = (-f["last"][:, 4:5]).clamp_min(0.0)
+            opp_took_dmg_v2 = (-f["last"][:, 21:22]).clamp_min(0.0)
+            own_is_ctr_mv = (own_mv_meta[..., 10] < -0.5) & own_mv_pres_b  # prio == -1.0 is Counter
+            opp_is_ctr_mv = (opp_mv_meta[..., 10] < -0.5) & opp_mv_pres_b
 
         # 6x6 effective speed order (boosts + para /4)
         own_b_idx = (f["own"][..., 4].float() * 6.0).round().long().clamp(-6, 6) + 6
@@ -547,7 +572,7 @@ class OakRby5Model(nn.Module):
         boost_2hko_1 = ((3.0 * dmg_vs_act >= opp_act_hp) & (2.0 * dmg_vs_act < opp_act_hp) & (dmg_vs_act > 1e-4)).to(dt).unsqueeze(-1)
 
         mv_type_id = torch.where(own_mv_pres_b[:, 0], mv_t_idx, torch.full_like(mv_t_idx, self.cfg.n_types - 1))
-        move_in = torch.cat([
+        move_parts = [
             self.move_emb(own_mv_c[:, 0]).to(dt),
             self.type_emb(mv_type_id).to(dt),
             act_mv_pp, act_mv_pres, act_mv_legal, act_mv_rev, (act_mv_pp * 0.5),
@@ -560,7 +585,18 @@ class OakRby5Model(nn.Module):
             eff_burn_p.unsqueeze(-1), boom_val.unsqueeze(-1),
             crit_boost_delta, hbeam_ko_skip, trap_lock_bonus, boost_ohko_1, boost_2hko_1, pp_crit_low,
             (own_act_faster * act_mv_pres.squeeze(-1)).unsqueeze(-1),
-        ], dim=-1)
+        ]
+        if self.cfg.extra_obs_v2:
+            act_ctrable = F.embedding(own_mv_c[:, 0], self._g1_mv_counterable.unsqueeze(-1)).to(dt) * act_mv_pres
+            act_ctr_live = (own_is_ctr_mv[:, 0].to(dt) * opp_last_ctr * (own_took_dmg_v2 > 1e-4).to(dt) * (own_pp[:, 0] > 1e-6).to(dt)).unsqueeze(-1)
+            move_parts.extend([
+                (own_raw_pp[:, 0] / 64.0).unsqueeze(-1),
+                (own_mx_pp[:, 0] / 64.0).unsqueeze(-1),
+                own_ex_pp1[:, 0].unsqueeze(-1),
+                act_ctrable,
+                act_ctr_live,
+            ])
+        move_in = torch.cat(move_parts, dim=-1)
         move_t = self.move_mlp(move_in) + self.role_our_move.to(dt)
 
         # ---- 2. Own 6 Pokemon tokens [B, 6, d] ----
@@ -613,7 +649,7 @@ class OakRby5Model(nn.Module):
         own_has_boom = (((own_mv_meta[..., 3] > 0.5) & (own_pp > 1e-6)).any(dim=-1, keepdim=True).to(dt)) * own_alive_u
         own_has_hbeam = (((own_mv_meta[..., 4] > 0.5) & (own_pp > 1e-6)).any(dim=-1, keepdim=True).to(dt)) * own_alive_u
 
-        own_in = torch.cat([
+        own_parts = [
             self.species_emb(own_sp_c).to(dt),
             self.status_emb(own_st15).to(dt),
             self.type_emb(own_sp_ty[..., 0]).to(dt),
@@ -629,7 +665,21 @@ class OakRby5Model(nn.Module):
             own_sw_safe_2hit, own_sw_race_wins, own_sw_race_frac, own_max_dmg_b4, own_sw_max_dmg_b4,
             own_free_para_abs, own_free_slp_abs, own_free_frz_abs, own_norm_bslam_imm,
             own_has_trap, own_has_boom, own_has_hbeam, own_pp_min, own_pp_z_frac,
-        ], dim=-1)
+        ]
+        if self.cfg.extra_obs_v2:
+            own_mon_tot_rpp = own_raw_pp.sum(dim=-1, keepdim=True) * own_alive_u
+            own_mon_rec_rpp = (own_raw_pp * own_is_rec).sum(dim=-1, keepdim=True) * own_alive_u
+            own_mon_min_rpp = torch.where(own_mv_pres_b, own_raw_pp, torch.full_like(own_raw_pp, 64.0)).amin(dim=-1, keepdim=True) * own_alive_u
+            own_mon_has_1pp = own_ex_pp1.amax(dim=-1, keepdim=True) * own_alive_u
+            own_mon_has_ctr = ((own_is_ctr_mv & (own_pp > 1e-6)).any(dim=-1, keepdim=True).to(dt)) * own_alive_u
+            own_parts.extend([
+                own_mon_tot_rpp / 128.0,
+                own_mon_rec_rpp / 32.0,
+                own_mon_min_rpp / 32.0,
+                own_mon_has_1pp,
+                own_mon_has_ctr,
+            ])
+        own_in = torch.cat(own_parts, dim=-1)
         own_t = self.own_mon_mlp(own_in)
 
         # Shared active overlay on own slot 0 (gated by own_alive_b[:, 0])
@@ -684,7 +734,7 @@ class OakRby5Model(nn.Module):
         opp_max_dmg_b4 = opp_max_dmg_b4_faint_mat[:, 0, :].unsqueeze(-1)
         opp_norm_bslam_imm = (((opp_sp_ty[..., 0] == 0) | (opp_sp_ty[..., 1] == 0)) & opp_alive_rev_b).to(dt).unsqueeze(-1)
 
-        opp_in = torch.cat([
+        opp_parts = [
             self.species_emb(opp_sp_c).to(dt),
             self.status_emb(opp_st15).to(dt),
             self.type_emb(opp_sp_ty[..., 0]).to(dt),
@@ -698,7 +748,22 @@ class OakRby5Model(nn.Module):
             opp_outsp_act, opp_frac_outsp, opp_prior_act, opp_role_threat,
             opp_safe_sw, opp_wins_act, opp_walls_rec, opp_p_wake, opp_swp_ready, opp_swp_ko,
             opp_log_st, opp_sw_race_w, opp_max_dmg_b4, opp_norm_bslam_imm,
-        ], dim=-1)
+        ]
+        if self.cfg.extra_obs_v2:
+            opp_ar_u = opp_alive_rev_b.to(dt).unsqueeze(-1)
+            opp_mon_tot_rpp = opp_raw_pp.sum(dim=-1, keepdim=True) * opp_ar_u
+            opp_mon_rec_rpp = (opp_raw_pp * opp_is_rec).sum(dim=-1, keepdim=True) * opp_ar_u
+            opp_mon_min_rpp = torch.where(opp_mv_pres_b, opp_raw_pp, torch.full_like(opp_raw_pp, 64.0)).amin(dim=-1, keepdim=True) * opp_ar_u
+            opp_mon_has_1pp = opp_ex_pp1.amax(dim=-1, keepdim=True) * opp_ar_u
+            opp_mon_ctr_th = opp_role_threat[..., 6:7]
+            opp_parts.extend([
+                opp_mon_tot_rpp / 128.0,
+                opp_mon_rec_rpp / 32.0,
+                opp_mon_min_rpp / 32.0,
+                opp_mon_has_1pp,
+                opp_mon_ctr_th,
+            ])
+        opp_in = torch.cat(opp_parts, dim=-1)
         opp_t = self.opp_mon_mlp(opp_in)
 
         # Equivariant active overlay + role on whichever opp slot is currently active (S_6-equivariant!)
@@ -743,7 +808,7 @@ class OakRby5Model(nn.Module):
         opp_low_pp_m = (((opp_pp <= 0.25) & opp_mv_pres_b).any(dim=-1) & opp_alive_rev_b).to(dt).mean(dim=-1, keepdim=True)
 
         li = i["last"]
-        field_in = torch.cat([
+        field_parts = [
             self.move_emb(li[:, 0:2].clamp(0, self.cfg.n_moves - 1)).to(dt).flatten(-2),
             self.species_emb(li[:, 2:4].clamp(0, self.cfg.n_species - 1)).to(dt).flatten(-2),
             self.status_emb(li[:, 4:6].clamp(0, 7)).to(dt).flatten(-2),
@@ -755,7 +820,20 @@ class OakRby5Model(nn.Module):
             own_tot_rec, opp_tot_rec, unseen_prior, slp_danger, slp_opp,
             v12_raw[:, 30:31], v12_raw[:, 31:32], (own_alive_pp - opp_rev_alive_pp), (own_tot_rec - opp_tot_rec),
             own_low_pp_m, opp_low_pp_m, v12_raw[:, 65:66],
-        ], dim=-1)
+        ]
+        if self.cfg.extra_obs_v2:
+            our_team_rpp = own_mon_tot_rpp.squeeze(-1).sum(dim=-1, keepdim=True) / 256.0
+            our_team_rec_rpp = own_mon_rec_rpp.squeeze(-1).sum(dim=-1, keepdim=True) / 64.0
+            foe_team_rpp = opp_mon_tot_rpp.squeeze(-1).sum(dim=-1, keepdim=True) / 256.0
+            foe_team_rec_rpp = opp_mon_rec_rpp.squeeze(-1).sum(dim=-1, keepdim=True) / 64.0
+            own_ctr_dmg = (opp_last_ctr * 2.0 * own_took_dmg_v2 / opp_act_hp).clamp(0.0, 2.0)
+            opp_ctr_dmg = (own_last_ctr * 2.0 * opp_took_dmg_v2 / own_act_hp.clamp_min(1e-3)).clamp(0.0, 2.0)
+            field_parts.extend([
+                our_team_rpp, our_team_rec_rpp, foe_team_rpp, foe_team_rec_rpp,
+                (our_team_rpp - foe_team_rpp), (our_team_rec_rpp - foe_team_rec_rpp),
+                opp_last_ctr, own_last_ctr, own_ctr_dmg, opp_ctr_dmg,
+            ])
+        field_in = torch.cat(field_parts, dim=-1)
         field_t = (self.field_mlp(field_in) + self.role_field.to(dt)).unsqueeze(1)
 
         cls_t = self.cls_token.to(dt).view(1, 1, -1).expand(b, 1, -1)
