@@ -1,0 +1,189 @@
+# v13_oak_v3_adaptive: Textbook rsl_rl KL-adaptive LR + WSD cooldown + AdamW weight decay
+# + matched-tier diverse Gen 1 team pools (60% Real OU w/ EXP3, 20% Mutated OU, 20% Broad Random Gen 1).
+#
+# Standard literature recipe:
+#   1. KL-adaptive PPO LR (Makoviychuk et al. 2021 / Rudin et al. 2022, rsl_rl):
+#        desired_kl = 0.005, factor = 1.5, high = 2.0x, low = 0.5x, lr in [1e-5, 2e-4], init = 8e-5
+#      Automatically prevents warm-start thrashing (KL>0.01 -> lr/1.5) and premature LR freezing.
+#   2. Mild AdamW weight decay (1e-4) to prevent RMSNorm weight-norm drift / silent effective-LR decay.
+#   3. Matched-tier team diversity (zero Zig changes; TeamExp3 runs strictly on the 60% OU slice;
+#      eval stays 100% on the clean OU pools):
+#        - 60% Real OU vs Real OU (superpool + hl_05_26 + strong_teams2, EXP3 active)
+#        - 20% Mutated OU vs Mutated OU (1-2 viable OU/UU/BL swaps + 1-2 legal move swaps + shuffled slots)
+#        - 20% Broad Random Gen 1 vs Broad Random Gen 1 (~90+ Gen 1 species, legal movesets)
+#   4. Exact 1v1 Zig Nash endgame rescoring (ovo_per_step=32, eg_rescore=10000) + extra_obs_v2 + pair_bias.
+#   5. Optional WSD cooldown: set cooldown_from > 0 (or bump minibatch 2x) when eval flattens.
+#
+# Launch:
+#   bash selfplay/launch_v13_vast.sh run selfplay/configs/v13_oak_v3_adaptive.toml
+#   bash selfplay/launch_v13_vast.sh status selfplay/configs/v13_oak_v3_adaptive.toml
+
+[paths]
+out_dir = "/root/work/v13_oak_v3_adaptive"
+deps_dir = "/root/work/deps"
+inductor_cache = "/root/work/inductor_cache"
+triton_cache = "/root/work/triton_cache"
+tables = "selfplay/data/tables"
+init = "/root/work/v13_pure_oak/rl/swa.pt"
+
+[runtime]
+background = true
+compile = "auto"
+seed = 1
+threads = 0
+lanes = 2
+max_turns = 300
+
+[teams]
+teams_a = "selfplay/teams/superpool/gen1ou"
+teams_b = "selfplay/data/teams/hl_05_26/gen1ou"
+teams_c = "selfplay/teams/strong_teams2/gen1ou"
+shares = "1,1,1"
+team_exp3 = true
+team_exp3_gamma = 0.20
+team_exp3_floor = 0.08
+team_exp3_tau = 200000.0
+
+# Matched-tier diverse pools (auto-generated on first launch under /root/work/diverse_teams/)
+mutated_teams = "/root/work/diverse_teams/mutated_ou"
+mutated_frac = 0.20
+random_teams = "/root/work/diverse_teams/broad_random"
+random_frac = 0.20
+diverse_auto_generate = true
+diverse_n_mutated = 4000
+diverse_n_random = 4000
+
+[arch]
+d = 512
+layers = 6
+heads = 8
+ff = 1024
+emb = 64
+qk_norm = true
+manual_attn = true
+pair_bias = true
+extra_obs_v2 = true
+q_head = true
+pp_aux = false
+belief_head = false
+aux_trunk_scale = 0.10
+
+[distill]
+enabled = false
+teacher = "selfplay/models/soup_second_half.pt"
+iterations = 80
+games = 6144
+turns = 32
+microbatch = 4096
+optimizer = "muon"
+muon_lr_ratio = 1.5
+lr = 3.0e-4
+lr_min = 3.0e-5
+val_weight = 1.0
+teacher_temp = 1.0
+target_temp = 1.0
+eval_temp = 0.0
+eval_every = 20
+eval_games = 2000
+stop_score = 0.485
+stop_confirm = 1
+
+[rl]
+games = 4096
+turns = 32
+complete_games = true
+games_per_iter = 4096
+at_cap = "draw"
+
+# Ash & Adams Shrink + Perturb on [paths].init (applied once at iter 0; ignored on resume)
+shrink_alpha = 0.80
+perturb_beta = 0.20
+
+# Exact 1v1 Zig Nash/expectimax endgame solver
+eg_rescore = 10000
+ovo_per_step = 32
+
+minibatch = 12288
+microbatch = 4096
+optimizer = "adamw"
+weight_decay = 1.0e-4                            # prevents RMSNorm weight-norm drift / silent effective-LR decay
+muon_lr_ratio = 0.5
+max_grad_norm = 0.267
+
+# Standard rsl_rl / rl_games KL-adaptive LR schedule (desired_kl=0.005, factor=1.5)
+lr_schedule = "adaptive"
+lr_init = 8.0e-5
+lr_ceil = 2.0e-4
+lr_floor = 1.0e-5
+lr_warmup_iters = 20
+desired_kl = 0.005
+kl_lr_factor = 1.5
+kl_high_mult = 2.0
+kl_low_mult = 0.5
+start_step = 0.0
+schedule_decisions = 5000000.0
+lr_coef = 0.003
+lr_decay = 0.6
+
+# Small constant attack/switch magnet floor so entropy stays calibrated without collapsing or blowing up
+magnet_kind = "attack_switch"
+magnet_coef = 0.05
+magnet_decay = 0.3
+magnet_ceil = 0.10
+magnet_floor = 0.005
+magnet_fixed = 0.005
+
+clip = 0.20
+policy_coef = 1.0
+vf_coef = 1.0
+kl_coef = 0.10
+q_coef = 1.0
+q_td_mix = 0.0
+pp_w = 0.0
+bel_w = 0.0
+
+gamma = 0.9998
+td_lambda = 0.6
+gae_lambda = 0.5
+timeout_loss = true
+adv_winsor = 0.0
+adv_target_rms = 0.0
+
+# Exact oak advantage filtering
+adv_filt_mode = "abs"
+q_spread_keep = 0.50
+q_spread_floor = 0.12
+q_spread_warmup = 15
+ht_top_frac = 0.35
+ht_low_frac = 0.25
+adv_filt_rate = 0.50
+adv_filt_thresh = 0.0
+
+# 100% latest self-play (exact oak)
+pool_frac = 0.0
+pool_size = 8
+pool_every = 50
+pool_switch_every = 2
+
+ema = 0.98
+iterations = 5000
+save_every = 100
+log_grad_split_every = 50
+
+# Set cooldown_from > 0 to branch a WSD 1-sqrt cooldown when eval plateaus
+cooldown_from = 0
+cooldown_iters = 400
+cooldown_save_every = 50
+stop_after_cooldown = false
+swa_last = 8
+
+[eval]
+every = 200
+games = 2000
+final_games = 4000
+opponents = [
+  "v11=sp:selfplay/models/v11_swa.pt",
+  "base=sp:selfplay/models/soup_second_half.pt",
+  "v1=sp:selfplay/models/v1_ema_2600.pt",
+  "w10000=pv:selfplay/models/weights_10000.pt",
+]
