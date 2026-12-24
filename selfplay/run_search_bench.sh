@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Standalone full-GPU OOS Search Benchmark for all 7 Round-3 belief-backed search variants vs base.
+# Standalone full-GPU OOS Search Benchmark for all 7 Round-4 (<=60ms/dec) search variants vs base.
 # DOES NOT start, stop, or touch any training process.
 #
 # Usage:
@@ -7,8 +7,8 @@
 #
 # Examples:
 #   bash selfplay/run_search_bench.sh
-#   bash selfplay/run_search_bench.sh --games 200
-#   bash selfplay/run_search_bench.sh --variants puct_antidet,puct_nash_pool --games 400
+#   bash selfplay/run_search_bench.sh --no-plain
+#   bash selfplay/run_search_bench.sh --variants r4_quiesce_t0,r4_combo_t0 --games 400
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -51,11 +51,11 @@ fi
 
 nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null || true
 
-say "Running all 7 Round-3 search variants (+ plain_T0/T1) -> log: $OUT_LOG | jsonl: $OUT_JSONL"
+say "Running all 7 Round-4 (<=60ms/dec) search variants (+ plain_T0/T1) -> log: $OUT_LOG | jsonl: $OUT_JSONL"
 "$PYTHON" selfplay/py/eval_oak_search.py \
   --ckpt "$SEARCH_CKPT" \
   --opponent "$OPPONENT" \
-  --variants round3 \
+  --variants round4 \
   --games 400 \
   --eval-batch 4096 \
   --out-jsonl "$OUT_JSONL" \

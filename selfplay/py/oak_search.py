@@ -97,6 +97,17 @@ class OakSearchConfig:
     puct_root_mode: str = "spreek"   # 'spreek' (risk-penalized root Q/visits) or 'exmmd' (ExMMD over root table)
     selective_top_k: int = 0         # >0 -> 2-stage Iterative Nash-Weighted Selective Deepening on top-K cells
     bayes_world_weight: bool = False # reweight belief worlds by opponent action log-likelihood + consistency filter
+    # Round-4 strategic middlegame upgrades (all <= 60 ms/dec on top of ataraxos_sh_crn_t0)
+    quiesce_max: int = 0             # extend volatile leaves (faint/forced-sw/>35% hit) up to +N turns
+    loop_tax: float = 0.0            # >0 penalizes strictly dominated same-matchup HP regression loops
+    margin_stop_z: float = 0.0       # >0 early-stops Stage 2 when Stage-1 #1 beats #2 by > z * SE_paired
+    stage2_budget: int = 0           # explicit Stage-2 rollout budget for close turns (0 -> budget - b1)
+    stage2_depth: int = 0            # explicit Stage-2 depth (0 -> depth)
+    adapt_wd: bool = False           # shift W=16,D=4 early -> W=6,D=6 late as opp mons reveal
+    interior_opp_div: bool = False   # diversify opponent interior rollout temps (0.45 / 1.0 / 1.40) across CRN trials
+    info_hide_lam: float = 0.0       # >0 adds -lam * (-log P_opp(reveal)) surprisal tax via belief.h_own
+    do_probe: bool = False           # 1-ply Dual-POV Double-Oracle probe on pruned legal moves before Stage 2
+    leaf_ensemble: bool = False      # average leaf V with optional secondary cross-architecture leaf_runner
     # Safe epsilon-exploitation + behavioral foe mixture (`safe_exploit_exmmd`)
     behavioral_mix: bool = False     # 50% net + 25% flat(T=1.8) + 25% greedy(T=0.4) foe types on same Q
     safe_exploit_eps: float = 0.0    # >0 maximizes E[p1^T Q p2_hat] s.t. min_{B,j} (p1^T Q_B)_j >= v_nash - eps
@@ -406,6 +417,88 @@ def make_variant_config(
             clip_k=1.0, sample_temp=1.0,
             use_belief=True, own_types=1,
         )
+
+    # --- Round 4 presets (Strategic Middlegame Upgrades on ataraxos_sh_crn_t0, ALL <= 60 ms/dec on RTX 3090) ---
+    if name == "r4_quiesce_t0":
+        return OakSearchConfig(
+            variant="r4_quiesce_t0",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            quiesce_max=2,
+            alpha=0.002, beta=0.03, solve_1v1_budget=4000,
+            clip_k=-1.0, sample_temp=0.0,
+            use_belief=True, own_types=1,
+        )
+    if name == "r4_loop_tax_t0":
+        return OakSearchConfig(
+            variant="r4_loop_tax_t0",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            loop_tax=0.25,
+            alpha=0.002, beta=0.03, solve_1v1_budget=4000,
+            clip_k=-1.0, sample_temp=0.0,
+            use_belief=True, own_types=1,
+        )
+    if name == "r4_margin_b512_t0":
+        return OakSearchConfig(
+            variant="r4_margin_b512_t0",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            margin_stop_z=2.5, stage2_budget=384, stage2_depth=5,
+            alpha=0.002, beta=0.03, solve_1v1_budget=4000,
+            clip_k=-1.0, sample_temp=0.0,
+            use_belief=True, own_types=1,
+        )
+    if name == "r4_adapt_wd_t0":
+        return OakSearchConfig(
+            variant="r4_adapt_wd_t0",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            adapt_wd=True, interior_opp_div=True,
+            alpha=0.002, beta=0.03, solve_1v1_budget=4000,
+            clip_k=-1.0, sample_temp=0.0,
+            use_belief=True, own_types=1,
+        )
+    if name == "r4_info_hide_t0":
+        return OakSearchConfig(
+            variant="r4_info_hide_t0",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            info_hide_lam=0.012, do_probe=True,
+            alpha=0.002, beta=0.03, solve_1v1_budget=4000,
+            clip_k=-1.0, sample_temp=0.0,
+            use_belief=True, own_types=1,
+        )
+    if name == "r4_leaf_ens_t0":
+        return OakSearchConfig(
+            variant="r4_leaf_ens_t0",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            leaf_ensemble=True,
+            alpha=0.002, beta=0.03, solve_1v1_budget=4000,
+            clip_k=-1.0, sample_temp=0.0,
+            use_belief=True, own_types=1,
+        )
+    if name == "r4_combo_t0":
+        return OakSearchConfig(
+            variant="r4_combo_t0",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            quiesce_max=2, loop_tax=0.20,
+            margin_stop_z=2.5, stage2_budget=320, stage2_depth=4,
+            interior_opp_div=True, info_hide_lam=0.010,
+            leaf_ensemble=True,
+            alpha=0.002, beta=0.03, solve_1v1_budget=4000,
+            clip_k=-1.0, sample_temp=0.0,
+            use_belief=True, own_types=1,
+        )
     raise ValueError(f"Unknown search variant: {name!r}")
 
 
@@ -448,7 +541,17 @@ ROUND3_VARIANTS: tuple[str, ...] = (
     "ataraxos_bayes_lcb",
 )
 
-ALL_VARIANTS: tuple[str, ...] = ROUND1_VARIANTS + ROUND2_VARIANTS + BELIEF_VARIANTS + ROUND3_VARIANTS
+ROUND4_VARIANTS: tuple[str, ...] = (
+    "r4_quiesce_t0",
+    "r4_loop_tax_t0",
+    "r4_margin_b512_t0",
+    "r4_adapt_wd_t0",
+    "r4_info_hide_t0",
+    "r4_leaf_ens_t0",
+    "r4_combo_t0",
+)
+
+ALL_VARIANTS: tuple[str, ...] = ROUND1_VARIANTS + ROUND2_VARIANTS + BELIEF_VARIANTS + ROUND3_VARIANTS + ROUND4_VARIANTS
 
 
 # --------------------------------------------------------------------------- #
@@ -1225,8 +1328,16 @@ class BatchedOakSearcher:
 
     MAX_ROLLOUT_CHUNK = 32768
 
-    def __init__(self, runner: StatelessNetRunner, cfg: OakSearchConfig, *, seed: int = 12345):
+    def __init__(
+        self,
+        runner: StatelessNetRunner,
+        cfg: OakSearchConfig,
+        *,
+        seed: int = 12345,
+        leaf_runner: StatelessNetRunner | None = None,
+    ):
         self.runner = runner
+        self.leaf_runner = leaf_runner
         self.cfg = cfg
         self.rng = np.random.default_rng(seed)
         self._reserved_cap = 0
@@ -1250,6 +1361,39 @@ class BatchedOakSearcher:
             env.tree_reserve(cap)
             self._reserved_cap = cap
 
+    @staticmethod
+    def _extract_board_snap(ids_np: np.ndarray, flt_np: np.ndarray) -> dict[str, np.ndarray]:
+        """Extract vectorized public board summary for loop-regression tax & quiescence from own-POV rows [N]."""
+        N = ids_np.shape[0]
+        ar = np.arange(N)
+        own_f = flt_np[:, 0:60].reshape(N, 6, 10)
+        opp_f = flt_np[:, 60:102].reshape(N, 6, 7)
+        own_st = ids_np[:, 6:12]
+        opp_sp = ids_np[:, 36:42]
+        opp_st = ids_np[:, 42:48]
+        my_act_sp = ids_np[:, 0].astype(np.int32)
+        opp_act_slot = opp_f[:, :, 2].argmax(axis=1)
+        opp_act_sp = opp_sp[ar, opp_act_slot].astype(np.int32)
+        # Crucial-piece weighted HP: healthy (nostatus) mons weighted 1.5x vs statused walls 1.0x
+        own_w = np.where(own_st == 0, 1.5, 1.0)
+        own_hp_w = (own_f[:, :, 0] * own_w).sum(axis=1)
+        opp_seen = opp_f[:, :, 0] > 0.5
+        opp_hp = np.where(opp_seen, opp_f[:, :, 1], 1.0)
+        opp_w = np.where(opp_seen & (opp_st > 0), 1.0, 1.5)
+        opp_hp_w = (opp_hp * opp_w).sum(axis=1)
+        own_alive = np.rint(flt_np[:, 136 + 18] * 6.0).astype(np.int32)
+        opp_alive = np.rint(flt_np[:, 136 + 19] * 6.0).astype(np.int32)
+        opp_st_cnt = (opp_seen & (opp_st > 0) & (opp_f[:, :, 1] > 1e-6)).sum(axis=1).astype(np.int32)
+        return {
+            "my_act_sp": my_act_sp,
+            "opp_act_sp": opp_act_sp,
+            "own_hp_w": own_hp_w,
+            "opp_hp_w": opp_hp_w,
+            "own_alive": own_alive,
+            "opp_alive": opp_alive,
+            "opp_st_cnt": opp_st_cnt,
+        }
+
     def _rollout_from_cells(
         self,
         env,
@@ -1264,11 +1408,18 @@ class BatchedOakSearcher:
         opp_rollout_temp: float = 1.0,
         step_seeds: np.ndarray | None = None,
         opp_temps_per_rollout: np.ndarray | None = None,
+        rollout_depths: np.ndarray | None = None,
+        quiesce_max: int = 0,
+        loop_tax: float = 0.0,
+        root_snap: dict[str, np.ndarray] | None = None,
+        roll_g_idx: np.ndarray | None = None,
+        use_leaf_ens: bool = False,
     ) -> np.ndarray:
         """Roll out `M` root cells `(parent_node, a_me, a_opp)` for `depth` turns, returning leaf values [M] in [-1, 1].
 
-        Chunks large batches at `MAX_ROLLOUT_CHUNK` (32768) so tree RAM stays <= ~1.5 GiB and NEVER calls
-        `env.tree_reserve` after root nodes have been populated.
+        Supports per-rollout target depths (`rollout_depths`), volatility-gated Quiescence extensions
+        (`quiesce_max > 0`), strictly-dominated same-matchup regression tax (`loop_tax > 0`), and
+        cross-architecture dual-model leaf value ensembling (`use_leaf_ens=True`).
         """
         M_total = int(len(root_ids))
         if M_total == 0:
@@ -1290,6 +1441,12 @@ class BatchedOakSearcher:
                     opp_rollout_temp=opp_rollout_temp,
                     step_seeds=None if step_seeds is None else step_seeds[s:e],
                     opp_temps_per_rollout=None if opp_temps_per_rollout is None else opp_temps_per_rollout[s:e],
+                    rollout_depths=None if rollout_depths is None else rollout_depths[s:e],
+                    quiesce_max=quiesce_max,
+                    loop_tax=loop_tax,
+                    root_snap=root_snap,
+                    roll_g_idx=None if roll_g_idx is None else roll_g_idx[s:e],
+                    use_leaf_ens=use_leaf_ens,
                 )
             return out
 
@@ -1305,6 +1462,13 @@ class BatchedOakSearcher:
         vals = np.zeros((M,), dtype=np.float64)
         alive = np.ones((M,), dtype=bool)
         sides_t = sides.astype(np.int64)  # 0=P1, 1=P2
+        target_d = rollout_depths.astype(np.int64) if rollout_depths is not None else np.full((M,), max(1, int(depth)), dtype=np.int64)
+        max_base_d = int(target_d.max())
+        q_ext = max(0, int(quiesce_max))
+        max_steps = max_base_d + q_ext
+        use_loop = (loop_tax > 0.0) and (root_snap is not None) and (roll_g_idx is not None)
+        left_matchup = (a_me >= 4).copy() if use_loop else None
+        prev_alive_tot = np.full((M,), 12, dtype=np.int32) if q_ext > 0 else None
 
         # Turn 0: forced root actions (a_me, a_opp), optional CRN seeds
         a1 = np.where(sides_t == 0, a_me, a_opp).astype(np.uint8)
@@ -1332,16 +1496,85 @@ class BatchedOakSearcher:
 
         active_idx = np.arange(M, dtype=np.int64)
         _check_ended(obs, active_idx)
-
-        # Turns 1..depth-1: sample both nets on alive rollouts
         cur_obs = obs
-        for _step in range(1, max(1, depth)):
+
+        # Collect finished non-terminal leaves cleanly across variable depths & quiescence steps
+        leaf_g_list: list[np.ndarray] = []
+        leaf_ids_list: list[torch.Tensor] = []
+        leaf_flt_list: list[torch.Tensor] = []
+        leaf_leg_list: list[torch.Tensor] = []
+        leaf_opp_ids_list: list[torch.Tensor] = []
+        leaf_opp_flt_list: list[torch.Tensor] = []
+        leaf_opp_leg_list: list[torch.Tensor] = []
+        need_dual = bool(dual_pov_leaf or (use_leaf_ens and self.leaf_runner is None))
+
+        def _harvest_leaves(obs_d, act_idx: np.ndarray, step_done: int) -> None:
+            still_loc = np.flatnonzero(alive[act_idx])
+            if len(still_loc) == 0:
+                return
+            still_glob = act_idx[still_loc]
+            my_r_np = 2 * still_loc + sides_t[still_glob]
+            # Track whether trajectory ever left the root active matchup (for loop_tax)
+            if use_loop and left_matchup is not None:
+                ids_m = obs_d["ids"][my_r_np].numpy()
+                flt_m = obs_d["floats"][my_r_np].numpy()
+                my_sp = ids_m[:, 0].astype(np.int32)
+                opp_f_m = flt_m[:, 60:102].reshape(len(still_loc), 6, 7)
+                opp_sp_m = ids_m[:, 36:42][np.arange(len(still_loc)), opp_f_m[:, :, 2].argmax(axis=1)].astype(np.int32)
+                rg = roll_g_idx[still_glob]
+                left_matchup[still_glob] |= (my_sp != root_snap["my_act_sp"][rg]) | (opp_sp_m != root_snap["opp_act_sp"][rg])
+
+            # Check which trajectories reached their target depth (or quiescence ceiling)
+            at_or_past = step_done >= target_d[still_glob]
+            if not np.any(at_or_past):
+                if q_ext > 0 and prev_alive_tot is not None:
+                    flt_q = obs_d["floats"][my_r_np].numpy()
+                    prev_alive_tot[still_glob] = np.rint((flt_q[:, 136 + 18] + flt_q[:, 136 + 19]) * 6.0).astype(np.int32)
+                return
+
+            stop_mask = at_or_past.copy()
+            if q_ext > 0:
+                flt_q = obs_d["floats"][my_r_np].numpy()
+                cur_alive_tot = np.rint((flt_q[:, 136 + 18] + flt_q[:, 136 + 19]) * 6.0).astype(np.int32)
+                # Volatile if: forced switch on either side, recent faint, or >35% single-turn HP hit
+                can_ext = at_or_past & (step_done < target_d[still_glob] + q_ext)
+                if np.any(can_ext):
+                    op_r_np = 2 * still_loc + (1 - sides_t[still_glob])
+                    fr_m = obs_d["forced"][my_r_np].numpy().astype(bool)
+                    fr_o = obs_d["forced"][op_r_np].numpy().astype(bool)
+                    big_hit = (flt_q[:, 102 + 4] < -0.35) | (flt_q[:, 102 + 21] < -0.35)
+                    just_fnt = (cur_alive_tot < prev_alive_tot[still_glob]) if prev_alive_tot is not None else np.zeros(len(still_loc), dtype=bool)
+                    volatile = fr_m | fr_o | big_hit | just_fnt
+                    stop_mask = at_or_past & (~(can_ext & volatile))
+                if prev_alive_tot is not None:
+                    prev_alive_tot[still_glob] = cur_alive_tot
+
+            if np.any(stop_mask):
+                st_sub = np.flatnonzero(stop_mask)
+                st_loc = still_loc[st_sub]
+                st_glob = still_glob[st_sub]
+                alive[st_glob] = False
+                my_r_t = torch.from_numpy((2 * st_loc + sides_t[st_glob]).astype(np.int64))
+                leaf_g_list.append(st_glob)
+                leaf_ids_list.append(obs_d["ids"][my_r_t].clone())
+                leaf_flt_list.append(obs_d["floats"][my_r_t].clone())
+                leaf_leg_list.append(obs_d["legal"][my_r_t].clone())
+                if need_dual:
+                    op_r_t = torch.from_numpy((2 * st_loc + (1 - sides_t[st_glob])).astype(np.int64))
+                    leaf_opp_ids_list.append(obs_d["ids"][op_r_t].clone())
+                    leaf_opp_flt_list.append(obs_d["floats"][op_r_t].clone())
+                    leaf_opp_leg_list.append(obs_d["legal"][op_r_t].clone())
+
+        # Harvest depth-1 leaves (or record step-1 tracking)
+        _harvest_leaves(cur_obs, active_idx, step_done=1)
+
+        # Turns 1..max_steps-1: sample both nets on remaining alive rollouts
+        for _step in range(1, max_steps):
             sub_local = np.flatnonzero(alive[active_idx])
             if len(sub_local) == 0:
                 break
             sub_global = active_idx[sub_local]
             K = len(sub_local)
-            # Extract valid & non-forced rows for P1 and P2 inside `cur_obs`
             r1 = 2 * sub_local
             r2 = 2 * sub_local + 1
             rows_both = np.empty(2 * K, dtype=np.int64)
@@ -1358,7 +1591,6 @@ class BatchedOakSearcher:
                 need_rows = rows_both[need_pos]
                 lg = self.runner.policy(cur_obs["ids"], cur_obs["floats"], cur_obs["legal"], rows=need_rows).numpy()
                 leg = cur_obs["legal"][need_rows].numpy().astype(bool)
-                # Optionally adjust opponent rollout temperature (global or per-rollout Spreek regime)
                 if opp_temps_per_rollout is not None or opp_rollout_temp != 1.0:
                     roll_g = sub_global[need_pos >> 1]
                     is_opp = (need_pos & 1) != sides_t[roll_g]
@@ -1374,11 +1606,10 @@ class BatchedOakSearcher:
                 u = self.rng.random((len(need_pos), 1))
                 act_both[need_pos] = (u > cdf).sum(axis=-1).clip(0, 8).astype(np.uint8)
 
-            s_k = (
-                torch.from_numpy(step_seeds[sub_global, _step].astype(np.int64))
-                if step_seeds is not None
-                else _nonzero_seeds((K,), self.rng)
-            )
+            if step_seeds is not None and _step < step_seeds.shape[1]:
+                s_k = torch.from_numpy(step_seeds[sub_global, _step].astype(np.int64))
+            else:
+                s_k = _nonzero_seeds((K,), self.rng)
             cur_obs = env.tree_step(
                 torch.from_numpy(cur_buf[sub_local].astype(np.int32)),
                 torch.from_numpy(nxt_buf[:K].astype(np.int32)),
@@ -1389,21 +1620,40 @@ class BatchedOakSearcher:
             cur_buf, nxt_buf = nxt_buf[:K], cur_buf
             active_idx = sub_global
             _check_ended(cur_obs, active_idx)
+            _harvest_leaves(cur_obs, active_idx, step_done=_step + 1)
 
-        # Leaf evaluation for still-alive rollouts
-        rem_local = np.flatnonzero(alive[active_idx])
-        if len(rem_local) > 0:
-            rem_global = active_idx[rem_local]
-            s_rem = sides_t[rem_global]
-            my_rows = 2 * rem_local + s_rem
-            v_me = self.runner.value(cur_obs["ids"], cur_obs["floats"], cur_obs["legal"], rows=my_rows).numpy()
-            if dual_pov_leaf:
-                opp_rows = 2 * rem_local + (1 - s_rem)
-                v_opp = self.runner.value(cur_obs["ids"], cur_obs["floats"], cur_obs["legal"], rows=opp_rows).numpy()
+        # Single batched GPU leaf evaluation for ALL harvested non-terminal leaves
+        if leaf_g_list:
+            ev_g = np.concatenate(leaf_g_list)
+            ev_ids = torch.cat(leaf_ids_list, dim=0)
+            ev_flt = torch.cat(leaf_flt_list, dim=0)
+            ev_leg = torch.cat(leaf_leg_list, dim=0)
+            v_me = self.runner.value(ev_ids, ev_flt, ev_leg).numpy()
+            if use_leaf_ens and self.leaf_runner is not None:
+                v_alt = self.leaf_runner.value(ev_ids, ev_flt, ev_leg).numpy()
+                v_leaf = 0.5 * (v_me + v_alt)
+            elif need_dual:
+                op_ids = torch.cat(leaf_opp_ids_list, dim=0)
+                op_flt = torch.cat(leaf_opp_flt_list, dim=0)
+                op_leg = torch.cat(leaf_opp_leg_list, dim=0)
+                v_opp = self.runner.value(op_ids, op_flt, op_leg).numpy()
                 v_leaf = 0.5 * (v_me - v_opp)
             else:
                 v_leaf = v_me
-            vals[rem_global] = v_leaf
+
+            # Optional strictly-dominated same-matchup regression tax
+            if use_loop and left_matchup is not None:
+                snap_l = self._extract_board_snap(ev_ids.numpy(), ev_flt.numpy())
+                rg = roll_g_idx[ev_g]
+                same_pair = (snap_l["my_act_sp"] == root_snap["my_act_sp"][rg]) & (snap_l["opp_act_sp"] == root_snap["opp_act_sp"][rg])
+                no_prog = (snap_l["opp_alive"] >= root_snap["opp_alive"][rg]) & (snap_l["opp_st_cnt"] <= root_snap["opp_st_cnt"][rg])
+                own_loss = root_snap["own_hp_w"][rg] - snap_l["own_hp_w"]
+                opp_loss = root_snap["opp_hp_w"][rg] - snap_l["opp_hp_w"]
+                deficit = np.maximum(0.0, (own_loss - opp_loss) - 0.08)
+                pen = np.where(left_matchup[ev_g] & same_pair & no_prog & (deficit > 0.0), np.minimum(0.15, float(loop_tax) * deficit), 0.0)
+                v_leaf = v_leaf - pen
+
+            vals[ev_g] = v_leaf
         return vals
 
     def search(
@@ -1454,7 +1704,7 @@ class BatchedOakSearcher:
         elif cfg.selective_top_k > 0:
             est_M = max(G * B * 81 * max(1, int(cfg.crn_rolls)), G * max(12, int(cfg.budget)))
         elif cfg.variant in ("vanilla_ataraxos", "vanilla_ataraxos_belief") or cfg.sh_stages >= 2:
-            est_M = G * (max(12, int(cfg.budget)) + 9)
+            est_M = G * (max(12, int(cfg.budget), int(cfg.stage2_budget)) + 9)
         else:
             est_M = G * (max(8, int(cfg.budget) // max(1, int(cfg.rounds))) + 8)
         self._ensure_tree(env, N_roots + 2 * min(est_M, self.MAX_ROLLOUT_CHUNK) + 128)
@@ -1624,9 +1874,19 @@ class BatchedOakSearcher:
                 if cfg.q_shrink_kappa > 0.0
                 else None
             )
+            ids_r_np = obs_live["ids"][t_rows_r].numpy()
+            flt_r_np = obs_live["floats"][t_rows_r].numpy()
+            root_snap = self._extract_board_snap(ids_r_np, flt_r_np) if cfg.loop_tax > 0.0 else None
+            n_rev_opp = (ids_r_np[:, 36:42] > 0).sum(axis=1) if cfg.adapt_wd else None
+            info_pen = (
+                self._compute_info_hide_penalty(belief, ids_r_np, flt_r_np, s_rows_r, leg1_0)
+                if (cfg.info_hide_lam > 0.0 and belief is not None and belief.h_own is not None)
+                else None
+            )
             p_final = self._run_ataraxos_sh_crn(
                 env, root_ids_gw, sides_r, leg1_0, pi1_0, leg2, pi2, own_mv_ids,
-                q_net=q_net, world_weights=w2_r, base_slot=N_roots,
+                q_net=q_net, world_weights=w2_r, root_snap=root_snap,
+                n_rev_opp=n_rev_opp, info_pen=info_pen, base_slot=N_roots,
             )
         elif cfg.variant == "support_cfr1p":
             own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy()
@@ -1700,7 +1960,55 @@ class BatchedOakSearcher:
             supp1[g, kept] = True
         return supp1
 
-    # --- Round-2/3 1D Ataraxos: Sequential Halving + CRN + optional @Spreek 3-regime + q_head + Bayes world weights ---
+    @staticmethod
+    def _compute_info_hide_penalty(
+        belief,
+        ids_r_np: np.ndarray,
+        flt_r_np: np.ndarray,
+        s_rows_r: np.ndarray,
+        leg1: np.ndarray,
+    ) -> np.ndarray:
+        """Compute per-action surprisal penalty `[G_r, 9]` for revealing hidden own moves/mons under opponent's belief."""
+        from model import BOARD_FLOATS, DAMAGE_FLOATS, EXTRA_FLOATS, V12_FLOATS
+        G_r = len(s_rows_r)
+        pen = np.zeros((G_r, 9), dtype=np.float64)
+        games = s_rows_r >> 1
+        g_t = torch.from_numpy(games).to(belief.device)
+        sp_p, mv_p = belief.model.marginals(belief.h_own[g_t])
+        sp_np = sp_p.cpu().numpy().astype(np.float64)   # [G_r, S]
+        mv_np = mv_p.cpu().numpy().astype(np.float64)   # [G_r, S, M]
+        v12_off = BOARD_FLOATS + DAMAGE_FLOATS + EXTRA_FLOATS
+        v12_f = flt_r_np[:, v12_off : v12_off + V12_FLOATS]
+        own_rev_mon = v12_f[:, 0:6] > 0.5               # [G_r, 6]
+        own_rev_mv = v12_f[:, 6:30].reshape(G_r, 6, 4) > 0.5
+        own_sp = ids_r_np[:, 0:6]
+        own_act_mv = ids_r_np[:, 12:16]
+        rm_sp_to_b = belief.rm_sp_to_belief
+        rm_mv_to_b = belief.rm_mv_to_belief
+        for g in range(G_r):
+            act_sid = int(own_sp[g, 0])
+            act_bsi = int(rm_sp_to_b[act_sid]) if 0 < act_sid < len(rm_sp_to_b) else -1
+            # Moves 0..3: penalize revealing an unrevealed move proportional to -log P_opp(move | active)
+            if act_bsi >= 0:
+                for j in range(4):
+                    if leg1[g, j] and not own_rev_mv[g, 0, j]:
+                        mid = int(own_act_mv[g, j])
+                        bmi = int(rm_mv_to_b[mid]) if 0 < mid < len(rm_mv_to_b) else -1
+                        if bmi >= 0:
+                            p_m = max(float(mv_np[g, act_bsi, bmi]), 0.02)
+                            pen[g, j] = min(-math.log(p_m), 4.0)
+            # Switches 4..8 (bench slots 1..5): penalize revealing an unrevealed bench species
+            for k in range(5):
+                slot = 1 + k
+                if leg1[g, 4 + k] and not own_rev_mon[g, slot]:
+                    sid = int(own_sp[g, slot])
+                    bsi = int(rm_sp_to_b[sid]) if 0 < sid < len(rm_sp_to_b) else -1
+                    if bsi >= 0:
+                        p_s = max(float(sp_np[g, bsi]), 0.02)
+                        pen[g, 4 + k] = min(-math.log(p_s), 4.0)
+        return pen
+
+    # --- Round-2/3/4 1D Ataraxos: Sequential Halving + CRN + Strategic Middlegame Upgrades ---
     def _run_ataraxos_sh_crn(
         self,
         env,
@@ -1714,26 +2022,43 @@ class BatchedOakSearcher:
         *,
         q_net: np.ndarray | None = None,
         world_weights: np.ndarray | None = None,
+        root_snap: dict[str, np.ndarray] | None = None,
+        n_rev_opp: np.ndarray | None = None,
+        info_pen: np.ndarray | None = None,
         base_slot: int,
     ) -> np.ndarray:
         """2-stage Sequential Halving + Common Random Numbers on 1D Ataraxos.
 
-        Supports:
-          - Optional `@Spreek` 3-regime opponent mixture (50% T=1.0, 25% T=0.35, 25% T=1.5+5% unif)
-            with cross-regime downside semideviation penalty (`cfg.spreek_regime_c`).
-          - Optional Bayesian action-likelihood world weights (`world_weights [G_r, W]`) scaling both
-            world sampling frequencies (stratified/weighted) and return accumulation.
-          - Optional own prior temperature softening (`cfg.own_prior_temp > 1.0`).
+        Supports all Round-2/3/4 upgrades:
+          - `@Spreek` 3-regime opponent mixture + cross-regime downside semideviation
+          - Bayesian action-likelihood world weights (`world_weights`)
+          - Quiescence extensions (`cfg.quiesce_max`), Loop regression tax (`cfg.loop_tax`)
+          - Margin-based Stage-2 early-stopping & escalation (`cfg.margin_stop_z`, `stage2_budget`, `stage2_depth`)
+          - Adaptive `W -> D` world-to-depth shift (`cfg.adapt_wd`), interior opponent temp diversity (`cfg.interior_opp_div`)
+          - Surprise-weighted info-hiding tax (`cfg.info_hide_lam`), Double-Oracle 1-ply probe (`cfg.do_probe`)
+          - Cross-architecture dual-model leaf value ensemble (`cfg.leaf_ensemble`)
         """
         cfg = self.cfg
         G_r, W = root_ids_gw.shape
         D = max(1, int(cfg.depth))
         budget = max(12, int(cfg.budget))
         supp1 = self._build_own_support(leg1, pi1, own_mv_ids)
-        m1, lam1 = combined_magnet_logp(
+        m1_full, lam1 = combined_magnet_logp(
+            pi1, leg1, alpha=cfg.alpha, beta=cfg.beta, magnet_kind=cfg.magnet_kind,
+            prior_temp=cfg.own_prior_temp,
+        )
+        m1, _ = combined_magnet_logp(
             pi1, supp1, alpha=cfg.alpha, beta=cfg.beta, magnet_kind=cfg.magnet_kind,
             prior_temp=cfg.own_prior_temp,
         )
+
+        # Adaptive W -> D schedule per game (early: wide W=16, D=4; late >=5 opp revealed: focused W=6, deep D=6)
+        if cfg.adapt_wd and n_rev_opp is not None:
+            w_eff_g = np.where(n_rev_opp >= 5, min(W, 6), np.where(n_rev_opp >= 4, min(W, 10), W)).astype(np.int64)
+            d_eff_g = np.where(n_rev_opp >= 5, D + 2, np.where(n_rev_opp >= 4, D + 1, D)).astype(np.int64)
+        else:
+            w_eff_g = np.full((G_r,), W, dtype=np.int64)
+            d_eff_g = np.full((G_r,), D, dtype=np.int64)
 
         # Build 3 opponent root distributions if @Spreek regimes are active
         if cfg.spreek_regimes:
@@ -1758,11 +2083,10 @@ class BatchedOakSearcher:
         def _score_actions(active_mask: np.ndarray) -> np.ndarray:
             cnt_tot = cnt_r.sum(axis=1)                              # [G_r, 9]
             if cfg.spreek_regimes:
-                q_reg = np.where(cnt_r > 0, tot_r / np.maximum(cnt_r, 1.0), 0.0)  # [G_r, 3, 9]
-                # Weight by regime probabilities normalized over observed regimes per (g, i)
+                q_reg = np.where(cnt_r > 0, tot_r / np.maximum(cnt_r, 1.0), 0.0)
                 obs_w = np.where(cnt_r > 0, reg_w[None, :, None], 0.0)
                 obs_w = obs_w / np.maximum(obs_w.sum(axis=1, keepdims=True), 1e-30)
-                q_mean = (obs_w * q_reg).sum(axis=1)                 # [G_r, 9]
+                q_mean = (obs_w * q_reg).sum(axis=1)
                 if cfg.spreek_regime_c > 0.0:
                     shortfall = np.maximum(0.0, q_mean[:, None, :] - q_reg)
                     semi_var = (obs_w * (shortfall * shortfall)).sum(axis=1)
@@ -1776,13 +2100,22 @@ class BatchedOakSearcher:
             if q_net is not None and cfg.q_shrink_kappa > 0.0:
                 kap = float(cfg.q_shrink_kappa)
                 q_eff = (cnt_tot * q_eff + kap * q_net) / np.maximum(cnt_tot + kap, 1.0)
+            if info_pen is not None and cfg.info_hide_lam > 0.0:
+                q_eff = q_eff - float(cfg.info_hide_lam) * info_pen
             return np.where(active_mask, q_eff, -1e9)
 
-        def _eval_stage(active_mask: np.ndarray, stage_budget: int, stage_seed_offset: int) -> None:
-            g_list, i_list, w_list, reg_list, t_list = [], [], [], [], []
-            # Build paired CRN trials per game: each trial t shares (world w, regime r, foe move j, dice stream) across ALL active actions i!
+        def _eval_stage(
+            active_mask: np.ndarray,
+            stage_budget: int,
+            stage_seed_offset: int,
+            *,
+            stage_depth_override: int = 0,
+            return_paired: bool = False,
+        ):
+            g_list, i_list, w_list, reg_list, t_list, d_list, int_t_list = [], [], [], [], [], [], []
             trial_g_list, trial_w_list, trial_reg_list = [], [], []
             trial_offsets = np.zeros(G_r, dtype=np.int64)
+            trial_counts = np.zeros(G_r, dtype=np.int64)
             cur_trial_tot = 0
             for g in range(G_r):
                 acts = np.flatnonzero(active_mask[g])
@@ -1791,11 +2124,12 @@ class BatchedOakSearcher:
                     continue
                 n_trials = max(1, stage_budget // k)
                 trial_offsets[g] = cur_trial_tot
+                trial_counts[g] = n_trials
                 cur_trial_tot += n_trials
                 t_local = np.arange(n_trials, dtype=np.int64)
-                w_trials = (t_local + stage_seed_offset + g) % W
+                w_use = int(w_eff_g[g])
+                w_trials = (t_local + stage_seed_offset + g) % w_use
                 if n_reg == 3:
-                    # Deterministic balanced 2:1:1 schedule (50% net, 25% sharp, 25% broad)
                     reg_trials = np.where((t_local & 3) < 2, 0, np.where((t_local & 3) == 2, 1, 2))
                 else:
                     reg_trials = np.zeros(n_trials, dtype=np.int64)
@@ -1803,26 +2137,32 @@ class BatchedOakSearcher:
                 trial_w_list.append(w_trials)
                 trial_reg_list.append(reg_trials)
 
-                # Tile each trial across all k active actions (CRN!)
                 n_tot = k * n_trials
                 g_list.append(np.full(n_tot, g, dtype=np.int64))
                 i_list.append(np.repeat(acts, n_trials))
                 w_list.append(np.tile(w_trials, k))
                 reg_list.append(np.tile(reg_trials, k))
                 t_list.append(np.tile(t_local + trial_offsets[g], k))
+                d_g = stage_depth_override if stage_depth_override > 0 else int(d_eff_g[g])
+                d_list.append(np.full(n_tot, d_g, dtype=np.int64))
+                if cfg.interior_opp_div and not cfg.spreek_regimes:
+                    # Paired 2:1:1 interior opponent rollout temperatures (1.0, 0.45 sharp, 1.40 noisy)
+                    it_tr = np.where((t_local & 3) < 2, 1.0, np.where((t_local & 3) == 2, 0.45, 1.40)).astype(np.float32)
+                    int_t_list.append(np.tile(it_tr, k))
 
             if not g_list:
-                return
+                return None
             tr_g = np.concatenate(trial_g_list)
             tr_w = np.concatenate(trial_w_list)
             tr_reg = np.concatenate(trial_reg_list)
-            # Sample ONE foe root move j and ONE depth-D dice seed stream per paired trial!
-            p2_tr = pi2_reg[tr_reg, tr_g, tr_w]                      # [T_tot, 9]
+            d_arr = np.concatenate(d_list)
+            max_d_stage = int(d_arr.max())
+            p2_tr = pi2_reg[tr_reg, tr_g, tr_w]
             cdf2 = np.cumsum(p2_tr, axis=-1)
             cdf2[:, -1] = 1.0
             u2 = self.rng.random((len(tr_g), 1))
             tr_j = (u2 > cdf2).sum(axis=-1).clip(0, 8).astype(np.uint8)
-            tr_seeds = _nonzero_seeds((len(tr_g), D), self.rng).numpy()  # [T_tot, D]
+            tr_seeds = _nonzero_seeds((len(tr_g), max_d_stage + max(0, int(cfg.quiesce_max))), self.rng).numpy()
 
             g_arr = np.concatenate(g_list)
             i_arr = np.concatenate(i_list)
@@ -1834,12 +2174,23 @@ class BatchedOakSearcher:
             r_sides = sides_r[g_arr].astype(np.int64)
             j_arr = tr_j[t_arr]
             seeds_arr = tr_seeds[t_arr]
-            opp_temps = reg_roll_temps[reg_arr] if cfg.spreek_regimes else None
+            if cfg.spreek_regimes:
+                opp_temps = reg_roll_temps[reg_arr]
+            elif int_t_list:
+                opp_temps = np.concatenate(int_t_list)
+            else:
+                opp_temps = None
 
             vals = self._rollout_from_cells(
                 env, r_parents, r_sides, i_arr.astype(np.uint8), j_arr,
-                depth=D, base_slot=base_slot, dual_pov_leaf=cfg.dual_pov_leaf,
+                depth=max_d_stage, base_slot=base_slot, dual_pov_leaf=cfg.dual_pov_leaf,
                 step_seeds=seeds_arr, opp_temps_per_rollout=opp_temps,
+                rollout_depths=d_arr if (cfg.adapt_wd or stage_depth_override > 0) else None,
+                quiesce_max=cfg.quiesce_max,
+                loop_tax=cfg.loop_tax,
+                root_snap=root_snap,
+                roll_g_idx=g_arr,
+                use_leaf_ens=cfg.leaf_ensemble,
             )
             if world_weights is not None:
                 wt_arr = world_weights[g_arr, w_arr] * float(W)
@@ -1848,25 +2199,114 @@ class BatchedOakSearcher:
             else:
                 np.add.at(tot_r, (g_arr, reg_arr, i_arr), vals)
                 np.add.at(cnt_r, (g_arr, reg_arr, i_arr), 1.0)
+            if return_paired:
+                return g_arr, i_arr, t_arr - trial_offsets[g_arr], vals, trial_counts
+            return None
 
         # Stage 1: evaluate all support moves (~50% budget)
         b1 = budget // 2 if cfg.sh_stages >= 2 else budget
-        _eval_stage(supp1, b1, stage_seed_offset=0)
+        s1_paired = _eval_stage(supp1, b1, stage_seed_offset=0, return_paired=(cfg.margin_stop_z > 0.0))
 
-        # Stage 2: halve to top `sh_keep_k2` moves by KL-regularized score `m1 + q1 / lam1` (~50% budget)
+        # Optional Unilateral Double-Oracle 1-Ply Probe on pruned legal moves (injects hidden gems into Stage 2!)
+        if cfg.do_probe and cfg.sh_stages >= 2:
+            pruned_mask = leg1 & (~supp1)
+            if np.any(pruned_mask):
+                q_s1_pre = _score_actions(supp1)
+                sc_s1_pre = np.where(supp1, m1_full + q_s1_pre / lam1, -1e9)
+                pg_l, pi_l, pw_l, pj_l = [], [], [], []
+                n_pr = 8
+                for g in range(G_r):
+                    p_acts = np.flatnonzero(pruned_mask[g])
+                    if len(p_acts) == 0:
+                        continue
+                    top_j_w = pi2[g].argmax(axis=-1).astype(np.uint8)  # [W]
+                    for a_p in p_acts:
+                        for t_k in range(n_pr):
+                            w_p = (t_k + g) % W
+                            pg_l.append(g)
+                            pi_l.append(int(a_p))
+                            pw_l.append(w_p)
+                            pj_l.append(int(top_j_w[w_p]))
+                if pg_l:
+                    pg_a = np.asarray(pg_l, dtype=np.int64)
+                    pi_a = np.asarray(pi_l, dtype=np.int64)
+                    pw_a = np.asarray(pw_l, dtype=np.int64)
+                    pj_a = np.asarray(pj_l, dtype=np.uint8)
+                    pv = self._rollout_from_cells(
+                        env, root_ids_gw[pg_a, pw_a].astype(np.int32), sides_r[pg_a].astype(np.int64),
+                        pi_a.astype(np.uint8), pj_a, depth=1, base_slot=base_slot, dual_pov_leaf=True,
+                    )
+                    p_tot = np.zeros((G_r, 9), dtype=np.float64)
+                    p_cnt = np.zeros((G_r, 9), dtype=np.float64)
+                    np.add.at(p_tot, (pg_a, pi_a), pv)
+                    np.add.at(p_cnt, (pg_a, pi_a), 1.0)
+                    p_q = np.where(p_cnt > 0, p_tot / np.maximum(p_cnt, 1.0), -1e9)
+                    if info_pen is not None and cfg.info_hide_lam > 0.0:
+                        p_q = p_q - float(cfg.info_hide_lam) * info_pen
+                    for g in range(G_r):
+                        cand_cur = np.flatnonzero(supp1[g])
+                        if len(cand_cur) < 2:
+                            continue
+                        s_ord = np.sort(sc_s1_pre[g, cand_cur])[::-1]
+                        thresh_2nd = float(s_ord[1])
+                        p_acts = np.flatnonzero(pruned_mask[g])
+                        if len(p_acts) == 0:
+                            continue
+                        p_sc = m1_full[g, p_acts] + p_q[g, p_acts] / lam1
+                        best_p_idx = int(np.argmax(p_sc))
+                        if float(p_sc[best_p_idx]) > thresh_2nd:
+                            a_inj = int(p_acts[best_p_idx])
+                            supp1[g, a_inj] = True
+                            tot_r[g, 0, a_inj] = p_tot[g, a_inj]
+                            cnt_r[g, 0, a_inj] = p_cnt[g, a_inj]
+                    # Re-normalize magnet over expanded supp1
+                    m1, _ = combined_magnet_logp(
+                        pi1, supp1, alpha=cfg.alpha, beta=cfg.beta, magnet_kind=cfg.magnet_kind,
+                        prior_temp=cfg.own_prior_temp,
+                    )
+
+        # Stage 2: halve to top `sh_keep_k2` moves (optionally early-stopping easy turns via paired-CRN SE!)
         if cfg.sh_stages >= 2:
             q_s1 = _score_actions(supp1)
             score_s1 = np.where(supp1, m1 + q_s1 / lam1, -1e9)
             k2 = max(2, int(cfg.sh_keep_k2))
             supp2 = np.zeros_like(supp1)
+
+            # Build per-(g, a) paired trial table if margin_stop_z > 0
+            paired_map: dict[tuple[int, int], np.ndarray] = {}
+            if cfg.margin_stop_z > 0.0 and s1_paired is not None:
+                pg, pi_p, pt_loc, pvals, tcnts = s1_paired
+                for idx_r in range(len(pg)):
+                    key = (int(pg[idx_r]), int(pi_p[idx_r]))
+                    arr = paired_map.get(key)
+                    if arr is None:
+                        arr = np.zeros(int(tcnts[key[0]]), dtype=np.float64)
+                        paired_map[key] = arr
+                    arr[int(pt_loc[idx_r])] = float(pvals[idx_r])
+
             for g in range(G_r):
                 cand = np.flatnonzero(supp1[g])
-                if len(cand) <= k2:
-                    supp2[g, cand] = True
-                else:
-                    top_local = cand[np.argsort(score_s1[g, cand])[::-1][:k2]]
-                    supp2[g, top_local] = True
-            _eval_stage(supp2, budget - b1, stage_seed_offset=W // 2)
+                if len(cand) <= 1:
+                    continue
+                ord_c = cand[np.argsort(score_s1[g, cand])[::-1]]
+                if cfg.margin_stop_z > 0.0 and len(ord_c) >= 2:
+                    a1, a2 = int(ord_c[0]), int(ord_c[1])
+                    # Margin in Q units: (score_1 - score_2) * lam1
+                    q_gap = float((score_s1[g, a1] - score_s1[g, a2]) * lam1)
+                    v1 = paired_map.get((g, a1))
+                    v2 = paired_map.get((g, a2))
+                    if v1 is not None and v2 is not None and len(v1) >= 4:
+                        diff = v1 - v2
+                        se_12 = float(diff.std(ddof=1) / math.sqrt(len(diff)))
+                        if q_gap > float(cfg.margin_stop_z) * max(se_12, 0.015):
+                            # Clear move: skip Stage 2 and bank compute for close strategic turns!
+                            continue
+                top_local = ord_c[:k2] if len(ord_c) > k2 else ord_c
+                supp2[g, top_local] = True
+
+            if np.any(supp2):
+                b2 = int(cfg.stage2_budget) if cfg.stage2_budget > 0 else (budget - b1)
+                _eval_stage(supp2, b2, stage_seed_offset=W // 2, stage_depth_override=int(cfg.stage2_depth))
 
         q_fin = _score_actions(supp1)
         return _softmax_np(m1 + q_fin / lam1, supp1)

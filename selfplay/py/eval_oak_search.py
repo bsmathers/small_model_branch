@@ -61,6 +61,7 @@ def run_paired_match(
     opp_temp: float = 0.0,
     log_every: int = 40,
     belief_model: bmod.TrajectoryBeliefModel | None = None,
+    leaf_runner: osrch.StatelessNetRunner | None = None,
 ) -> dict:
     """Run `games` paired games (even = cand P1, odd = cand P2; same teams swapped per pair)."""
     if games % 2 != 0:
@@ -69,10 +70,16 @@ def run_paired_match(
     opp_stateless = bool(getattr(opp_player, "stateless", False))
     opp_needs_events = (not opp_stateless) and (not isinstance(opp_player, evalmod.PolicyValuePlayer))
 
-    searcher = osrch.BatchedOakSearcher(runner, scfg, seed=seed + 77) if scfg is not None else None
+    searcher = (
+        osrch.BatchedOakSearcher(runner, scfg, seed=seed + 77, leaf_runner=leaf_runner)
+        if scfg is not None
+        else None
+    )
     belief_tracker = (
         bmod.BatchedBeliefTracker(
-            games, device, tables_dir=tables, track_own=(scfg.own_types > 1), model=belief_model,
+            games, device, tables_dir=tables,
+            track_own=(scfg.own_types > 1 or scfg.info_hide_lam > 0.0),
+            model=belief_model,
         )
         if (scfg is not None and scfg.use_belief)
         else None
@@ -225,11 +232,12 @@ def run_paired_match(
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ckpt", default="/root/work/v13_pure_oak/rl/swa.pt", help="Candidate stateless model checkpoint (v13p / v13_oak_v2 / v11)")
+    ap.add_argument("--leaf-ckpt", default="auto", help="Optional secondary model for cross-architecture leaf ensemble ('auto', 'none', or path)")
     ap.add_argument("--opponent", default="sp:selfplay/models/soup_second_half.pt", help="Opponent spec (sp:PATH or pv:PATH)")
     ap.add_argument(
         "--variants",
-        default="round3",
-        help=f"Variant suite ('round3', 'belief', 'round2', 'round1', 'all') or comma-separated names from {','.join(osrch.ALL_VARIANTS)}",
+        default="round4",
+        help=f"Variant suite ('round4', 'round3', 'belief', 'round2', 'round1', 'all') or comma-separated names from {','.join(osrch.ALL_VARIANTS)}",
     )
     ap.add_argument("--belief", action="store_true", help="Force causal belief-model determinization on all selected variants")
     ap.add_argument("--games", type=int, default=400, help="Paired games per variant (must be even; 400 -> SE ~2.2%%)")
@@ -276,6 +284,8 @@ def main(argv: list[str] | None = None) -> None:
     v_arg = args.variants.strip()
     if v_arg == "all":
         variant_names = list(osrch.ALL_VARIANTS)
+    elif v_arg == "round4":
+        variant_names = list(osrch.ROUND4_VARIANTS)
     elif v_arg == "round3":
         variant_names = list(osrch.ROUND3_VARIANTS)
     elif v_arg == "belief":
@@ -289,6 +299,33 @@ def main(argv: list[str] | None = None) -> None:
     for v in variant_names:
         if v not in osrch.ALL_VARIANTS:
             raise ValueError(f"Unknown variant {v!r}; valid: {osrch.ALL_VARIANTS}")
+
+    # Load optional secondary leaf-value ensemble model (distinct architecture/checkpoint)
+    leaf_runner = None
+    need_leaf_ens = any(osrch.make_variant_config(v).leaf_ensemble for v in variant_names)
+    if need_leaf_ens and args.leaf_ckpt.lower() != "none":
+        leaf_path = None
+        cand_real = str(Path(args.ckpt).resolve()) if Path(args.ckpt).exists() else args.ckpt
+        if args.leaf_ckpt.lower() == "auto":
+            for cand_leaf in (
+                "/root/work/v13_oak_v2/rl/swa.pt",
+                "/root/work/v13_oak_v2/rl/latest.pt",
+                "/root/work/v11/rl/swa.pt",
+                "/root/work/v11/rl/best.pt",
+                "selfplay/models/v11_swa.pt",
+                "selfplay/models/v11_best.pt",
+            ):
+                if Path(cand_leaf).is_file() and str(Path(cand_leaf).resolve()) != cand_real:
+                    leaf_path = cand_leaf
+                    break
+        elif Path(args.leaf_ckpt).is_file():
+            leaf_path = args.leaf_ckpt
+        if leaf_path is not None:
+            print(f"Loading leaf ensemble model: {leaf_path} on {device}...", flush=True)
+            leaf_model = evalmod.load_selfplay(leaf_path, device)
+            leaf_runner = osrch.StatelessNetRunner(leaf_model, device, batch_size=args.eval_batch, compile_mode=args.compile)
+        else:
+            print("Leaf ensemble: no distinct secondary checkpoint found; falling back to Dual-POV leaf averaging.", flush=True)
 
     # Load belief GRU once on device if any selected variant uses belief determinization
     belief_model = None
@@ -351,6 +388,7 @@ def main(argv: list[str] | None = None) -> None:
             runner, scfg, opp_player, args.tables, teams, shares, device,
             games=args.games, seed=args.seed, threads=threads, max_turns=args.max_turns,
             opp_temp=args.opp_temp, log_every=args.log_every, belief_model=belief_model,
+            leaf_runner=leaf_runner,
         )
         _record(vname, res, asdict(scfg))
 

@@ -372,6 +372,72 @@ def test_10_round3_variants_live_integration():
     print(f"[PASS] test_10 all {len(osrch.ROUND3_VARIANTS)} Round-3 variants passed live libpkrl + belief integration!")
 
 
+def test_11_round4_strategic_variants_live_integration():
+    """End-to-end live libpkrl + belief + dual-model leaf ensemble test for ALL 7 Round-4 (<=60ms/dec) variants."""
+    from pathlib import Path
+    import torch
+    import pkrl
+    import belief_sampler as bmod
+    from oak_rby5_model import OakRby5Config, OakRby5Model
+
+    assert len(osrch.ROUND4_VARIANTS) == 7
+    for v in osrch.ROUND4_VARIANTS:
+        c = osrch.make_variant_config(v)
+        assert c.use_belief and c.own_types == 1 and c.sh_stages == 2 and c.sample_temp == 0.0 and c.solve_1v1_budget == 4000, (v, c)
+        assert c.budget <= 256 and c.stage2_budget <= 384, f"{v} exceeds <=60ms/dec budget guard: {c}"
+
+    repo = Path(__file__).resolve().parents[2]
+    tables = str(repo / "selfplay/data/tables")
+    teams_dir = str(repo / "selfplay/teams/superpool/gen1ou")
+    if not (Path(tables).is_dir() and Path(teams_dir).is_dir() and pkrl.DEFAULT_LIB.is_file()):
+        print("[SKIP] test_11 live libpkrl integration (missing local tables/teams/lib)")
+        return
+
+    torch.manual_seed(1)
+    mcfg = OakRby5Config(d=64, layers=1, heads=4, ff=128, q_head=False, pp_aux=False, belief_head=False)
+    model_a = OakRby5Model(mcfg).eval()
+    torch.manual_seed(2)
+    model_b = OakRby5Model(mcfg).eval()
+    runner_a = osrch.StatelessNetRunner(model_a, torch.device("cpu"), batch_size=256, compile_mode="off")
+    runner_b = osrch.StatelessNetRunner(model_b, torch.device("cpu"), batch_size=256, compile_mode="off")
+    bmodel = bmod.TrajectoryBeliefModel().to(torch.device("cpu"))
+
+    for vname in osrch.ROUND4_VARIANTS:
+        scfg = osrch.make_variant_config(vname, worlds=4, budget=32, depth=3)
+        if scfg.stage2_budget > 0:
+            scfg.stage2_budget = 32
+        searcher = osrch.BatchedOakSearcher(runner_a, scfg, seed=202, leaf_runner=runner_b)
+        tracker = bmod.BatchedBeliefTracker(
+            2, torch.device("cpu"), tables_dir=tables,
+            track_own=(scfg.own_types > 1 or scfg.info_hide_lam > 0.0), model=bmodel,
+        )
+        env = pkrl.Env(2, 2, 88, tables, (teams_dir,), max_turns=30)
+        try:
+            obs = env.reset()
+            cand_rows = torch.tensor([0, 2], dtype=torch.long)
+            for _t in range(4):
+                valid = obs["valid"].bool()
+                c_act = cand_rows[valid[cand_rows]]
+                if c_act.numel() == 0:
+                    break
+                tracker.update_from_obs(obs, c_act)
+                picks, _ = searcher.search(env, obs, c_act, belief=tracker)
+                assert picks.shape == (c_act.numel(),)
+                leg_c = obs["legal"][c_act].numpy()
+                for idx_i, p_a in enumerate(picks.numpy()):
+                    assert leg_c[idx_i, int(p_a)] > 0, f"{vname} picked illegal action {p_a}"
+                act = torch.zeros(4, dtype=torch.uint8)
+                act[c_act] = picks
+                for opp_r in (1, 3):
+                    if valid[opp_r]:
+                        ls = np.flatnonzero(obs["legal"][opp_r].numpy())
+                        act[opp_r] = int(ls[0]) if len(ls) > 0 else 0
+                obs = env.step(act)
+        finally:
+            env.close()
+    print(f"[PASS] test_11 all {len(osrch.ROUND4_VARIANTS)} Round-4 variants passed live libpkrl + belief + leaf-ensemble integration!")
+
+
 if __name__ == "__main__":
     test_1_exmmd_bayesian_nash_and_extragradient()
     test_2_rd_matrix_recovers_bne()
@@ -383,4 +449,5 @@ if __name__ == "__main__":
     test_8_round2_variants_and_spreek_ataraxos()
     test_9_belief_sampler_and_3x3_zero_leak()
     test_10_round3_variants_live_integration()
+    test_11_round4_strategic_variants_live_integration()
     print("\nALL OAK SEARCH TESTS PASSED!")
