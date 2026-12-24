@@ -1068,7 +1068,7 @@ class StatelessNetRunner:
         self.eval_calls = 0
         self.eval_rows = 0
 
-        is_oak = self.arch == "oak_rby5"
+        is_oak = self.arch in ("oak_rby5", "oak_nano", "oak_perceiver")
         amp = self.amp
         dev_type = device.type
 

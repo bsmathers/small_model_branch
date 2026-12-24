@@ -91,8 +91,10 @@ if out_dir.startswith("/root") and not os.access("/root", os.W_OK):
     inductor_cache = inductor_cache.replace("/root/work", fb, 1)
     triton_cache = triton_cache.replace("/root/work", fb, 1)
 
+arch_cfg = raw.get("arch", {})
 kv = {
     "OUT": out_dir,
+    "ARCH_CFG": str(arch_cfg.get("arch", "oak_rby5")),
     "DEPS_DIR": deps_dir,
     "INDUCTOR_CACHE": inductor_cache,
     "TRITON_CACHE": triton_cache,
@@ -109,6 +111,7 @@ kv = {
     "DISTILL_MB": str(int(ds.get("microbatch", 4096))),
     "RL_GAMES": str(int(rl.get("games", 6144))),
     "RL_MB": str(int(rl.get("microbatch", 4096))),
+    "COOLDOWN_FROM_CFG": str(int(rl.get("cooldown_from", 0))),
     "COOLDOWN_ITERS": str(int(rl.get("cooldown_iters", 400))),
     "STOP_AFTER_COOLDOWN": "1" if bool(rl.get("stop_after_cooldown", True)) else "0",
     "SWA_LAST": str(int(rl.get("swa_last", 8))),
@@ -297,17 +300,18 @@ fi
 # --------------------------------------------------------------------------- #
 RL_INIT="$INIT_CFG"
 if [ -f "$RL_DIR/latest.pt" ]; then
-  IS_V13_CK=$("$PYTHON" - "$RL_DIR/latest.pt" <<'PY'
+  IS_V13_CK=$("$PYTHON" - "$RL_DIR/latest.pt" "$ARCH_CFG" <<'PY'
 import sys, torch
 ck = torch.load(sys.argv[1], map_location="cpu", weights_only=False)
-print("1" if ck.get("cfg", {}).get("arch") == "oak_rby5" else "0")
+ck_arch = ck.get("cfg", {}).get("arch", "")
+print("1" if ck_arch == sys.argv[2] and ck_arch in ("oak_rby5", "oak_nano", "oak_perceiver") else "0")
 PY
 )
   if [ "$IS_V13_CK" != "1" ]; then
-    say "ERROR: $RL_DIR/latest.pt is NOT a v13 oak_rby5 checkpoint (check [paths].out_dir in $CFG_ABS)"
+    say "ERROR: $RL_DIR/latest.pt arch does not match [arch].arch='$ARCH_CFG' (check [paths].out_dir in $CFG_ABS)"
     exit 1
   fi
-  say "Stage 0 skipped: resuming v13 RL directly from $RL_DIR/latest.pt"
+  say "Stage 0 skipped: resuming $ARCH_CFG RL directly from $RL_DIR/latest.pt"
 elif [ -n "$RL_INIT" ]; then
   [ -f "$RL_INIT" ] || { say "ERROR: [paths].init='$RL_INIT' not found"; exit 1; }
   say "Stage 0 skipped: starting v13 RL from [paths].init=$RL_INIT"
@@ -351,9 +355,11 @@ say "Stage 1: launching v13 RL -> $RL_DIR (config: $CFG_ABS)"
   ${RL_VRAM_ARGS[@]+"${RL_VRAM_ARGS[@]}"} \
   ${TEAM_OVERRIDE_ARGS[@]+"${TEAM_OVERRIDE_ARGS[@]}"}
 
-if [ "$CD_OVERRIDE_FROM" != "0" ] && [ "$STOP_AFTER_COOLDOWN" = "1" ]; then
-  say "cooldown finished -> building SWA checkpoint ($RL_DIR/swa.pt, last $SWA_LAST ema_*.pt)..."
-  "$PYTHON" selfplay/py/swa_ckpts.py "$RL_DIR/swa.pt" \
-    --dir "$RL_DIR" --pattern "ema_*.pt" --last "$SWA_LAST" --overwrite
-  say "DONE! SWA checkpoint saved to $RL_DIR/swa.pt"
+if { [ "$CD_OVERRIDE_FROM" != "0" ] || [ "$COOLDOWN_FROM_CFG" != "0" ]; } && [ "$STOP_AFTER_COOLDOWN" = "1" ]; then
+  if ls "$RL_DIR"/ema_*.pt >/dev/null 2>&1; then
+    say "cooldown finished -> building SWA checkpoint ($RL_DIR/swa.pt, last $SWA_LAST ema_*.pt)..."
+    "$PYTHON" selfplay/py/swa_ckpts.py "$RL_DIR/swa.pt" \
+      --dir "$RL_DIR" --pattern "ema_*.pt" --last "$SWA_LAST" --overwrite
+    say "DONE! SWA checkpoint saved to $RL_DIR/swa.pt"
+  fi
 fi

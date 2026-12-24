@@ -72,6 +72,9 @@ def load_selfplay(path: str, device):
         elif cfg_d.get("arch") == "oak_rby5":
             from oak_rby5_model import OakRby5Config, OakRby5Model
             m = OakRby5Model(OakRby5Config(**cfg_d))
+        elif cfg_d.get("arch") in ("oak_nano", "oak_perceiver"):
+            from oak_tiny_models import OakTinyConfig, build_oak_tiny_model
+            m = build_oak_tiny_model(OakTinyConfig(**cfg_d))
         else:
             m = SelfPlayModel(Config(**cfg_d))
     elif isinstance(ck, dict) and "ema" in ck:  # (train_selfplay latest.pt)
@@ -91,7 +94,7 @@ class SelfPlayPlayer:
         self.hist_d = int(getattr(model.cfg, "hist_gru_d", 0))
         self.has_hist = self.hist_d > 0
         self.d = self.hist_d if self.has_hist else model.cfg.d
-        is_modern = getattr(model.cfg, "arch", None) in ("loxias", "oak_rby5")
+        is_modern = getattr(model.cfg, "arch", None) in ("loxias", "oak_rby5", "oak_nano", "oak_perceiver")
         self.stateless = is_modern and (not self.has_hist)
         self.needs_events = not is_modern
 

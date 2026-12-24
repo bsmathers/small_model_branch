@@ -1028,7 +1028,7 @@ def param_breakdown(model: OakRby5Model) -> dict[str, int]:
         "role_opp_active", "role_opp_bench", "pair_bias",
         "hist_in_proj", "hist_gru", "hist_norm", "hist_out_proj",
     }
-    trunk = {"blocks", "final_norm"}
+    trunk = {"blocks", "final_norm", "enc_blocks", "enc_norm", "lat_in"}
     core_h = {"value_head", "policy_q", "key_move", "key_switch", "q_move", "q_switch"}
     aux_h = {"pp_usage_head", "pp_margin_head", "belief_species", "belief_moves"}
     out = {"inputs": 0, "trunk": 0, "core_heads": 0, "aux_heads": 0, "total": 0}

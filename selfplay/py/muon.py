@@ -60,7 +60,7 @@ def _is_muon_param(name: str, p: torch.Tensor) -> bool:
     if not p.requires_grad or p.ndim != 2:
         return False
     # Exclude embeddings & learned token/position tables
-    if any(tok in name for tok in ("species.", "moves.", "status.", "log.tables.", ".act.")) or name in ("role", "role_types", "log.pos") or name.endswith((".role", ".role_types", ".pos")):
+    if any(tok in name for tok in ("species.", "moves.", "status.", "_emb.", "log.tables.", ".act.")) or name in ("role", "role_types", "log.pos") or name.endswith((".role", ".role_types", ".pos")):
         return False
     # Exclude final output projections (keep AdamW for calibrated logits / pointer / aux heads)
     if name in ("query.weight", "switch_key.weight", "move_key.2.weight"):
@@ -68,6 +68,7 @@ def _is_muon_param(name: str, p: torch.Tensor) -> bool:
     if name.startswith((
         "belief_", "oppact.", "katago_", "move_head.", "switch_head.", "pair_bias.",
         "pol_q.", "pol_km.", "pol_ks.", "opp_pol_q.", "opp_pol_km.", "opp_pol_ks.",
+        "policy_q.", "key_move.", "key_switch.",
         "jq_u_", "jq_v_", "jq_opp_a.", "val_to_pol.",
         "pp_usage_head.", "pp_margin_head.", "turn_outcome_head.", "volatility_head.",
     )):

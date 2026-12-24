@@ -57,6 +57,15 @@ from oak_rby5_model import (  # noqa: E402
     magnet_safe_logp,
     param_breakdown,
 )
+from oak_tiny_models import OakTinyConfig, build_oak_tiny_model  # noqa: E402
+
+
+def build_v13_model(cfg):
+    """Instantiate OakRby5Model, OakNanoModel, or OakPerceiverModel from config."""
+    arch = getattr(cfg, "arch", "oak_rby5")
+    if arch in ("oak_nano", "oak_perceiver"):
+        return build_oak_tiny_model(cfg)
+    return OakRby5Model(cfg)
 from train_selfplay import GpuMonitor, log, make_envs  # noqa: E402
 from train_v65 import _LaneWorker  # noqa: E402
 from train_v9 import TeamExp3, ht_subsample, q_spread_subsample  # noqa: E402
@@ -633,8 +642,11 @@ def flat_distill_step_v13(
     value_weight: float,
     pp_w: float,
     bel_w: float,
+    t_soft_logp: torch.Tensor | None = None,
+    soft_temp: float = 2.0,
+    soft_kl_w: float = 0.0,
 ):
-    """Single compiled Stage 0 distillation step for OakRby5Model (pol KL + val CE + Dual PP + detached belief)."""
+    """Single compiled Stage 0 distillation step (pol KL + optional T^2 soft KL + val CE + Dual PP + detached belief)."""
     legal = legal_u8 > 0
     use_aux = (model.cfg.pp_aux and pp_w > 0.0 and pp_usage_tgt is not None) or (
         model.cfg.belief_head and bel_w > 0.0 and priv_ids is not None
@@ -658,6 +670,11 @@ def flat_distill_step_v13(
     t_slp = t_safe_logp.float()
     t_p = torch.where(legal, t_slp.exp(), torch.zeros_like(t_slp))
     pol_kl = (t_p * (t_slp - safe_logp)).sum(-1).mean()
+    if soft_kl_w > 0.0 and t_soft_logp is not None and soft_temp > 0.0:
+        _, s_slp, _ = _safe_policy_probs(logits / float(soft_temp), legal)
+        ts_slp = t_soft_logp.float()
+        ts_p = torch.where(legal, ts_slp.exp(), torch.zeros_like(ts_slp))
+        pol_kl = pol_kl + float(soft_kl_w) * (float(soft_temp) ** 2) * (ts_p * (ts_slp - s_slp)).sum(-1).mean()
     val_ce = -(t_probs.float() * F.log_softmax(val_logits.float(), dim=-1)).sum(-1).mean()
     loss = pol_kl + value_weight * val_ce
 
@@ -723,9 +740,11 @@ def measure_trunk_grad_split(
     """Compute exact L2 gradient norm pull into trunk (and optional hist_gru) from each head separately,
     plus relative pull shares and cosine similarity cos(g_policy, g_value)."""
     trunk_params = [p for p in model.blocks.parameters() if p.requires_grad]
+    if hasattr(model, "enc_blocks") and model.enc_blocks is not None:
+        trunk_params = [p for p in model.enc_blocks.parameters() if p.requires_grad] + trunk_params
     hist_params = (
         [p for m in (model.hist_in_proj, model.hist_gru, model.hist_norm, model.hist_out_proj) if m is not None for p in m.parameters() if p.requires_grad]
-        if model.hist_gru is not None
+        if getattr(model, "hist_gru", None) is not None
         else []
     )
     legal = legal_u8 > 0
@@ -1822,6 +1841,7 @@ class DistillCollectorV13:
         turns: int,
         *,
         collect_priv: bool = True,
+        collect_soft: bool = False,
         teacher_fn=None,
         student_pol_fn=None,
     ):
@@ -1829,7 +1849,11 @@ class DistillCollectorV13:
         self.device = device
         self.turns = turns
         self.collect_priv = collect_priv
-        self.teacher_stateless = getattr(teacher.cfg, "arch", "") in ("loxias", "oak_rby5")
+        self.collect_soft = collect_soft
+        t_arch = getattr(teacher.cfg, "arch", "")
+        self.teacher_hist_d = int(getattr(teacher.cfg, "hist_gru_d", 0))
+        self.teacher_is_modern = t_arch in ("loxias", "oak_rby5", "oak_nano", "oak_perceiver")
+        self.teacher_stateless = self.teacher_is_modern and (self.teacher_hist_d == 0)
         self.teacher_fn = teacher_fn or _distill_teacher_stateless
         self.student_pol_fn = student_pol_fn or _act_v13_pol
 
@@ -1840,7 +1864,12 @@ class DistillCollectorV13:
         self.R, self.G = R, G
         self.workers = [_LaneWorker(e) for e in self.envs]
         self.obs = [e.reset() for e in self.envs]
-        self.h_t = None if self.teacher_stateless else torch.zeros(R, teacher.cfg.d, device=device)
+        if self.teacher_hist_d > 0:
+            self.h_t = torch.zeros(R, self.teacher_hist_d, device=device)
+        elif not self.teacher_stateless:
+            self.h_t = torch.zeros(R, teacher.cfg.d, device=device)
+        else:
+            self.h_t = None
 
         T = turns
         self.buf = {
@@ -1855,6 +1884,8 @@ class DistillCollectorV13:
             "t_safe_logp": torch.zeros(T, R, e0.SLOTS, dtype=torch.float32, device=device),
             "t_probs": torch.zeros(T, R, 3, dtype=torch.float16, device=device),
         }
+        if collect_soft:
+            self.buf["t_soft_logp"] = torch.zeros(T, R, e0.SLOTS, dtype=torch.float16, device=device)
         if collect_priv:
             self.buf["priv_ids"] = torch.zeros(T, R, e0.PRIV_IDS, dtype=torch.int16, device=device)
             self.buf["priv_floats"] = torch.zeros(T, R, e0.PRIV_FLOATS, dtype=torch.float16, device=device)
@@ -1878,6 +1909,7 @@ class DistillCollectorV13:
         dagger_prob: float = 0.0,
         teacher_temp: float = 1.25,
         target_temp: float = 1.5,
+        soft_temp: float = 2.0,
     ) -> tuple[dict, int]:
         teacher.eval()
         student.eval()
@@ -1915,6 +1947,14 @@ class DistillCollectorV13:
 
                 if self.teacher_stateless:
                     tl, tv = self.teacher_fn(teacher, ids, floats, legal_s, amp)
+                elif self.teacher_hist_d > 0:
+                    with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=amp):
+                        ht_prev = torch.where(first[:, None], torch.zeros_like(self.h_t[r0:r1]), self.h_t[r0:r1])
+                        tl, tv, ht_new = teacher(
+                            ids, floats.bfloat16() if amp else floats, legal_s,
+                            h_in=ht_prev, seq_len=1, return_h=True, hard_mask=False,
+                        )
+                        self.h_t[r0:r1] = torch.where(valid[:, None], ht_new.float(), ht_prev)
                 else:
                     with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=amp):
                         ev, nev = trim_events(_to(raw["events"]), _to(raw["n_events"]))
@@ -1930,6 +1970,9 @@ class DistillCollectorV13:
                 tl_tgt = (tl / target_temp) if (target_temp > 0.0 and target_temp != 1.0) else tl
                 _, t_safe_logp, _ = _safe_policy_probs(tl_tgt, legal_b)
                 t_probs = torch.softmax(tv, dim=-1)
+                if self.collect_soft:
+                    tl_soft = (tl / soft_temp) if (soft_temp > 0.0 and soft_temp != 1.0) else tl
+                    _, t_soft_slp, _ = _safe_policy_probs(tl_soft, legal_b)
 
                 tl_act = (tl / teacher_temp) if (teacher_temp > 0.0 and teacher_temp != 1.0) else tl
                 ns = n_stu_lane[i]
@@ -1955,6 +1998,8 @@ class DistillCollectorV13:
                 b["first"][t, r0:r1] = first
                 b["t_safe_logp"][t, r0:r1] = t_safe_logp
                 b["t_probs"][t, r0:r1] = t_probs.half()
+                if self.collect_soft:
+                    b["t_soft_logp"][t, r0:r1] = t_soft_slp.half()
                 if self.collect_priv:
                     b["priv_ids"][t, r0:r1] = priv_ids_t
                     b["priv_floats"][t, r0:r1] = priv_fl_t
@@ -2087,8 +2132,8 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
     teams, shares = parse_team_mix(args.teams_a, args.teams_b, args.teams_c, args.shares)
 
     teacher, teacher_player = _load_distill_teacher(args.teacher, device)
-    student = OakRby5Model(cfg).to(device)
-    ema = OakRby5Model(cfg).to(device).eval().requires_grad_(False)
+    student = build_v13_model(cfg).to(device)
+    ema = build_v13_model(cfg).to(device).eval().requires_grad_(False)
     ema.load_state_dict(student.state_dict())
 
     opt = make_optimizer(
@@ -2124,7 +2169,7 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
     student_pol_fn = _act_v13_pol
     step_fn = flat_distill_step_v13
     if do_compile:
-        if getattr(teacher.cfg, "arch", "") in ("loxias", "oak_rby5"):
+        if getattr(teacher.cfg, "arch", "") in ("loxias", "oak_rby5", "oak_nano", "oak_perceiver") and int(getattr(teacher.cfg, "hist_gru_d", 0)) == 0:
             teacher_fn = torch.compile(_distill_teacher_stateless)
         student_pol_fn = torch.compile(_act_v13_pol)
         step_fn = torch.compile(flat_distill_step_v13)
@@ -2134,16 +2179,17 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
         args.games, n_threads, args.seed, args.tables, teams,
         lanes=args.lanes, shares=shares, max_turns=args.max_turns,
     )
-    if getattr(teacher.cfg, "arch", "") in ("loxias", "oak_rby5"):
+    if getattr(teacher.cfg, "arch", "") in ("loxias", "oak_rby5", "oak_nano", "oak_perceiver"):
         for e in envs:
             e.set_skip_events(True)
 
     pb = param_breakdown(student)
+    soft_str = f" soft_kl={args.soft_kl_w:g}@T={args.soft_temp:g}" if args.soft_kl_w > 0.0 else ""
     log(
         out_dir,
-        f"v13 distill: OakRby5Model {pb['total']:,} params (inp={pb['inputs']/1e6:.2f}M trunk={pb['trunk']/1e6:.2f}M "
+        f"v13 distill: {type(student).__name__} {pb['total']:,} params (inp={pb['inputs']/1e6:.2f}M trunk={pb['trunk']/1e6:.2f}M "
         f"core={pb['core_heads']/1e6:.2f}M aux={pb['aux_heads']/1e6:.2f}M) | teacher={args.teacher} "
-        f"T_act={args.teacher_temp} T_tgt={args.target_temp} iters={args.iterations} "
+        f"T_act={args.teacher_temp} T_tgt={args.target_temp} val_w={args.distill_val_w}{soft_str} iters={args.iterations} "
         f"opt={args.optimizer} lr={args.distill_lr:.1e}->{args.distill_lr_min:.1e} bs={args.microbatch} | "
         f"{args.games}x{args.turns} on {device} ({n_threads}t)",
     )
@@ -2151,6 +2197,7 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
     col = DistillCollectorV13(
         envs, device, teacher, args.turns,
         collect_priv=(cfg.belief_head and args.bel_w > 0.0),
+        collect_soft=(args.soft_kl_w > 0.0),
         teacher_fn=teacher_fn, student_pol_fn=student_pol_fn,
     )
     gen = torch.Generator(device=device).manual_seed(args.seed + 1000 + start_it)
@@ -2172,6 +2219,7 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
             b, g_done = col.run(
                 teacher, student, amp, gen,
                 dagger_prob=dagger_p, teacher_temp=args.teacher_temp, target_temp=args.target_temp,
+                soft_temp=args.soft_temp,
             )
             t1 = time.perf_counter()
             total_games += g_done
@@ -2188,6 +2236,7 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
             f_leg = b["legal"].reshape(-1, b["legal"].shape[-1])[idx_flat]
             f_tslp = b["t_safe_logp"].reshape(-1, b["t_safe_logp"].shape[-1])[idx_flat]
             f_tp = b["t_probs"].reshape(-1, 3)[idx_flat]
+            f_tsoft = b["t_soft_logp"].reshape(-1, b["t_soft_logp"].shape[-1])[idx_flat] if "t_soft_logp" in b else None
             f_ppu = pp_u.reshape(-1, 4, 2)[idx_flat]
             f_ppm = pp_m.reshape(-1, 3)[idx_flat]
             f_ppok = pp_ok.reshape(-1)[idx_flat]
@@ -2218,6 +2267,8 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
                     f_pids[sl] if f_pids is not None else None,
                     f_pfl[sl] if f_pfl is not None else None,
                     amp=amp, value_weight=args.distill_val_w, pp_w=args.pp_w, bel_w=args.bel_w,
+                    t_soft_logp=f_tsoft[sl] if f_tsoft is not None else None,
+                    soft_temp=args.soft_temp, soft_kl_w=args.soft_kl_w,
                 )
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
@@ -2347,8 +2398,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     eval_jsonl = out_dir / "eval.jsonl"
     teams, shares = parse_team_mix(args.teams_a, args.teams_b, args.teams_c, args.shares)
 
-    model = OakRby5Model(cfg).to(device)
-    ema = OakRby5Model(cfg).to(device).eval().requires_grad_(False)
+    model = build_v13_model(cfg).to(device)
+    ema = build_v13_model(cfg).to(device).eval().requires_grad_(False)
 
     opt = make_optimizer(
         model, kind=args.optimizer, lr=args.lr_ceil, weight_decay=args.weight_decay,
@@ -2476,7 +2527,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     # R-NaD (DeepNash, Perolat et al. Science 2022) periodically refreshed frozen reference policy pi_ref
     ref_model = None
     if args.rnad_eta > 0.0:
-        ref_model = OakRby5Model(cfg).to(device).eval().requires_grad_(False)
+        ref_model = build_v13_model(cfg).to(device).eval().requires_grad_(False)
         if resumed:
             ck_ref = torch.load(latest_path, map_location="cpu", weights_only=False).get("ref_model")
             ref_model.load_state_dict(ck_ref if ck_ref is not None else ema.state_dict())
@@ -2485,7 +2536,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
 
     # Optional light recent opponent pool (off by default: pool_frac=0.0 = 100% latest SP exact oak)
     pool_snaps: list[tuple[int, dict]] = []
-    pool_model = OakRby5Model(cfg).to(device).eval().requires_grad_(False) if args.pool_frac > 0.0 else None
+    pool_model = build_v13_model(cfg).to(device).eval().requires_grad_(False) if args.pool_frac > 0.0 else None
     pool_cur_iter = -1
     if pool_model is not None:
         pool_snaps.append((start_it, {k: v.detach().cpu().clone() for k, v in ema.state_dict().items()}))
@@ -2503,6 +2554,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         else f"{args.lr_schedule}(s0={args.start_step:g})"
     )
     hist_str = f" hist={cfg.hist_gru_d}(bptt={args.bptt_len})" if cfg.hist_gru_d > 0 else ""
+    lat_str = f" lat={cfg.d_lat}x{cfg.lat_layers}(H={cfg.lat_heads},ff={cfg.lat_ff})" if getattr(cfg, "arch", "") == "oak_perceiver" else ""
     plr_cfg_str = (
         f" plr(p={args.midgame_reset_frac:.2f},cap={args.midgame_cap},b={args.midgame_beta:g},r={args.midgame_rho:g})"
         if args.midgame_reset_frac > 0.0
@@ -2512,7 +2564,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     dclip_cfg_str = f" dclip={args.dual_clip:g}" if args.dual_clip > 1.0 else ""
     log(
         out_dir,
-        f"v13 RL: OakRby5Model {pb['total']:,} params (d={cfg.d} L={cfg.layers} H={cfg.heads} ff={cfg.ff} "
+        f"v13 RL: {type(model).__name__} {pb['total']:,} params (d={cfg.d} L={cfg.layers} H={cfg.heads} ff={cfg.ff}{lat_str} "
         f"emb={cfg.emb} pair_bias={cfg.pair_bias} obs_v2={cfg.extra_obs_v2}{hist_str} qh={cfg.q_head} pp_aux={cfg.pp_aux}@{cfg.aux_trunk_scale} "
         f"bel_detach={cfg.belief_head}) | opt={args.optimizer}(wd={args.weight_decay}) sched={sched_str} "
         f"mb={args.minibatch}/ub={args.microbatch} kl={args.kl_coef} vf={args.vf_coef} q={args.q_coef} "
@@ -3089,14 +3141,15 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "diverse_auto_generate", "diverse_n_mutated", "diverse_n_random",
     },
     "arch": {
-        "d", "layers", "heads", "ff", "emb",
+        "arch", "d", "layers", "heads", "ff", "emb",
+        "d_lat", "lat_layers", "lat_heads", "lat_ff",
         "qk_norm", "manual_attn", "pair_bias", "extra_obs_v2", "hist_gru_d",
         "q_head", "pp_aux", "belief_head", "aux_trunk_scale",
     },
     "distill": {
         "enabled", "teacher", "iterations", "games", "turns", "microbatch",
         "optimizer", "muon_lr_ratio", "lr", "lr_min", "val_weight",
-        "teacher_temp", "target_temp", "eval_temp", "eval_every", "eval_games",
+        "teacher_temp", "target_temp", "soft_temp", "soft_kl_w", "eval_temp", "eval_every", "eval_games",
         "stop_score", "stop_confirm",
     },
     "rl": {
@@ -3169,7 +3222,7 @@ def load_v13_config(path: str | Path, mode: str) -> tuple[dict, dict]:
         if k in tm:
             d[k] = tm[k]
 
-    for k in ("d", "layers", "heads", "ff", "emb", "aux_trunk_scale", "extra_obs_v2", "hist_gru_d"):
+    for k in ("arch", "d", "layers", "heads", "ff", "emb", "d_lat", "lat_layers", "lat_heads", "lat_ff", "aux_trunk_scale", "extra_obs_v2", "hist_gru_d"):
         if k in ar:
             d[k] = ar[k]
     for flag, dest in (
@@ -3202,6 +3255,8 @@ def load_v13_config(path: str | Path, mode: str) -> tuple[dict, dict]:
             "val_weight": "distill_val_w",
             "teacher_temp": "teacher_temp",
             "target_temp": "target_temp",
+            "soft_temp": "soft_temp",
+            "soft_kl_w": "soft_kl_w",
             "eval_temp": "eval_temp",
             "eval_every": "eval_every",
             "eval_games": "eval_games",
@@ -3232,12 +3287,17 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--config", default="", help="Path to TOML config file (e.g. selfplay/configs/v13_oak.toml)")
     ap.add_argument("--mode", choices=["rl", "distill"], default="rl")
 
-    # Architecture (OakRby5Config)
+    # Architecture (OakRby5Config / OakTinyConfig)
+    ap.add_argument("--arch", choices=["oak_rby5", "oak_nano", "oak_perceiver"], default="oak_rby5")
     ap.add_argument("--d", type=int, default=512)
     ap.add_argument("--layers", type=int, default=6)
     ap.add_argument("--heads", type=int, default=8)
     ap.add_argument("--ff", type=int, default=1024)
     ap.add_argument("--emb", type=int, default=64)
+    ap.add_argument("--d-lat", type=int, default=128)
+    ap.add_argument("--lat-layers", type=int, default=4)
+    ap.add_argument("--lat-heads", type=int, default=4)
+    ap.add_argument("--lat-ff", type=int, default=256)
     ap.add_argument("--no-qk-norm", action="store_true")
     ap.add_argument("--no-manual-attn", action="store_true")
     ap.add_argument("--no-pair-bias", action="store_true")
@@ -3274,6 +3334,8 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--teacher", default="selfplay/models/soup_second_half.pt")
     ap.add_argument("--teacher-temp", type=float, default=1.25)
     ap.add_argument("--target-temp", type=float, default=1.5)
+    ap.add_argument("--soft-temp", type=float, default=2.0)
+    ap.add_argument("--soft-kl-w", type=float, default=0.0)
     ap.add_argument("--eval-temp", type=float, default=0.0)
     ap.add_argument("--distill-lr", type=float, default=3e-4)
     ap.add_argument("--distill-lr-min", type=float, default=3e-5)
@@ -3413,22 +3475,38 @@ def main() -> None:
         torch.set_float32_matmul_precision("high")
     torch.manual_seed(args.seed)
 
-    cfg = OakRby5Config(
-        d=args.d,
-        layers=args.layers,
-        heads=args.heads,
-        ff=args.ff,
-        emb=args.emb,
-        qk_norm=not args.no_qk_norm,
-        manual_attn=not args.no_manual_attn,
-        pair_bias=not args.no_pair_bias,
-        extra_obs_v2=bool(args.extra_obs_v2),
-        q_head=not args.no_q_head,
-        pp_aux=not args.no_pp_aux,
-        belief_head=not args.no_belief_head,
-        aux_trunk_scale=args.aux_trunk_scale,
-        hist_gru_d=int(args.hist_gru_d),
-    )
+    if args.arch in ("oak_nano", "oak_perceiver"):
+        cfg = OakTinyConfig(
+            arch=args.arch,
+            d=args.d,
+            layers=args.layers,
+            heads=args.heads,
+            ff=args.ff,
+            d_lat=args.d_lat,
+            lat_layers=args.lat_layers,
+            lat_heads=args.lat_heads,
+            lat_ff=args.lat_ff,
+            emb=args.emb,
+            qk_norm=not args.no_qk_norm,
+            manual_attn=not args.no_manual_attn,
+        )
+    else:
+        cfg = OakRby5Config(
+            d=args.d,
+            layers=args.layers,
+            heads=args.heads,
+            ff=args.ff,
+            emb=args.emb,
+            qk_norm=not args.no_qk_norm,
+            manual_attn=not args.no_manual_attn,
+            pair_bias=not args.no_pair_bias,
+            extra_obs_v2=bool(args.extra_obs_v2),
+            q_head=not args.no_q_head,
+            pp_aux=not args.no_pp_aux,
+            belief_head=not args.no_belief_head,
+            aux_trunk_scale=args.aux_trunk_scale,
+            hist_gru_d=int(args.hist_gru_d),
+        )
     if args.mode == "distill":
         run_distill(args, cfg, out_dir, device, amp)
     else:

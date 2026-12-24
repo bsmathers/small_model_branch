@@ -847,6 +847,199 @@ def test_8_recurrent_hist_gru_and_plr_midgame_curriculum():
     )
 
 
+def test_9_oak_tiny_1m_models_distill_rl_and_search():
+    """Verify OakNano-1M & OakPerceiver-1M: ~1.0M params, strict current-position invariance, S_4xS_5xS_6 equivariance,
+    Muon param split, fast paths, Stage-0 soft-KL distill (incl. recurrent teacher), Stage-1 PPO, evaluate.py,
+    oak_search StatelessNetRunner, and strict TOML config validation."""
+    import tempfile
+    from dataclasses import asdict
+    import torch.nn.functional as F
+    from muon import _is_muon_param, split_muon_param_groups
+    from oak_rby5_model import _safe_policy_probs
+    from oak_search import StatelessNetRunner
+    from oak_tiny_models import OakNanoModel, OakPerceiverModel, OakTinyConfig
+    from train_v13_oak import (
+        DistillCollectorV13,
+        build_v13_model,
+        flat_distill_step_v13,
+        flat_rl_step_v13,
+        make_envs,
+        measure_trunk_grad_split,
+        parse_args_with_config,
+    )
+
+    torch.manual_seed(909)
+    cfg_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs"))
+    nano_toml = os.path.join(cfg_dir, "oak_nano_1m.toml")
+    perc_toml = os.path.join(cfg_dir, "oak_perceiver_1m.toml")
+    assert os.path.isfile(nano_toml) and os.path.isfile(perc_toml)
+
+    # 9a. Strict TOML validation (distill + rl) & exact ~1.0M param counts
+    for toml_path, exp_arch, exp_cls, lo_p, hi_p in [
+        (nano_toml, "oak_nano", OakNanoModel, 950_000, 1_150_000),
+        (perc_toml, "oak_perceiver", OakPerceiverModel, 950_000, 1_150_000),
+    ]:
+        ad = parse_args_with_config(["/tmp/tiny_d", "--config", toml_path, "--mode", "distill"])
+        ar = parse_args_with_config(["/tmp/tiny_r", "--config", toml_path, "--mode", "rl"])
+        assert ad.arch == exp_arch and ar.arch == exp_arch
+        assert ad.soft_temp == 2.0 and ad.soft_kl_w == 0.25 and ad.distill_val_w == 1.5
+        assert ar.iterations == 250 and ar.games_per_iter == 4096 and ar.cooldown_from == 201 and ar.cooldown_iters == 50
+        assert ar.no_q_head is True and ar.q_coef == 0.0 and ar.pp_w == 0.0 and ar.bel_w == 0.0
+        cfg = OakTinyConfig(
+            arch=ar.arch, d=ar.d, layers=ar.layers, heads=ar.heads, ff=ar.ff,
+            d_lat=ar.d_lat, lat_layers=ar.lat_layers, lat_heads=ar.lat_heads, lat_ff=ar.lat_ff, emb=ar.emb,
+        )
+        m = build_v13_model(cfg).eval()
+        assert isinstance(m, exp_cls)
+        pb = param_breakdown(m)
+        assert lo_p <= pb["total"] <= hi_p and pb["aux_heads"] == 0, (exp_arch, pb)
+        # Verify Muon keeps embeddings + policy/value heads in AdamW
+        for name, p in m.named_parameters():
+            if any(k in name for k in ("_emb.", "policy_q.", "key_move.", "key_switch.", "value_head.")):
+                assert not _is_muon_param(name, p), f"{exp_arch}: {name} should stay in AdamW"
+        groups = split_muon_param_groups(m, lr=1.5e-3, muon_lr_ratio=1.5)
+        assert any(g.get("use_muon") for g in groups) and any(not g.get("use_muon") for g in groups)
+
+    # 9b. Strict current-position invariance + S_4 x S_5 x S_6 equivariance + fast-path parity
+    ids, floats, legal = _make_realistic_obs(4, seed=91)
+    for cfg in [
+        OakTinyConfig(arch="oak_nano", d=64, layers=2, heads=4, ff=128, emb=16),
+        OakTinyConfig(arch="oak_perceiver", d=64, layers=1, heads=4, ff=128, d_lat=64, lat_layers=2, lat_heads=4, lat_ff=128, emb=16),
+    ]:
+        m = build_v13_model(cfg).eval()
+        with torch.no_grad():
+            pol0, val0 = m(ids, floats, legal, hard_mask=False)
+            pol_fast, v_none = m(ids, floats, legal, policy_only=True, hard_mask=False)
+            val_fast = m(ids, floats, legal, value_only=True)
+            val_dir = m.forward_value(ids, floats, legal)
+        assert v_none is None
+        assert (pol_fast - pol0).abs().max().item() < 1e-5, f"{cfg.arch} policy_only mismatch"
+        assert (val_fast - val0).abs().max().item() < 1e-5, f"{cfg.arch} value_only mismatch"
+        assert (val_dir - val0).abs().max().item() < 1e-5, f"{cfg.arch} forward_value mismatch"
+
+        # Mutate 6x6 damage matrix [175:463] and v12 3-turn history ring buffer [556:592]: MUST be exact 0.0!
+        fl_mut = floats.clone()
+        fl_mut[:, 175:463] = torch.randn(4, 288) * 9.0
+        fl_mut[:, 556:592] = torch.randn(4, 36) * 9.0
+        with torch.no_grad():
+            pol_mut, val_mut = m(ids, fl_mut, legal, hard_mask=False)
+        assert (pol_mut - pol0).abs().max().item() == 0.0, f"{cfg.arch} leaked damage/history into policy!"
+        assert (val_mut - val0).abs().max().item() == 0.0, f"{cfg.arch} leaked damage/history into value!"
+
+        # S_4 active moves
+        mp = torch.tensor([2, 0, 3, 1])
+        ids_m, fl_m, leg_m = ids.clone(), floats.clone(), legal.clone()
+        ids_m[:, 12:16] = ids[:, 12:16][:, mp]
+        fl_m[:, 6:10] = floats[:, 6:10][:, mp]
+        fl_m[:, 532:536] = floats[:, 532:536][:, mp]
+        leg_m[:, 0:4] = legal[:, 0:4][:, mp]
+        with torch.no_grad():
+            pm, vm = m(ids_m, fl_m, leg_m, hard_mask=False)
+        assert max((vm - val0).abs().max().item(), (pm[:, :4] - pol0[:, :4][:, mp]).abs().max().item()) < 1e-4
+
+        # S_5 own bench
+        bp = torch.tensor([0, 3, 5, 1, 4, 2])
+        b_act = torch.tensor([2, 4, 0, 3, 1])
+        ids_b, fl_b, leg_b = ids.clone(), floats.clone(), legal.clone()
+        ids_b[:, 0:6] = ids[:, 0:6][:, bp]
+        ids_b[:, 6:12] = ids[:, 6:12][:, bp]
+        ids_b[:, 12:36] = ids[:, 12:36].view(4, 6, 4)[:, bp].reshape(4, 24)
+        fl_b[:, 0:60] = floats[:, 0:60].view(4, 6, 10)[:, bp].reshape(4, 60)
+        fl_b[:, 463:475] = floats[:, 463:475].view(4, 6, 2)[:, bp].reshape(4, 12)
+        fl_b[:, 526:532] = floats[:, 526:532][:, bp]
+        fl_b[:, 532:556] = floats[:, 532:556].view(4, 6, 4)[:, bp].reshape(4, 24)
+        leg_b[:, 4:9] = legal[:, 4:9][:, b_act]
+        with torch.no_grad():
+            pb_, vb_ = m(ids_b, fl_b, leg_b, hard_mask=False)
+        assert max((vb_ - val0).abs().max().item(), (pb_[:, 4:9] - pol0[:, 4:9][:, b_act]).abs().max().item()) < 1e-4
+
+        # S_6 opp mons
+        op = torch.tensor([4, 2, 5, 0, 3, 1])
+        ids_o, fl_o = ids.clone(), floats.clone()
+        ids_o[:, 36:42] = ids[:, 36:42][:, op]
+        ids_o[:, 42:48] = ids[:, 42:48][:, op]
+        ids_o[:, 48:72] = ids[:, 48:72].view(4, 6, 4)[:, op].reshape(4, 24)
+        fl_o[:, 60:102] = floats[:, 60:102].view(4, 6, 7)[:, op].reshape(4, 42)
+        fl_o[:, 475:511] = floats[:, 475:511].view(4, 6, 6)[:, op].reshape(4, 36)
+        with torch.no_grad():
+            po, vo = m(ids_o, fl_o, legal, hard_mask=False)
+        assert max((vo - val0).abs().max().item(), (po - pol0).abs().max().item()) < 1e-4
+
+        # 9c. Soft-KL distill step + PPO RL step + gradient audit + save/load + StatelessNetRunner
+        m.train()
+        m.zero_grad()
+        _, t_slp, _ = _safe_policy_probs(torch.randn(4, 9), legal > 0)
+        _, t_soft_lp, _ = _safe_policy_probs(torch.randn(4, 9) / 2.0, legal > 0)
+        t_pr = F.softmax(torch.randn(4, 3), dim=-1)
+        dl, _ = flat_distill_step_v13(
+            m, ids, floats, legal, t_slp, t_pr, None, None, None, None, None,
+            amp=False, value_weight=1.5, pp_w=0.0, bel_w=0.0,
+            t_soft_logp=t_soft_lp, soft_temp=2.0, soft_kl_w=0.25,
+        )
+        assert torch.isfinite(dl) and dl.item() > 0.0
+        dl.backward()
+
+        m.zero_grad()
+        act = legal.float().argmax(dim=-1)
+        adv = torch.randn(4)
+        tgt_v = F.softmax(torch.randn(4, 3), dim=-1)
+        q_tgt = torch.full((4,), 0.5)
+        rl_l, *_ = flat_rl_step_v13(
+            m, ids, floats, legal, act, t_slp, adv, tgt_v, q_tgt, torch.ones(4),
+            None, None, None, None, None,
+            amp=False, clip=0.20, policy_coef=1.0, vf_coef=1.0, kl_coef=0.10,
+            magnet_t=torch.tensor(0.005), q_coef=0.0, pp_w=0.0, bel_w=0.0,
+            dual_clip=3.0, rnad_eta=0.02, ref_safe_logp=t_slp,
+        )
+        assert torch.isfinite(rl_l)
+        rl_l.backward()
+
+        gs = measure_trunk_grad_split(
+            m, ids, floats, legal, act, t_slp, adv, tgt_v, q_tgt,
+            None, None, None, None, None,
+            amp=False, clip=0.20, kl_coef=0.10, magnet_t=torch.tensor(0.005),
+            q_coef=0.0, pp_w=0.0, bel_w=0.0,
+        )
+        assert gs["p"] > 0.0 and gs["v"] > 0.0 and gs["q"] == 0.0 and "hist_p" not in gs, gs
+
+        # Save + reload via evaluate.load_selfplay + wrap in oak_search.StatelessNetRunner
+        m.eval()
+        with tempfile.NamedTemporaryFile(suffix=".pt") as tf:
+            torch.save({"cfg": asdict(cfg), "ema": m.state_dict()}, tf.name)
+            m_ld = evalmod.load_selfplay(tf.name, torch.device("cpu"))
+            assert type(m_ld) is type(m)
+            pl_ld = evalmod.SelfPlayPlayer(m_ld)
+            assert pl_ld.stateless and not pl_ld.needs_events
+            runner = StatelessNetRunner(m_ld, torch.device("cpu"), batch_size=4, compile_mode="off")
+            v_run = runner.value(ids, floats, legal)
+            p_run = runner.policy(ids, floats, legal)
+            assert v_run.shape == (4,) and p_run.shape == (4, 9) and torch.isfinite(v_run).all()
+
+    # 9d. Live DistillCollectorV13 with recurrent OakRby5Model teacher -> OakPerceiverModel student + evalmod.play
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    tables = os.path.join(root, "selfplay", "data", "tables")
+    teams_dir = os.path.join(root, "selfplay", "teams", "superpool", "gen1ou")
+    if os.path.isdir(tables) and os.path.isdir(teams_dir):
+        t_rec = OakRby5Model(OakRby5Config(d=64, layers=1, heads=4, ff=128, emb=16, hist_gru_d=32, q_head=True, pp_aux=False, belief_head=False)).eval()
+        s_perc = OakPerceiverModel(OakTinyConfig(arch="oak_perceiver", d=64, layers=1, heads=4, ff=128, d_lat=64, lat_layers=2, lat_heads=4, lat_ff=128, emb=16)).eval()
+        s_nano = OakNanoModel(OakTinyConfig(arch="oak_nano", d=64, layers=2, heads=4, ff=128, emb=16)).eval()
+        envs = make_envs(8, 2, 123, tables, (teams_dir,), lanes=2, max_turns=40)
+        col = DistillCollectorV13(envs, torch.device("cpu"), t_rec, turns=6, collect_priv=False, collect_soft=True)
+        try:
+            b, _ = col.run(t_rec, s_perc, amp=False, gen=torch.Generator().manual_seed(7), dagger_prob=0.5, soft_temp=2.0)
+            assert "t_soft_logp" in b and b["valid"].any()
+        finally:
+            col.close()
+        r_ev = evalmod.play(
+            evalmod.SelfPlayPlayer(s_nano), evalmod.SelfPlayPlayer(s_perc),
+            games=4, tables=tables, teams=(teams_dir,), threads=2, seed=99, temperature=0.0,
+            device=torch.device("cpu"), amp=False, max_turns=40,
+        )
+        assert r_ev["games"] == 4 and r_ev["invalid_actions"] == 0, r_ev
+
+    print("[PASS] test_9 OakNano-1M & OakPerceiver-1M (params, 0.00 leak, S_4xS_5xS_6, Muon, soft-KL distill, RL, eval & search)!")
+
+
 if __name__ == "__main__":
     test_1_params_and_fast_paths()
     test_2_permutation_equivariance()
@@ -856,4 +1049,5 @@ if __name__ == "__main__":
     test_6_exact_oak_complete_games()
     test_7_extra_obs_v2_shrink_perturb_and_eg1v1()
     test_8_recurrent_hist_gru_and_plr_midgame_curriculum()
+    test_9_oak_tiny_1m_models_distill_rl_and_search()
     print("\nALL v13 OAK TESTS PASSED!")

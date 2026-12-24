@@ -1,0 +1,212 @@
+# OakPerceiver-1M: 1-layer 18-token matchup encoder + 4-layer 4-token latent Transformer (~1.07M params, ~12M FLOPs/node).
+#
+# Architecture constraints:
+#   - Inputs : STRICTLY current battle position (species, moves, PP, HP, status/sleep, boosts, field/clauses,
+#              public reveal flags + static constant Gen 1 lookup tables). ZERO 6x6 damage matrix, ZERO K=16
+#              set-posterior einsum, ZERO 3-turn history ring buffer, ZERO recurrence.
+#   - Core   : Layer 0 full 18x18 matchup cross-attention (d=128, H=4, ff=256), then 4 deep latent Transformer layers
+#              over [CLS, FIELD, OUR_ACTIVE, OPP_ACTIVE] (d_lat=128, H=4, d_head=32, ff=256) -> ~2.3x fewer FLOPs/node
+#              than OakNano-1M at matched ~1.07M parameter count, 100% power-of-2 Tensor Core aligned.
+#   - Outputs: Policy logits [9] (bilinear Q.K against Layer-0 move/switch keys) + 3-class W/D/L Value logits [3] on [CLS].
+#   - Exact S_4 x S_5 x S_6 permutation equivariance.
+#
+# Training pipeline (~1M-game RL polish after Stage-0 distillation):
+#   - Stage 0: 80-iter Muon DAgger distillation from strong 19.5M teacher with T=1 sharp KL + T=2 Hinton dark-knowledge KL
+#              and 1.5x value-calibration weight.
+#   - Stage 1: 250 iters x 4,096 complete games (= 1,024,000 games) KL-adaptive PPO + PLR middlegame curriculum
+#              + exact 1v1 Nash endgame rescoring + R-NaD + Dual-Clip PPO, with 50-iter 1-sqrt cooldown (201..250)
+#              -> automatic 5-checkpoint SWA (/root/work/oak_perceiver_1m/rl/swa.pt).
+#
+# Launch:
+#   bash selfplay/launch_v13_vast.sh run selfplay/configs/oak_perceiver_1m.toml
+#   bash selfplay/launch_v13_vast.sh status selfplay/configs/oak_perceiver_1m.toml
+#   bash selfplay/launch_v13_vast.sh eval "" selfplay/configs/oak_perceiver_1m.toml
+#   # Or run both 1M models sequentially (optionally overriding teacher to finished v13_oak_v4_midgame):
+#   bash selfplay/run_train_1m.sh both --teacher /root/work/v13_pure_oak/rl/swa.pt
+
+[paths]
+out_dir = "/root/work/oak_perceiver_1m"
+deps_dir = "/root/work/deps"
+inductor_cache = "/root/work/inductor_cache"
+triton_cache = "/root/work/triton_cache"
+tables = "selfplay/data/tables"
+init = ""
+
+[runtime]
+background = true
+compile = "auto"
+seed = 202
+threads = 0
+lanes = 2
+max_turns = 300
+
+[teams]
+teams_a = "selfplay/teams/superpool/gen1ou"
+teams_b = "selfplay/data/teams/hl_05_26/gen1ou"
+teams_c = "selfplay/teams/strong_teams2/gen1ou"
+shares = "1,1,1"
+team_exp3 = true
+team_exp3_gamma = 0.20
+team_exp3_floor = 0.08
+team_exp3_tau = 200000.0
+
+# Matched-tier diverse pools (reuses /root/work/diverse_teams/ or auto-generates on first launch)
+mutated_teams = "/root/work/diverse_teams/mutated_ou"
+mutated_frac = 0.20
+random_teams = "/root/work/diverse_teams/broad_random"
+random_frac = 0.20
+diverse_auto_generate = true
+diverse_n_mutated = 4000
+diverse_n_random = 4000
+
+[arch]
+arch = "oak_perceiver"
+d = 128
+layers = 1
+heads = 4
+ff = 256
+d_lat = 128
+lat_layers = 4
+lat_heads = 4
+lat_ff = 256
+emb = 32
+qk_norm = true
+manual_attn = true
+pair_bias = false
+extra_obs_v2 = false
+hist_gru_d = 0
+q_head = false
+pp_aux = false
+belief_head = false
+aux_trunk_scale = 0.0
+
+[distill]
+enabled = true
+teacher = "/root/work/v13_pure_oak/rl/swa.pt"
+iterations = 80
+games = 6144
+turns = 32
+microbatch = 4096
+optimizer = "muon"
+muon_lr_ratio = 1.5
+lr = 1.5e-3
+lr_min = 1.5e-4
+val_weight = 1.5
+teacher_temp = 1.0
+target_temp = 1.0
+soft_temp = 2.0
+soft_kl_w = 0.25
+eval_temp = 0.0
+eval_every = 20
+eval_games = 2000
+stop_score = 0.495
+stop_confirm = 2
+
+[rl]
+games = 4096
+turns = 32
+complete_games = true
+games_per_iter = 4096
+at_cap = "draw"
+
+# Start Stage 1 directly from distilled best.pt (no shrink+perturb)
+shrink_alpha = 1.0
+perturb_beta = 0.0
+bptt_len = 1
+
+# PLR middlegame curriculum + exact 1v1 endgame solver
+midgame_reset_frac = 0.20
+midgame_cap = 4096
+midgame_beta = 1.0
+midgame_rho = 0.10
+midgame_min_turn = 8
+midgame_min_alive = 2
+midgame_max_alive = 10
+eg_rescore = 10000
+ovo_per_step = 32
+
+minibatch = 12288
+microbatch = 4096
+optimizer = "adamw"
+weight_decay = 1.0e-4
+muon_lr_ratio = 0.5
+max_grad_norm = 0.50
+
+# KL-adaptive PPO LR schedule (higher LR ceiling appropriate for d=128 ~1M model)
+lr_schedule = "adaptive"
+lr_init = 1.5e-4
+lr_ceil = 4.0e-4
+lr_floor = 1.0e-5
+lr_warmup_iters = 10
+desired_kl = 0.005
+kl_lr_factor = 1.5
+kl_high_mult = 2.0
+kl_low_mult = 0.5
+start_step = 0.0
+schedule_decisions = 5000000.0
+lr_coef = 0.003
+lr_decay = 0.6
+
+magnet_kind = "attack_switch"
+magnet_coef = 0.05
+magnet_decay = 0.3
+magnet_ceil = 0.10
+magnet_floor = 0.005
+magnet_fixed = 0.005
+
+clip = 0.20
+dual_clip = 3.0
+rnad_eta = 0.02
+rnad_every = 100
+policy_coef = 1.0
+vf_coef = 1.0
+kl_coef = 0.10
+q_coef = 0.0
+q_td_mix = 0.0
+pp_w = 0.0
+bel_w = 0.0
+
+gamma = 1.0
+td_lambda = 0.60
+gae_lambda = 0.50
+timeout_loss = false
+adv_winsor = 0.0
+adv_target_rms = 0.0
+
+adv_filt_mode = "abs"
+q_spread_keep = 0.50
+q_spread_floor = 0.12
+q_spread_warmup = 15
+ht_top_frac = 0.35
+ht_low_frac = 0.25
+adv_filt_rate = 0.50
+adv_filt_thresh = 0.01
+
+pool_frac = 0.0
+pool_size = 8
+pool_every = 50
+pool_switch_every = 2
+
+ema = 0.98
+iterations = 250
+save_every = 50
+log_grad_split_every = 50
+
+# Built-in 50-iter 1-sqrt cooldown (iters 201..250 -> ~1.02M games total) + automatic 5-ckpt SWA
+cooldown_from = 201
+cooldown_iters = 50
+cooldown_save_every = 10
+stop_after_cooldown = true
+swa_last = 5
+
+[eval]
+every = 50
+games = 2000
+final_games = 4000
+opponents = [
+  "v13p=sp:/root/work/v13_pure_oak/rl/swa.pt",
+  "v11=sp:/root/work/v11/rl/swa.pt",
+  "base=sp:selfplay/models/soup_second_half.pt",
+  "v1=sp:selfplay/models/v1_ema_5500.pt",
+  "w10000=pv:selfplay/models/weights_10000.pt",
+]
