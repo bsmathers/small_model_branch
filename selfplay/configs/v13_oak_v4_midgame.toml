@@ -8,6 +8,9 @@
 #        - Residual injection into [FIELD] token (keeps N=18 tokens & exact S_4 x S_5 x S_6 symmetry)
 #        - Trained with contiguous K=8 truncated BPTT over complete trajectories
 #        - Warm-starts cleanly from stateless `swa.pt` via Shrink+Perturb (0.80 / 0.20)
+#   3. Anti-cycling + RNG-noise stability (zero extra heads):
+#        - R-NaD moving-magnet KL anchor (`rnad_eta = 0.02`, frozen `pi_ref <- ema` refreshed every 200 iters)
+#        - OpenAI Five / Ye et al. Dual-Clip PPO (`dual_clip = 3.0`) clamping negative-advantage ratio outliers
 #
 # Launch:
 #   bash selfplay/launch_v13_vast.sh run selfplay/configs/v13_oak_v4_midgame.toml
@@ -141,6 +144,9 @@ magnet_floor = 0.005
 magnet_fixed = 0.005
 
 clip = 0.20
+dual_clip = 3.0                                  # OpenAI Five Dual-Clip PPO: caps A < 0 outlier ratio spikes
+rnad_eta = 0.02                                  # R-NaD (DeepNash) reverse-KL anchor to periodically refreshed pi_ref
+rnad_every = 200                                 # refresh frozen pi_ref <- ema every 200 iters
 policy_coef = 1.0
 vf_coef = 1.0
 kl_coef = 0.10

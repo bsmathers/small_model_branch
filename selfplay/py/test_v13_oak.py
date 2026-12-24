@@ -704,6 +704,34 @@ def test_8_recurrent_hist_gru_and_plr_midgame_curriculum():
     a4 = parse_args_with_config(["/tmp/v13_v4_test", "--config", v4_cfg, "--mode", "rl"])
     assert a4.hist_gru_d == 128 and a4.bptt_len == 8
     assert abs(a4.midgame_reset_frac - 0.20) < 1e-9 and a4.midgame_cap == 4096 and a4.midgame_beta == 1.0 and abs(a4.midgame_rho - 0.10) < 1e-9
+    assert abs(a4.dual_clip - 3.0) < 1e-9 and abs(a4.rnad_eta - 0.02) < 1e-9 and a4.rnad_every == 200
+
+    # Verify OpenAI Five Dual-Clip PPO clamps extreme negative-advantage ratio spikes & R-NaD kl_ref activates cleanly
+    mr_sp.eval()
+    old_slp_ext = torch.full((4, 9), -5.0)  # forces ratio >> 3.0 on taken action
+    ref_logits = torch.linspace(0.0, 2.0, 9).unsqueeze(0).expand(4, 9)
+    ref_slp_diff = torch.where(legal[:4] > 0, torch.log_softmax(ref_logits.masked_fill(legal[:4] == 0, -1e4), dim=-1), 0.0)
+    neg_adv = torch.full((4,), -1.0)
+    tv4 = torch.full((4, 3), 1.0 / 3.0)
+    qt4 = torch.full((4,), 0.5)
+    w4 = torch.ones((4,))
+    act4 = torch.zeros((4,), dtype=torch.int16)
+    _, m_nodc = flat_rl_step_v13(
+        mr_sp, ids[:4], floats[:4], legal[:4], act4, old_slp_ext, neg_adv, tv4, qt4, w4,
+        None, None, None, None, None,
+        amp=False, clip=0.20, policy_coef=1.0, vf_coef=1.0, kl_coef=0.0,
+        magnet_t=torch.tensor(0.0), q_coef=0.0, pp_w=0.0, bel_w=0.0,
+        dual_clip=0.0, rnad_eta=0.0,
+    )
+    _, m_dc = flat_rl_step_v13(
+        mr_sp, ids[:4], floats[:4], legal[:4], act4, old_slp_ext, neg_adv, tv4, qt4, w4,
+        None, None, None, None, None,
+        amp=False, clip=0.20, policy_coef=1.0, vf_coef=1.0, kl_coef=0.0,
+        magnet_t=torch.tensor(0.0), q_coef=0.0, pp_w=0.0, bel_w=0.0,
+        dual_clip=3.0, rnad_eta=0.02, ref_safe_logp=ref_slp_diff,
+    )
+    assert float(m_nodc["pol"]) > 3.5 and abs(float(m_dc["pol"]) - 3.0) < 1e-4, (m_nodc["pol"], m_dc["pol"])
+    assert float(m_dc["kl_ref"]) > 0.0, m_dc["kl_ref"]
 
     # 8d. Live libpkrl integration: Zig snap_save/snap_restore + PLRMidgameArchive + CompleteGameCollector + BPTT PPO + evaluate.py
     repo = Path(__file__).resolve().parents[2]

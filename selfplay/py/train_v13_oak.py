@@ -518,10 +518,13 @@ def flat_rl_step_v13(
     pp_w: float,
     bel_w: float,
     magnet_kind: str = "attack_switch",
+    dual_clip: float = 0.0,
+    rnad_eta: float = 0.0,
+    ref_safe_logp: torch.Tensor | None = None,
     h_in: torch.Tensor | None = None,
     seq_len: int = 1,
 ):
-    """Single compiled oak-style PPO + Expected SARSA + capped Dual PP + detached belief step (supports K-step GRU BPTT)."""
+    """Single compiled oak-style PPO + Dual-Clip + R-NaD ref KL + Expected SARSA + capped Dual PP + detached belief step."""
     legal = legal_u8 > 0
     use_q = model.cfg.q_head and q_coef > 0.0
     use_aux = (model.cfg.pp_aux and pp_w > 0.0 and pp_usage_tgt is not None) or (
@@ -559,13 +562,22 @@ def flat_rl_step_v13(
     ratio = torch.exp((logp_a - old_a).clamp(-10.0, 10.0))
     clipped = torch.clamp(ratio, 1.0 - clip, 1.0 + clip)
     A = adv.float()
-    policy_loss = -(torch.min(A * ratio, A * clipped) * wn).mean()
+    surr = torch.min(A * ratio, A * clipped)
+    if dual_clip > 1.0:
+        # OpenAI Five / Ye et al. Dual-Clip PPO: caps unbounded negative-advantage spikes when ratio >> 1
+        surr = torch.where(A < 0.0, torch.maximum(surr, dual_clip * A), surr)
+    policy_loss = -(surr * wn).mean()
 
     kl_data = ((p * (safe_logp - old_safe_logp.float())).sum(-1) * wn).mean()
     kl_mag = ((p * (safe_logp - magnet_safe_logp(legal, magnet_kind))).sum(-1) * wn).mean()
     value_loss = (-(tgt_v.float() * F.log_softmax(val_logits.float(), dim=-1)).sum(-1) * wn).mean()
 
     loss = policy_coef * policy_loss + vf_coef * value_loss + kl_coef * kl_data + magnet_t * kl_mag
+
+    kl_ref = torch.zeros((), device=ids.device)
+    if rnad_eta > 0.0 and ref_safe_logp is not None:
+        kl_ref = ((p * (safe_logp - ref_safe_logp.float())).sum(-1) * wn).mean()
+        loss = loss + rnad_eta * kl_ref
 
     q_loss = torch.zeros((), device=ids.device)
     if use_q and q_taken is not None:
@@ -595,6 +607,7 @@ def flat_rl_step_v13(
         "bel": bel_loss.detach(),
         "kl_data": kl_data.detach(),
         "kl_mag": kl_mag.detach(),
+        "kl_ref": kl_ref.detach(),
         "H": (ent * wn).mean().detach(),
         "Hn": ((ent / torch.log(n_leg)) * wn).mean().detach(),
         "p99": ((pmax > 0.99).float() * wn).mean().detach(),
@@ -700,6 +713,9 @@ def measure_trunk_grad_split(
     policy_coef: float = 1.0,
     vf_coef: float = 1.0,
     magnet_kind: str = "attack_switch",
+    dual_clip: float = 0.0,
+    rnad_eta: float = 0.0,
+    ref_safe_logp: torch.Tensor | None = None,
     row_w: torch.Tensor | None = None,
     h_in: torch.Tensor | None = None,
     seq_len: int = 1,
@@ -753,12 +769,18 @@ def measure_trunk_grad_split(
         a_col = action.long().unsqueeze(1)
         ratio = torch.exp((safe_logp.gather(1, a_col).squeeze(1) - old_safe_logp.float().gather(1, a_col).squeeze(1)).clamp(-10.0, 10.0))
         clipped = torch.clamp(ratio, 1.0 - clip, 1.0 + clip)
-        pol_core = -(torch.min(adv.float() * ratio, adv.float() * clipped) * wn).mean()
+        A_f = adv.float()
+        surr_g = torch.min(A_f * ratio, A_f * clipped)
+        if dual_clip > 1.0:
+            surr_g = torch.where(A_f < 0.0, torch.maximum(surr_g, dual_clip * A_f), surr_g)
+        pol_core = -(surr_g * wn).mean()
         pol_l = (
             policy_coef * pol_core
             + kl_coef * ((p * (safe_logp - old_safe_logp.float())).sum(-1) * wn).mean()
             + magnet_t * ((p * (safe_logp - magnet_safe_logp(legal, magnet_kind))).sum(-1) * wn).mean()
         )
+        if rnad_eta > 0.0 and ref_safe_logp is not None:
+            pol_l = pol_l + rnad_eta * ((p * (safe_logp - ref_safe_logp.float())).sum(-1) * wn).mean()
         val_l = vf_coef * (-(tgt_v.float() * F.log_softmax(val_logits.float(), dim=-1)).sum(-1) * wn).mean()
 
         gp_n, gp_v = _grads(pol_l, trunk_params)
@@ -2450,6 +2472,16 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 team_exp3.log_w = ck_e3["log_w"].double()
                 team_exp3.rounds = int(ck_e3.get("rounds", 0))
 
+    # R-NaD (DeepNash, Perolat et al. Science 2022) periodically refreshed frozen reference policy pi_ref
+    ref_model = None
+    if args.rnad_eta > 0.0:
+        ref_model = OakRby5Model(cfg).to(device).eval().requires_grad_(False)
+        if resumed:
+            ck_ref = torch.load(latest_path, map_location="cpu", weights_only=False).get("ref_model")
+            ref_model.load_state_dict(ck_ref if ck_ref is not None else ema.state_dict())
+        else:
+            ref_model.load_state_dict(ema.state_dict())
+
     # Optional light recent opponent pool (off by default: pool_frac=0.0 = 100% latest SP exact oak)
     pool_snaps: list[tuple[int, dict]] = []
     pool_model = OakRby5Model(cfg).to(device).eval().requires_grad_(False) if args.pool_frac > 0.0 else None
@@ -2475,6 +2507,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         if args.midgame_reset_frac > 0.0
         else ""
     )
+    rnad_cfg_str = f" rnad(eta={args.rnad_eta:g},every={args.rnad_every})" if args.rnad_eta > 0.0 else ""
+    dclip_cfg_str = f" dclip={args.dual_clip:g}" if args.dual_clip > 1.0 else ""
     log(
         out_dir,
         f"v13 RL: OakRby5Model {pb['total']:,} params (d={cfg.d} L={cfg.layers} H={cfg.heads} ff={cfg.ff} "
@@ -2482,7 +2516,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         f"bel_detach={cfg.belief_head}) | opt={args.optimizer}(wd={args.weight_decay}) sched={sched_str} "
         f"mb={args.minibatch}/ub={args.microbatch} kl={args.kl_coef} vf={args.vf_coef} q={args.q_coef} "
         f"pp_w={args.pp_w} bel_w={args.bel_w} filt={args.adv_filt_mode} pool={args.pool_frac:.2f} "
-        f"eg1v1={args.ovo_per_step}@{args.eg_rescore}{plr_cfg_str} gamma={args.gamma} td={args.td_lambda} gae={args.gae_lambda} ema={args.ema}{div_str} | "
+        f"eg1v1={args.ovo_per_step}@{args.eg_rescore}{plr_cfg_str}{rnad_cfg_str}{dclip_cfg_str} gamma={args.gamma} td={args.td_lambda} gae={args.gae_lambda} ema={args.ema}{div_str} | "
         f"{col_mode} on {device} ({n_threads}t)",
     )
 
@@ -2530,6 +2564,11 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         for it in range(start_it + 1, args.iterations + 1):
             if stop_flag["stop"]:
                 break
+
+            # R-NaD outer-loop refresh: snap frozen reference policy pi_ref <- ema every `rnad_every` iters
+            if ref_model is not None and it > 1 and args.rnad_every > 0 and (it - 1) % args.rnad_every == 0:
+                ref_model.load_state_dict(ema.state_dict())
+                log(out_dir, f"R-NaD: refreshed frozen pi_ref <- ema at iter {it} (eta={args.rnad_eta:g})")
 
             # Optional recent opponent pool rotation
             if pool_model is not None and pool_snaps and it % max(args.pool_switch_every, 1) == 0:
@@ -2702,6 +2741,41 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             set_opt_lr(opt, lr, args.optimizer)
             magnet_t = torch.tensor(magnet, dtype=torch.float32, device=device)
 
+            # Precompute frozen R-NaD reference log-probs once per iter (fast policy_only pass, zero acting overhead)
+            ub = args.microbatch if args.microbatch > 0 else args.minibatch
+            c_ref_slp = None
+            f_ref_slp = None
+            if ref_model is not None:
+                ref_model.eval()
+                with torch.no_grad():
+                    if bptt_chunks is not None:
+                        c_ref_slp = torch.empty_like(bptt_chunks["safe_logp"], dtype=torch.float16)
+                        ub_r = max(1, ub // bptt_k)
+                        for rs in range(0, n_chunks, ub_r):
+                            re = min(n_chunks, rs + ub_r)
+                            ids_r = bptt_chunks["ids"][rs:re].reshape(-1, bptt_chunks["ids"].shape[-1])
+                            fl_r = bptt_chunks["floats"][rs:re].reshape(-1, bptt_chunks["floats"].shape[-1])
+                            leg_r = bptt_chunks["legal"][rs:re].reshape(-1, bptt_chunks["legal"].shape[-1])
+                            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                                lg_r, _ = ref_model(
+                                    ids_r, fl_r.bfloat16() if amp else fl_r.float(), leg_r,
+                                    policy_only=True, h_in=bptt_chunks["h_init"][rs:re], seq_len=bptt_k, hard_mask=False,
+                                )
+                            _, slp_r, _ = _safe_policy_probs(lg_r, leg_r > 0)
+                            c_ref_slp[rs:re] = slp_r.view(re - rs, bptt_k, -1).half()
+                    else:
+                        f_ref_slp = torch.empty_like(f_slp, dtype=torch.float16)
+                        for rs in range(0, f_ids.shape[0], ub):
+                            re = min(f_ids.shape[0], rs + ub)
+                            ids_r, fl_r, leg_r = f_ids[rs:re], f_fl[rs:re], f_leg[rs:re]
+                            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                                lg_r, _ = ref_model(
+                                    ids_r, fl_r.bfloat16() if amp else fl_r.float(), leg_r,
+                                    policy_only=True, hard_mask=False,
+                                )
+                            _, slp_r, _ = _safe_policy_probs(lg_r, leg_r > 0)
+                            f_ref_slp[rs:re] = slp_r.half()
+
             def _run_grad_audit() -> dict[str, float]:
                 if bptt_chunks is not None:
                     sl_cg = perm_c[:min(max(1, 2048 // bptt_k), n_chunks)]
@@ -2719,6 +2793,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                         amp=amp, clip=args.clip, kl_coef=args.kl_coef, magnet_t=magnet_t,
                         q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
                         policy_coef=args.policy_coef, vf_coef=args.vf_coef, magnet_kind=args.magnet_kind,
+                        dual_clip=args.dual_clip, rnad_eta=args.rnad_eta,
+                        ref_safe_logp=c_ref_slp[sl_cg].reshape(-1, c_ref_slp.shape[-1]) if c_ref_slp is not None else None,
                         row_w=bptt_chunks["row_w"][sl_cg].reshape(-1),
                         h_in=bptt_chunks["h_init"][sl_cg], seq_len=bptt_k,
                     )
@@ -2734,6 +2810,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     amp=amp, clip=args.clip, kl_coef=args.kl_coef, magnet_t=magnet_t,
                     q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
                     policy_coef=args.policy_coef, vf_coef=args.vf_coef, magnet_kind=args.magnet_kind,
+                    dual_clip=args.dual_clip, rnad_eta=args.rnad_eta,
+                    ref_safe_logp=f_ref_slp[sl_g] if f_ref_slp is not None else None,
                     row_w=perm_w[:min(2048, n_kept)],
                 )
 
@@ -2797,6 +2875,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                             vf_coef=args.vf_coef, kl_coef=args.kl_coef, magnet_t=magnet_t,
                             q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
                             magnet_kind=args.magnet_kind,
+                            dual_clip=args.dual_clip, rnad_eta=args.rnad_eta,
+                            ref_safe_logp=c_ref_slp[sl_c].reshape(-1, c_ref_slp.shape[-1]) if c_ref_slp is not None else None,
                             h_in=c_h[sl_c], seq_len=bptt_k,
                         )
                         scale = m_wsum / g_wsum
@@ -2834,6 +2914,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                             vf_coef=args.vf_coef, kl_coef=args.kl_coef, magnet_t=magnet_t,
                             q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
                             magnet_kind=args.magnet_kind,
+                            dual_clip=args.dual_clip, rnad_eta=args.rnad_eta,
+                            ref_safe_logp=f_ref_slp[sl] if f_ref_slp is not None else None,
                         )
                         scale = m_len / float(g_len)
                         (loss * scale).backward()
@@ -2932,6 +3014,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
 
             mem_gb = (torch.cuda.max_memory_allocated(device) / (1024 ** 3)) if device.type == "cuda" else 0.0
             dt_tot = max(t2 - t0, 1e-3)
+            rnad_str = f" kl_ref {avg.get('kl_ref', 0):.4f}" if args.rnad_eta > 0.0 else ""
             log(
                 out_dir,
                 f"iter {it} dec {n_dec:,} (kept {n_kept:,}, {args.adv_filt_mode}, rms={raw_adv_rms:.3f}->{kept_adv_rms:.2f}) "
@@ -2939,7 +3022,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 f"vce {avg.get('val', 0):.4f} qce {avg.get('q', 0):.4f}(r={q_cor:+.2f},sp={q_sp_mean:.3f}) "
                 f"pp {avg.get('pp', 0):.4f} bel {avg.get('bel', 0):.4f} | "
                 f"H {avg.get('H', 0):.3f} Hn {avg.get('Hn', 0):.3f} p99 {100*avg.get('p99', 0):.1f}% "
-                f"clip {avg.get('clip', 0):.3f} KL {kl_step:.4f}/{kl_iter:.4f} mag {magnet:.4f} gn {grad_norm_sum/max(opt_steps,1):.2f} | "
+                f"clip {avg.get('clip', 0):.3f} KL {kl_step:.4f}/{kl_iter:.4f}{rnad_str} mag {magnet:.4f} gn {grad_norm_sum/max(opt_steps,1):.2f} | "
                 f"lr {lr:.2e} steps {opt_steps} | act {t1-t0:.1f}s tr {t2-t1:.1f}s mem {mem_gb:.1f}GiB"
                 f"{gpu_str}{g_str}{eg_str}{plr_str}{pool_str}{exp3_str}",
             )
@@ -2961,6 +3044,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 }
                 if team_exp3 is not None:
                     payload["team_exp3"] = {"log_w": team_exp3.log_w.cpu(), "rounds": team_exp3.rounds}
+                if ref_model is not None:
+                    payload["ref_model"] = ref_model.state_dict()
                 atomic_save(payload, latest_path)
 
             if eval_opps and args.eval_every > 0 and it % args.eval_every == 0:
@@ -2983,6 +3068,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             }
             if team_exp3 is not None:
                 payload["team_exp3"] = {"log_w": team_exp3.log_w.cpu(), "rounds": team_exp3.rounds}
+            if ref_model is not None:
+                payload["ref_model"] = ref_model.state_dict()
             atomic_save(payload, latest_path)
         col.close()
 
@@ -3020,7 +3107,7 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "lr_schedule", "start_step", "schedule_decisions", "lr_coef", "lr_decay", "lr_init", "lr_ceil", "lr_floor", "lr_warmup_iters",
         "desired_kl", "kl_lr_factor", "kl_high_mult", "kl_low_mult",
         "magnet_kind", "magnet_coef", "magnet_decay", "magnet_ceil", "magnet_floor", "magnet_fixed",
-        "clip", "policy_coef", "vf_coef", "kl_coef", "q_coef", "q_td_mix", "pp_w", "bel_w",
+        "clip", "dual_clip", "rnad_eta", "rnad_every", "policy_coef", "vf_coef", "kl_coef", "q_coef", "q_td_mix", "pp_w", "bel_w",
         "gamma", "td_lambda", "gae_lambda", "timeout_loss", "adv_winsor", "adv_target_rms",
         "adv_filt_mode", "q_spread_keep", "q_spread_floor", "q_spread_warmup",
         "ht_top_frac", "ht_low_frac", "adv_filt_rate", "adv_filt_thresh",
@@ -3237,6 +3324,9 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--magnet-fixed", type=float, default=-1.0)
 
     ap.add_argument("--clip", type=float, default=0.20)
+    ap.add_argument("--dual-clip", type=float, default=0.0)
+    ap.add_argument("--rnad-eta", type=float, default=0.0)
+    ap.add_argument("--rnad-every", type=int, default=200)
     ap.add_argument("--policy-coef", type=float, default=1.0)
     ap.add_argument("--vf-coef", type=float, default=1.0)
     ap.add_argument("--kl-coef", type=float, default=0.10)
