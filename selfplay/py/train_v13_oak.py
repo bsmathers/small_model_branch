@@ -742,7 +742,8 @@ def measure_trunk_grad_split(
         return math.sqrt(sq), gs
 
     was_train = model.training
-    model.eval()
+    # cuDNN RNN backward requires training mode (OakRby5Model has no dropout/batchnorm so forward is identical)
+    model.train()
     try:
         with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
             out = model(
