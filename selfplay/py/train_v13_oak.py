@@ -697,23 +697,33 @@ def measure_trunk_grad_split(
     q_coef: float,
     pp_w: float,
     bel_w: float,
+    policy_coef: float = 1.0,
+    vf_coef: float = 1.0,
+    magnet_kind: str = "attack_switch",
+    row_w: torch.Tensor | None = None,
     h_in: torch.Tensor | None = None,
     seq_len: int = 1,
 ) -> dict[str, float]:
-    """Compute exact L2 gradient norm into trunk blocks from each loss component separately."""
+    """Compute exact L2 gradient norm pull into trunk (and optional hist_gru) from each head separately,
+    plus relative pull shares and cosine similarity cos(g_policy, g_value)."""
     trunk_params = [p for p in model.blocks.parameters() if p.requires_grad]
+    hist_params = (
+        [p for m in (model.hist_in_proj, model.hist_gru, model.hist_norm, model.hist_out_proj) if m is not None for p in m.parameters() if p.requires_grad]
+        if model.hist_gru is not None
+        else []
+    )
     legal = legal_u8 > 0
     use_q = model.cfg.q_head and q_coef > 0.0
     use_aux = (model.cfg.pp_aux and pp_w > 0.0 and pp_usage_tgt is not None) or (
         model.cfg.belief_head and bel_w > 0.0 and priv_ids is not None
     )
 
-    def _gnorm(loss_scalar: torch.Tensor) -> float:
-        if not loss_scalar.requires_grad:
-            return 0.0
-        gs = torch.autograd.grad(loss_scalar, trunk_params, retain_graph=True, allow_unused=True)
+    def _grads(loss_scalar: torch.Tensor, params: list[torch.nn.Parameter]) -> tuple[float, list[torch.Tensor | None]]:
+        if not params or not loss_scalar.requires_grad:
+            return 0.0, [None] * len(params)
+        gs = list(torch.autograd.grad(loss_scalar, params, retain_graph=True, allow_unused=True))
         sq = sum(float(g.float().pow(2).sum().item()) for g in gs if g is not None)
-        return math.sqrt(sq)
+        return math.sqrt(sq), gs
 
     was_train = model.training
     model.eval()
@@ -734,28 +744,71 @@ def measure_trunk_grad_split(
             q_taken, aux = None, {}
 
         _, safe_logp, p = _safe_policy_probs(logits, legal)
+        if row_w is not None:
+            w = row_w.float()
+            wn = w / w.mean().clamp_min(1e-6)
+        else:
+            wn = torch.ones(ids.shape[0], dtype=torch.float32, device=ids.device)
+
         a_col = action.long().unsqueeze(1)
         ratio = torch.exp((safe_logp.gather(1, a_col).squeeze(1) - old_safe_logp.float().gather(1, a_col).squeeze(1)).clamp(-10.0, 10.0))
         clipped = torch.clamp(ratio, 1.0 - clip, 1.0 + clip)
-        pol_l = -torch.min(adv.float() * ratio, adv.float() * clipped).mean()
-        pol_l = pol_l + kl_coef * (p * (safe_logp - old_safe_logp.float())).sum(-1).mean()
-        pol_l = pol_l + magnet_t * (p * (safe_logp - magnet_safe_logp(legal, "attack_switch"))).sum(-1).mean()
-        val_l = -(tgt_v.float() * F.log_softmax(val_logits.float(), dim=-1)).sum(-1).mean()
+        pol_core = -(torch.min(adv.float() * ratio, adv.float() * clipped) * wn).mean()
+        pol_l = (
+            policy_coef * pol_core
+            + kl_coef * ((p * (safe_logp - old_safe_logp.float())).sum(-1) * wn).mean()
+            + magnet_t * ((p * (safe_logp - magnet_safe_logp(legal, magnet_kind))).sum(-1) * wn).mean()
+        )
+        val_l = vf_coef * (-(tgt_v.float() * F.log_softmax(val_logits.float(), dim=-1)).sum(-1) * wn).mean()
 
-        res = {"p": _gnorm(pol_l), "v": _gnorm(val_l), "q": 0.0, "pp": 0.0, "bel": 0.0}
+        gp_n, gp_v = _grads(pol_l, trunk_params)
+        gv_n, gv_v = _grads(val_l, trunk_params)
+        dot_pv = sum(
+            float((a.float() * b.float()).sum().item())
+            for a, b in zip(gp_v, gv_v)
+            if a is not None and b is not None
+        )
+        cos_pv = dot_pv / max(gp_n * gv_n, 1e-12) if (gp_n > 0.0 and gv_n > 0.0) else 0.0
+
+        res = {"p": gp_n, "v": gv_n, "q": 0.0, "pp": 0.0, "bel": 0.0, "cos_pv": cos_pv}
+        if hist_params:
+            res["hist_p"] = _grads(pol_l, hist_params)[0]
+            res["hist_v"] = _grads(val_l, hist_params)[0]
+            res["hist_q"] = 0.0
         if use_q and q_taken is not None:
-            q_l = q_coef * F.binary_cross_entropy_with_logits(q_taken.float(), q_tgt.float())
-            res["q"] = _gnorm(q_l)
+            q_l = q_coef * (F.binary_cross_entropy_with_logits(q_taken.float(), q_tgt.float(), reduction="none") * wn).mean()
+            res["q"] = _grads(q_l, trunk_params)[0]
+            if hist_params:
+                res["hist_q"] = _grads(q_l, hist_params)[0]
         if model.cfg.pp_aux and pp_w > 0.0 and pp_usage_tgt is not None and "pp_usage" in aux:
-            pp_l = pp_w * pp_loss_from_aux(aux, pp_usage_tgt, pp_margin_tgt, pp_ok)
-            res["pp"] = _gnorm(pp_l)
+            pp_l = pp_w * pp_loss_from_aux(aux, pp_usage_tgt, pp_margin_tgt, pp_ok, row_w=wn)
+            res["pp"] = _grads(pp_l, trunk_params)[0]
         if model.cfg.belief_head and bel_w > 0.0 and priv_ids is not None and priv_floats is not None and "belief_species" in aux:
             bel_sp, bel_mv, bel_slot = belief_targets(ids, priv_ids, priv_floats, model.cfg.n_species, model.cfg.n_moves)
-            bel_l = bel_w * belief_loss_from_logits(aux["belief_species"], aux["belief_moves"], bel_sp, bel_mv, bel_slot)
-            res["bel"] = _gnorm(bel_l)
+            bel_l = bel_w * belief_loss_from_logits(aux["belief_species"], aux["belief_moves"], bel_sp, bel_mv, bel_slot, row_w=wn)
+            res["bel"] = _grads(bel_l, trunk_params)[0]
+
+        tot = max(res["p"] + res["v"] + res["q"] + res["pp"] + res["bel"], 1e-12)
+        res["p_share"] = res["p"] / tot
+        res["v_share"] = res["v"] / tot
+        res["q_share"] = res["q"] / tot
+        res["v_over_p"] = res["v"] / max(res["p"], 1e-12)
         return res
     finally:
         model.train(was_train)
+
+
+def _format_grad_split(gs: dict[str, float]) -> str:
+    s = (
+        f"trunk(p={gs['p']:.2f}[{100*gs['p_share']:.0f}%],"
+        f"v={gs['v']:.2f}[{100*gs['v_share']:.0f}%],"
+        f"q={gs['q']:.2f}[{100*gs['q_share']:.0f}%],"
+        f"pp={gs['pp']:.2f},bel={gs['bel']:.2f} | "
+        f"v/p={gs['v_over_p']:.2f},cos_pv={gs['cos_pv']:+.2f})"
+    )
+    if "hist_p" in gs:
+        s += f" hist_gru(p={gs['hist_p']:.3f},v={gs['hist_v']:.3f},q={gs['hist_q']:.3f})"
+    return s
 
 
 # --------------------------------------------------------------------------- #
@@ -2649,6 +2702,46 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             set_opt_lr(opt, lr, args.optimizer)
             magnet_t = torch.tensor(magnet, dtype=torch.float32, device=device)
 
+            def _run_grad_audit() -> dict[str, float]:
+                if bptt_chunks is not None:
+                    sl_cg = perm_c[:min(max(1, 2048 // bptt_k), n_chunks)]
+                    return measure_trunk_grad_split(
+                        model,
+                        bptt_chunks["ids"][sl_cg].reshape(-1, bptt_chunks["ids"].shape[-1]),
+                        bptt_chunks["floats"][sl_cg].reshape(-1, bptt_chunks["floats"].shape[-1]),
+                        bptt_chunks["legal"][sl_cg].reshape(-1, bptt_chunks["legal"].shape[-1]),
+                        bptt_chunks["action"][sl_cg].reshape(-1),
+                        bptt_chunks["safe_logp"][sl_cg].reshape(-1, bptt_chunks["safe_logp"].shape[-1]),
+                        bptt_chunks["adv"][sl_cg].reshape(-1),
+                        bptt_chunks["tgt_v"][sl_cg].reshape(-1, 3),
+                        bptt_chunks["q_tgt"][sl_cg].reshape(-1),
+                        None, None, None, None, None,
+                        amp=amp, clip=args.clip, kl_coef=args.kl_coef, magnet_t=magnet_t,
+                        q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
+                        policy_coef=args.policy_coef, vf_coef=args.vf_coef, magnet_kind=args.magnet_kind,
+                        row_w=bptt_chunks["row_w"][sl_cg].reshape(-1),
+                        h_in=bptt_chunks["h_init"][sl_cg], seq_len=bptt_k,
+                    )
+                sl_g = perm[:min(2048, n_kept)]
+                return measure_trunk_grad_split(
+                    model, f_ids[sl_g], f_fl[sl_g], f_leg[sl_g], f_act[sl_g], f_slp[sl_g],
+                    f_adv[sl_g], f_tgt_v[sl_g], f_q_tgt[sl_g],
+                    f_ppu[sl_g] if f_ppu is not None else None,
+                    f_ppm[sl_g] if f_ppm is not None else None,
+                    f_ppok[sl_g] if f_ppok is not None else None,
+                    f_pids[sl_g] if f_pids is not None else None,
+                    f_pfl[sl_g] if f_pfl is not None else None,
+                    amp=amp, clip=args.clip, kl_coef=args.kl_coef, magnet_t=magnet_t,
+                    q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
+                    policy_coef=args.policy_coef, vf_coef=args.vf_coef, magnet_kind=args.magnet_kind,
+                    row_w=perm_w[:min(2048, n_kept)],
+                )
+
+            # Startup gradient-pull audit right before the very first optimizer step
+            if it == start_it + 1:
+                gs0 = _run_grad_audit()
+                log(out_dir, f"grad check (start iter {it} pre-step): {_format_grad_split(gs0)}")
+
             model.train()
             mb = args.minibatch
             ub = args.microbatch if args.microbatch > 0 else mb
@@ -2791,40 +2884,11 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             t2_w = time.time()
             gpu_str = gpu_mon.report([(t0_w, t1_w, "act"), (t1_w, t2_w, "tr")]) if gpu_mon is not None else ""
 
-            # Live trunk gradient norm split diagnostic
+            # Live trunk gradient norm split diagnostic (also logged post-step on first iter)
             g_str = ""
-            if args.log_grad_split_every > 0 and it % args.log_grad_split_every == 0:
-                if bptt_chunks is not None:
-                    sl_cg = perm_c[:min(max(1, 2048 // bptt_k), n_chunks)]
-                    gs = measure_trunk_grad_split(
-                        model,
-                        bptt_chunks["ids"][sl_cg].reshape(-1, bptt_chunks["ids"].shape[-1]),
-                        bptt_chunks["floats"][sl_cg].reshape(-1, bptt_chunks["floats"].shape[-1]),
-                        bptt_chunks["legal"][sl_cg].reshape(-1, bptt_chunks["legal"].shape[-1]),
-                        bptt_chunks["action"][sl_cg].reshape(-1),
-                        bptt_chunks["safe_logp"][sl_cg].reshape(-1, bptt_chunks["safe_logp"].shape[-1]),
-                        bptt_chunks["adv"][sl_cg].reshape(-1),
-                        bptt_chunks["tgt_v"][sl_cg].reshape(-1, 3),
-                        bptt_chunks["q_tgt"][sl_cg].reshape(-1),
-                        None, None, None, None, None,
-                        amp=amp, clip=args.clip, kl_coef=args.kl_coef, magnet_t=magnet_t,
-                        q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
-                        h_in=bptt_chunks["h_init"][sl_cg], seq_len=bptt_k,
-                    )
-                else:
-                    sl_g = perm[:min(2048, n_kept)]
-                    gs = measure_trunk_grad_split(
-                        model, f_ids[sl_g], f_fl[sl_g], f_leg[sl_g], f_act[sl_g], f_slp[sl_g],
-                        f_adv[sl_g], f_tgt_v[sl_g], f_q_tgt[sl_g],
-                        f_ppu[sl_g] if f_ppu is not None else None,
-                        f_ppm[sl_g] if f_ppm is not None else None,
-                        f_ppok[sl_g] if f_ppok is not None else None,
-                        f_pids[sl_g] if f_pids is not None else None,
-                        f_pfl[sl_g] if f_pfl is not None else None,
-                        amp=amp, clip=args.clip, kl_coef=args.kl_coef, magnet_t=magnet_t,
-                        q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
-                    )
-                g_str = f" | g_trunk(p={gs['p']:.2f},v={gs['v']:.2f},q={gs['q']:.2f},pp={gs['pp']:.2f},bel={gs['bel']:.2f})"
+            if it == start_it + 1 or (args.log_grad_split_every > 0 and it % args.log_grad_split_every == 0):
+                gs = _run_grad_audit()
+                g_str = f" | g_{_format_grad_split(gs)}"
 
             # Optional recent pool snapshot update
             pool_str = ""

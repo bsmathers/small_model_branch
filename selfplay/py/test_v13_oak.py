@@ -784,6 +784,25 @@ def test_8_recurrent_hist_gru_and_plr_midgame_curriculum():
         )
         loss.backward()
         assert torch.isfinite(loss) and mr_sp.hist_gru.weight_ih_l0.grad.abs().sum().item() > 0.0
+        gs_rec = measure_trunk_grad_split(
+            mr_sp,
+            chunks["ids"][:nc].reshape(-1, IDS_DIM),
+            chunks["floats"][:nc].reshape(-1, FLOATS_DIM),
+            chunks["legal"][:nc].reshape(-1, 9),
+            chunks["action"][:nc].reshape(-1),
+            chunks["safe_logp"][:nc].reshape(-1, 9),
+            chunks["adv"][:nc].reshape(-1),
+            chunks["tgt_v"][:nc].reshape(-1, 3),
+            chunks["q_tgt"][:nc].reshape(-1),
+            None, None, None, None, None,
+            amp=False, clip=0.20, kl_coef=0.10, magnet_t=torch.tensor(0.005),
+            q_coef=1.0, pp_w=0.0, bel_w=0.0,
+            row_w=chunks["row_w"][:nc].reshape(-1),
+            h_in=chunks["h_init"][:nc], seq_len=4,
+        )
+        assert gs_rec["p"] > 0.0 and gs_rec["v"] > 0.0 and gs_rec["hist_p"] > 0.0 and gs_rec["hist_v"] > 0.0, gs_rec
+        assert abs(gs_rec["p_share"] + gs_rec["v_share"] + gs_rec["q_share"] - 1.0) < 1e-5, gs_rec
+        assert -1.01 <= gs_rec["cos_pv"] <= 1.01, gs_rec
     finally:
         col.close()
 
