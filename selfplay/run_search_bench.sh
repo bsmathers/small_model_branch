@@ -18,9 +18,20 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
 SEARCH_CKPT="${SEARCH_CKPT:-/root/work/v13_pure_oak/rl/swa.pt}"
-OPPONENT="${OPPONENT:-sp:selfplay/models/soup_second_half.pt}"
-OUT_LOG="/root/work/v13_pure_oak/search_oos_vs_base.log"
-OUT_JSONL="/root/work/v13_pure_oak/search_oos_vs_base.jsonl"
+if [ -z "${OPPONENT:-}" ]; then
+  if [ -f "/root/work/v11/rl/swa.pt" ]; then
+    OPPONENT="sp:/root/work/v11/rl/swa.pt"
+    OPP_TAG="v11"
+  else
+    echo "WARNING: /root/work/v11/rl/swa.pt not found; falling back to base (soup_second_half.pt)"
+    OPPONENT="sp:selfplay/models/soup_second_half.pt"
+    OPP_TAG="base"
+  fi
+else
+  OPP_TAG="custom"
+fi
+OUT_LOG="/root/work/v13_pure_oak/search_oos_vs_${OPP_TAG}.log"
+OUT_JSONL="/root/work/v13_pure_oak/search_oos_vs_${OPP_TAG}.jsonl"
 
 PYTHON="$(command -v python || command -v python3 || true)"
 [ -n "$PYTHON" ] || { echo "ERROR: no python or python3 found"; exit 1; }
@@ -54,7 +65,7 @@ fi
 
 nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null || true
 
-say "Running Round-5 search variants (40-50ms/dec) -> log: $OUT_LOG | jsonl: $OUT_JSONL"
+say "Running Round-5 search variants vs $OPPONENT (40-50ms/dec) -> log: $OUT_LOG | jsonl: $OUT_JSONL"
 "$PYTHON" selfplay/py/eval_oak_search.py \
   --ckpt "$SEARCH_CKPT" \
   --opponent "$OPPONENT" \
