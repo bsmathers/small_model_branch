@@ -300,14 +300,14 @@ def test_9_belief_sampler_and_3x3_zero_leak():
 
 
 def test_10_round3_variants_live_integration():
-    """End-to-end live libpkrl + BatchedBeliefTracker + OakRby5Model test for ALL 7 Round-3 search variants."""
+    """End-to-end live libpkrl + BatchedBeliefTracker + OakRby5Model test for ALL 5 Round-3 search variants."""
     from pathlib import Path
     import torch
     import pkrl
     import belief_sampler as bmod
     from oak_rby5_model import OakRby5Config, OakRby5Model
 
-    assert len(osrch.ROUND3_VARIANTS) == 7
+    assert len(osrch.ROUND3_VARIANTS) == 5
     for v in osrch.ROUND3_VARIANTS:
         c = osrch.make_variant_config(v)
         assert c.use_belief and c.own_types == 1 and c.solve_1v1_budget == 4000, f"bad Round-3 preset {v}: {c}"
@@ -373,18 +373,20 @@ def test_10_round3_variants_live_integration():
 
 
 def test_11_round4_strategic_variants_live_integration():
-    """End-to-end live libpkrl + belief + dual-model leaf ensemble test for ALL 7 Round-4 (<=60ms/dec) variants."""
+    """End-to-end live libpkrl + belief + dual-model leaf ensemble test for ALL 9 Round-4 variants."""
     from pathlib import Path
     import torch
     import pkrl
     import belief_sampler as bmod
     from oak_rby5_model import OakRby5Config, OakRby5Model
 
-    assert len(osrch.ROUND4_VARIANTS) == 7
+    assert len(osrch.ROUND4_VARIANTS) == 9
     for v in osrch.ROUND4_VARIANTS:
         c = osrch.make_variant_config(v)
-        assert c.use_belief and c.own_types == 1 and c.sh_stages == 2 and c.sample_temp == 0.0 and c.solve_1v1_budget == 4000, (v, c)
-        assert c.budget <= 256 and c.stage2_budget <= 384, f"{v} exceeds <=60ms/dec budget guard: {c}"
+        assert c.use_belief and c.own_types == 1 and c.solve_1v1_budget == 4000, (v, c)
+        if v.startswith("r4_"):
+            assert c.sh_stages == 2 and c.sample_temp == 0.0, (v, c)
+            assert c.budget <= 256 and c.stage2_budget <= 384, f"{v} exceeds <=60ms/dec budget guard: {c}"
 
     repo = Path(__file__).resolve().parents[2]
     tables = str(repo / "selfplay/data/tables")

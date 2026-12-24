@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Standalone full-GPU OOS Search Benchmark for all 7 Round-4 (<=60ms/dec) search variants vs base.
+# Standalone full-GPU OOS Search Benchmark for all 9 Round-4 search variants vs base.
 # DOES NOT start, stop, or touch any training process.
 #
 # Usage:
@@ -51,7 +51,7 @@ fi
 
 nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null || true
 
-say "Running all 7 Round-4 (<=60ms/dec) search variants (+ plain_T0/T1) -> log: $OUT_LOG | jsonl: $OUT_JSONL"
+say "Running all 9 Round-4 search variants (ataraxos_bayes_lcb, support_exmmd_asym, + 7 r4_* strategic) -> log: $OUT_LOG | jsonl: $OUT_JSONL"
 "$PYTHON" selfplay/py/eval_oak_search.py \
   --ckpt "$SEARCH_CKPT" \
   --opponent "$OPPONENT" \

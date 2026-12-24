@@ -537,11 +537,11 @@ ROUND3_VARIANTS: tuple[str, ...] = (
     "puct_antidet",
     "puct_nash_pool",
     "nash_selective_deepen",
-    "support_exmmd_asym",
-    "ataraxos_bayes_lcb",
 )
 
 ROUND4_VARIANTS: tuple[str, ...] = (
+    "ataraxos_bayes_lcb",
+    "support_exmmd_asym",
     "r4_quiesce_t0",
     "r4_loop_tax_t0",
     "r4_margin_b512_t0",
