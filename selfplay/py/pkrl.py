@@ -94,6 +94,13 @@ def _load(path: Path) -> ctypes.CDLL:
         lib.pkrl_tree_root_belief.restype = ctypes.c_int32
     lib.pkrl_tree_step.argtypes = [ctypes.c_void_p, ctypes.c_uint32] + [ctypes.c_void_p] * 5 + [ctypes.POINTER(_Buffers)]
     lib.pkrl_tree_step.restype = ctypes.c_int32
+    if hasattr(lib, "pkrl_snap_reserve"):
+        lib.pkrl_snap_reserve.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        lib.pkrl_snap_reserve.restype = ctypes.c_int32
+        lib.pkrl_snap_save.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
+        lib.pkrl_snap_save.restype = ctypes.c_int32
+        lib.pkrl_snap_restore.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_Buffers)]
+        lib.pkrl_snap_restore.restype = ctypes.c_int32
     if hasattr(lib, "pkrl_total_teams"):
         lib.pkrl_total_teams.argtypes = [ctypes.c_void_p]
         lib.pkrl_total_teams.restype = ctypes.c_uint32
@@ -196,6 +203,39 @@ class Env:
         """Enable v6.5 mid/endgame scenario reservoir (0.0 disables)."""
         if self.lib.pkrl_set_scenario_frac(self.handle, float(frac)) != 0:
             raise RuntimeError(self.lib.pkrl_error().decode())
+
+    def snap_reserve(self, cap: int) -> None:
+        """Reserve `cap` snapshot archive slots for Python-managed PLR middlegame curriculum."""
+        if not hasattr(self.lib, "pkrl_snap_reserve"):
+            raise RuntimeError("libpkrl was built without pkrl_snap_reserve; rebuild libpkrl")
+        if self.lib.pkrl_snap_reserve(self.handle, int(cap)) != 0:
+            raise RuntimeError(self.lib.pkrl_error().decode())
+
+    def snap_save(self, snap_ids: torch.Tensor, game_ids: torch.Tensor) -> None:
+        """Save live games `game_ids` into archive slots `snap_ids` (int32/uint32 CPU tensors)."""
+        n = int(snap_ids.numel())
+        if n == 0:
+            return
+        s = snap_ids.detach().to("cpu", torch.int32).contiguous()
+        g = game_ids.detach().to("cpu", torch.int32).contiguous()
+        if self.lib.pkrl_snap_save(self.handle, n, ctypes.c_void_p(s.data_ptr()), ctypes.c_void_p(g.data_ptr())) != 0:
+            raise RuntimeError(self.lib.pkrl_error().decode())
+
+    def snap_restore(self, game_ids: torch.Tensor, snap_ids: torch.Tensor, seeds: torch.Tensor) -> dict:
+        """Restore archive slots `snap_ids` into live games `game_ids` with fresh PRNG seeds, refreshing obs in place."""
+        n = int(game_ids.numel())
+        if n == 0:
+            return self.obs
+        g = game_ids.detach().to("cpu", torch.int32).contiguous()
+        s = snap_ids.detach().to("cpu", torch.int32).contiguous()
+        sd = seeds.detach().to("cpu", torch.int64).contiguous()
+        if self.lib.pkrl_snap_restore(
+            self.handle, n,
+            ctypes.c_void_p(g.data_ptr()), ctypes.c_void_p(s.data_ptr()), ctypes.c_void_p(sd.data_ptr()),
+            ctypes.byref(self._bufs),
+        ) != 0:
+            raise RuntimeError(self.lib.pkrl_error().decode())
+        return self.obs
 
     def set_random_lead_frac(self, frac: float) -> None:
         """v12: Randomly permute lead slot 0 with a bench slot on `frac` of non-paired games."""

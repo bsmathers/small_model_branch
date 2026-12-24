@@ -677,6 +677,8 @@ pub const Env = struct {
     /// v6.5 mid/endgame synthetic scenario reservoir (lock-free per-worker shards)
     scenario_frac: f32 = 0.0,
     snap_shards: []SnapShard = &.{},
+    /// Python-managed Prioritized Level Replay (PLR) middlegame snapshot archive
+    snaps: []EndgameSnap = &.{},
     /// v6.5 rotating scan cursor for 1v1 exact rescoring
     rescore_cursor: usize = 0,
     /// Persistent worker pool for zero-spawn parallel stepping/rescoring/branching/tree calls
@@ -890,6 +892,85 @@ pub export fn pkrl_set_scenario_frac(env: *Env, frac: f32) i32 {
     return 0;
 }
 
+/// Reserve `cap` snapshot slots for Python-managed PLR middlegame state-reset curriculum.
+pub export fn pkrl_snap_reserve(env: *Env, cap: u32) i32 {
+    if (env.snaps.len > 0) env.allocator.free(env.snaps);
+    env.snaps = &.{};
+    if (cap == 0) return 0;
+    env.snaps = env.allocator.alloc(EndgameSnap, cap) catch {
+        fail("pkrl_snap_reserve: OutOfMemory", .{});
+        return -1;
+    };
+    return 0;
+}
+
+/// Save `n` live games `game_ids[k]` into snapshot archive slots `snap_ids[k]`.
+pub export fn pkrl_snap_save(env: *Env, n: u32, snap_ids: [*]const u32, game_ids: [*]const u32) i32 {
+    for (0..n) |k| {
+        const sid = snap_ids[k];
+        const gid = game_ids[k];
+        if (sid >= env.snaps.len or gid >= env.games.len) {
+            fail("pkrl_snap_save: bad index sid={d} gid={d} (snaps={d} games={d})", .{ sid, gid, env.snaps.len, env.games.len });
+            return -1;
+        }
+        const game = &env.games[gid];
+        env.snaps[sid] = .{
+            .battle = game.battle,
+            .result = game.result,
+            .knowledge = game.knowledge,
+            .elapsed = game.elapsed,
+            .public_damage = game.public_damage,
+            .turns_since_progress = game.turns_since_progress,
+            .hist = game.hist,
+            .hist_len = game.hist_len,
+        };
+    }
+    return 0;
+}
+
+/// Restore `n` snapshot slots `snap_ids[k]` into live games `game_ids[k]` with fresh PRNG seeds `seeds[k]`,
+/// refreshing those games' observations in `bufs` in place without disturbing other games.
+pub export fn pkrl_snap_restore(env: *Env, n: u32, game_ids: [*]const u32, snap_ids: [*]const u32, seeds: [*]const u64, bufs: *const Buffers) i32 {
+    var job: Job = .{ .env = env, .actions = null, .bufs = bufs, .lo = 0, .hi = 0 };
+    for (0..n) |k| {
+        const gid = game_ids[k];
+        const sid = snap_ids[k];
+        if (gid >= env.games.len or sid >= env.snaps.len) {
+            fail("pkrl_snap_restore: bad index gid={d} sid={d} (games={d} snaps={d})", .{ gid, sid, env.games.len, env.snaps.len });
+            return -1;
+        }
+        const snap = &env.snaps[sid];
+        const game = &env.games[gid];
+        env.starts[gid] +%= 1;
+        game.battle = snap.battle;
+        game.battle.rng = pkmn.gen1.PRNG.init(seeds[k]);
+        game.result = snap.result;
+        game.knowledge = snap.knowledge;
+        game.elapsed = snap.elapsed;
+        game.public_damage = snap.public_damage;
+        game.start_turn = game.battle.turn;
+        game.turn_offset = 0;
+        game.turns_since_progress = snap.turns_since_progress;
+        game.hist = snap.hist;
+        game.hist_len = snap.hist_len;
+        game.team_ids = .{ -1, -1 };
+        game.team_probs = .{ 0.0, 0.0 };
+        game.players = .{ .{}, .{} };
+        for (0..2) |p| {
+            const r = 2 * gid + p;
+            bufs.valid[r] = 0;
+            bufs.forced[r] = 0;
+            bufs.first[r] = 0;
+            bufs.n_events[r] = 0;
+        }
+        observeBoth(&job, game, gid, .{ .{}, .{} }, .{ .{}, .{} }) catch |e| {
+            fail("pkrl_snap_restore: {s}", .{@errorName(e)});
+            return -1;
+        };
+    }
+    return 0;
+}
+
 pub export fn pkrl_destroy(env: *Env) void {
     env.worker_pool.destroy(env.allocator);
     if (env.by_species.len > 0) {
@@ -897,6 +978,7 @@ pub export fn pkrl_destroy(env: *Env) void {
         env.allocator.free(env.by_species);
     }
     if (env.snap_shards.len > 0) env.allocator.free(env.snap_shards);
+    if (env.snaps.len > 0) env.allocator.free(env.snaps);
     if (env.tree.len > 0) env.allocator.free(env.tree);
     if (env.team_cdf.len > 0) env.allocator.free(env.team_cdf);
     if (env.team_probs.len > 0) env.allocator.free(env.team_probs);

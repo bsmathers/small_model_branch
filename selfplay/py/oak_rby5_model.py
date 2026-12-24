@@ -57,6 +57,7 @@ class OakRby5Config:
     pp_aux: bool = True
     belief_head: bool = True    # strictly detached (0.00 trunk gradient)
     aux_trunk_scale: float = 0.10
+    hist_gru_d: int = 0         # >0 (e.g. 128) -> small public-history GRU residual injected into [FIELD] token
 
 
 def _p2_mlp(in_dim: int, d: int) -> nn.Sequential:
@@ -245,6 +246,18 @@ class OakRby5Model(nn.Module):
         # 2D pairwise matchup bias [6, 6, 20] -> [H, 6, 6] injected into 18x18 attention
         self.pair_bias = nn.Linear(20, cfg.heads) if cfg.pair_bias else None
 
+        # Optional small recurrent history GRU (pure public board+active summary -> residual into [FIELD], keeps N=18)
+        if cfg.hist_gru_d > 0:
+            hd = int(cfg.hist_gru_d)
+            self.hist_in_proj = nn.Linear(d, hd)
+            self.hist_gru = nn.GRU(hd, hd, batch_first=True)
+            self.hist_norm = RMSNorm(hd, eps=cfg.rms_eps)
+            self.hist_out_proj = nn.Linear(hd, d)
+            nn.init.normal_(self.hist_out_proj.weight, std=0.01)
+            nn.init.zeros_(self.hist_out_proj.bias)
+        else:
+            self.hist_in_proj = self.hist_gru = self.hist_norm = self.hist_out_proj = None
+
         # 6-layer bidirectional Pre-RMSNorm SwiGLU trunk (oak rby5 exact geometry)
         self.blocks = nn.ModuleList(
             OakSwiGLUBlock(d, cfg.heads, cfg.ff, cfg.rms_eps, qk_norm=cfg.qk_norm, manual_attn=cfg.manual_attn)
@@ -328,8 +341,16 @@ class OakRby5Model(nn.Module):
         h_gate = ((h.float() * hw).sum(dim=-2) / hw.sum(dim=-2).clamp_min(1e-4)).to(dt)
         return h_sum, h_gate
 
-    def _encode_tokens(self, ids: torch.Tensor, floats: torch.Tensor, legal_u8: torch.Tensor):
-        """Build 18-token representation [B, 18, d] + optional 2D pair_bias [B, H, 18, 18] + opp_act_norm."""
+    def _encode_tokens(
+        self,
+        ids: torch.Tensor,
+        floats: torch.Tensor,
+        legal_u8: torch.Tensor,
+        *,
+        h_in: torch.Tensor | None = None,
+        seq_len: int = 1,
+    ):
+        """Build 18-token representation [B, 18, d] + optional 2D pair_bias + opp_act_norm + optional new GRU h."""
         i, f = split_ids(ids), split_floats(floats)
         b = ids.shape[0]
         dt = floats.dtype
@@ -834,7 +855,29 @@ class OakRby5Model(nn.Module):
                 opp_last_ctr, own_last_ctr, own_ctr_dmg, opp_ctr_dmg,
             ])
         field_in = torch.cat(field_parts, dim=-1)
-        field_t = (self.field_mlp(field_in) + self.role_field.to(dt)).unsqueeze(1)
+        field_base = self.field_mlp(field_in)
+
+        h_new = None
+        if self.hist_gru is not None:
+            opp_act_base = (opp_t * opp_act_norm.to(dt).unsqueeze(-1)).sum(dim=1)
+            hist_in = F.silu(self.hist_in_proj(field_base + own_t[:, 0] + opp_act_base))  # [B, hd]
+            hd = self.cfg.hist_gru_d
+            with torch.autocast(dev.type, enabled=False):
+                if seq_len > 1:
+                    assert b % seq_len == 0, f"batch {b} must be divisible by seq_len={seq_len}"
+                    bs = b // seq_len
+                    h0 = torch.zeros((1, bs, hd), dtype=torch.float32, device=dev) if h_in is None else h_in.float().unsqueeze(0).contiguous()
+                    h_seq, _ = self.hist_gru(hist_in.float().view(bs, seq_len, hd), h0)
+                    h_flat = h_seq.reshape(b, hd)
+                    h_new = h_seq[:, -1]
+                else:
+                    h0 = torch.zeros((1, b, hd), dtype=torch.float32, device=dev) if h_in is None else h_in.float().unsqueeze(0).contiguous()
+                    h_seq, _ = self.hist_gru(hist_in.float().unsqueeze(1), h0)
+                    h_flat = h_seq[:, 0]
+                    h_new = h_flat
+            field_base = field_base + self.hist_out_proj(self.hist_norm(h_flat).to(dt))
+
+        field_t = (field_base + self.role_field.to(dt)).unsqueeze(1)
 
         cls_t = self.cls_token.to(dt).view(1, 1, -1).expand(b, 1, -1)
         x = torch.cat([cls_t, field_t, move_t, own_t, opp_t], dim=1)  # [B, 18, d]
@@ -853,7 +896,7 @@ class OakRby5Model(nn.Module):
             attn_bias[:, :, 6:12, 12:18] = pb
             attn_bias[:, :, 12:18, 6:12] = pb.transpose(-2, -1)
 
-        return x, attn_bias, opp_act_norm
+        return x, attn_bias, opp_act_norm, h_new
 
     def _policy_from_tokens(
         self,
@@ -876,11 +919,19 @@ class OakRby5Model(nn.Module):
             return logits.masked_fill(~legal, float("-inf"))
         return logits.masked_fill(~legal, NEG_LOGIT)
 
-    def forward_value(self, ids: torch.Tensor, floats: torch.Tensor, legal_u8: torch.Tensor | None = None) -> torch.Tensor:
+    def forward_value(
+        self,
+        ids: torch.Tensor,
+        floats: torch.Tensor,
+        legal_u8: torch.Tensor | None = None,
+        *,
+        h_in: torch.Tensor | None = None,
+        seq_len: int = 1,
+    ) -> torch.Tensor:
         """Fast value_only=True path (exact oak forward_cls_only on final block) -> [B, 3] (win, loss, draw)."""
         if legal_u8 is None:
             legal_u8 = torch.ones((ids.shape[0], 9), dtype=torch.uint8, device=ids.device)
-        x, attn_bias, _ = self._encode_tokens(ids, floats, legal_u8)
+        x, attn_bias, _, _ = self._encode_tokens(ids, floats, legal_u8, h_in=h_in, seq_len=seq_len)
         for blk in self.blocks[:-1]:
             x = blk(x, attn_bias)
         cls = self.final_norm(self.blocks[-1].forward_cls_only(x, attn_bias))
@@ -898,12 +949,15 @@ class OakRby5Model(nn.Module):
         taken_action: torch.Tensor | None = None,
         return_aux: bool = False,
         hard_mask: bool = True,
+        h_in: torch.Tensor | None = None,
+        seq_len: int = 1,
+        return_h: bool = False,
     ):
         """Unified forward compatible with evaluate.py (`policy_only=True`) and train_v13_oak.py."""
         if value_only:
-            return self.forward_value(ids, floats, legal_u8)
+            return self.forward_value(ids, floats, legal_u8, h_in=h_in, seq_len=seq_len)
 
-        x, attn_bias, opp_act_norm = self._encode_tokens(ids, floats, legal_u8)
+        x, attn_bias, opp_act_norm, h_new = self._encode_tokens(ids, floats, legal_u8, h_in=h_in, seq_len=seq_len)
 
         if policy_only:
             for blk in self.blocks[:-1]:
@@ -913,7 +967,7 @@ class OakRby5Model(nn.Module):
             logits = self._policy_from_tokens(
                 hp[:, 0], hp[:, 1:5], hp[:, 5], hp[:, 6:11], hp[:, 11:17], opp_act_norm, legal_u8, hard_mask=hard_mask
             )
-            return logits, None
+            return logits, (h_new if return_h else None)
 
         for blk in self.blocks:
             x = blk(x, attn_bias)
@@ -947,8 +1001,8 @@ class OakRby5Model(nn.Module):
 
         if not return_aux:
             if with_q:
-                return policy_logits, value_logits, q_out
-            return policy_logits, value_logits
+                return (policy_logits, value_logits, q_out, h_new) if return_h else (policy_logits, value_logits, q_out)
+            return (policy_logits, value_logits, h_new) if return_h else (policy_logits, value_logits)
 
         aux = {}
         if self.pp_usage_head is not None:
@@ -959,7 +1013,7 @@ class OakRby5Model(nn.Module):
             # Strictly detached: 0.00 trunk gradient interference!
             aux["belief_species"] = self.belief_species(cls.detach()).float()            # [B, 152]
             aux["belief_moves"] = self.belief_moves(opp_mons.detach()).float()           # [B, 6, 168]
-        return policy_logits, value_logits, q_out, aux
+        return (policy_logits, value_logits, q_out, aux, h_new) if return_h else (policy_logits, value_logits, q_out, aux)
 
 
 def count_parameters(model: nn.Module) -> int:
@@ -972,6 +1026,7 @@ def param_breakdown(model: OakRby5Model) -> dict[str, int]:
         "moveset_proj", "field_mlp", "move_mlp", "own_mon_mlp", "opp_mon_mlp", "active_mlp",
         "cls_token", "role_field", "role_our_move", "role_our_active", "role_our_bench",
         "role_opp_active", "role_opp_bench", "pair_bias",
+        "hist_in_proj", "hist_gru", "hist_norm", "hist_out_proj",
     }
     trunk = {"blocks", "final_norm"}
     core_h = {"value_head", "policy_q", "key_move", "key_switch", "q_move", "q_switch"}

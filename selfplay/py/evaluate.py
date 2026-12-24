@@ -88,11 +88,21 @@ def load_selfplay(path: str, device):
 class SelfPlayPlayer:
     def __init__(self, model: SelfPlayModel):
         self.model = model
-        self.d = model.cfg.d
-        self.stateless = getattr(model.cfg, "arch", None) in ("loxias", "oak_rby5")
+        self.hist_d = int(getattr(model.cfg, "hist_gru_d", 0))
+        self.has_hist = self.hist_d > 0
+        self.d = self.hist_d if self.has_hist else model.cfg.d
+        is_modern = getattr(model.cfg, "arch", None) in ("loxias", "oak_rby5")
+        self.stateless = is_modern and (not self.has_hist)
+        self.needs_events = not is_modern
 
     def __call__(self, o: dict, rows: torch.Tensor, h: torch.Tensor, amp: bool):
         with torch.autocast(o["floats"].device.type, dtype=torch.bfloat16, enabled=amp):
+            if self.has_hist:
+                logits, h_new = self.model(
+                    o["ids"][rows], o["floats"][rows], o["legal"][rows],
+                    policy_only=True, h_in=h, return_h=True,
+                )
+                return logits.float(), h_new.float()
             if self.stateless:
                 logits, _ = self.model(o["ids"][rows], o["floats"][rows], o["legal"][rows], policy_only=True)
                 return logits.float(), h
@@ -123,6 +133,8 @@ class Ablated:
     def __init__(self, player, nomem: bool = False, nolog: bool = False, temperature: float | None = None, nodmg: bool = False):
         self.player, self.nomem, self.nolog, self.temperature, self.nodmg = player, nomem, nolog, temperature, nodmg
         self.d = player.d
+        self.stateless = getattr(player, "stateless", False)
+        self.needs_events = getattr(player, "needs_events", not self.stateless)
 
     def __call__(self, o: dict, rows: torch.Tensor, h: torch.Tensor, amp: bool):
         if self.nolog:
@@ -174,8 +186,9 @@ def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float 
     games = max(4, -(-games // 4) * 4)
     env = Env(games, threads or available_cpus(), seed, tables, teams, share_a=share_a, shares=shares, max_turns=max_turns, lib=lib)
     env.set_paired(True)
-    need_events = not (getattr(candidate, "stateless", False) and getattr(opponent, "stateless", False)
-                       and not hasattr(candidate, "attach") and not hasattr(opponent, "attach"))
+    cand_ev = getattr(candidate, "needs_events", not getattr(candidate, "stateless", False))
+    opp_ev = getattr(opponent, "needs_events", not getattr(opponent, "stateless", False))
+    need_events = bool(cand_ev or opp_ev or hasattr(candidate, "attach") or hasattr(opponent, "attach"))
     if not need_events:
         env.set_skip_events(True)
     t0 = time.time()

@@ -37,6 +37,7 @@ import tomllib
 from dataclasses import asdict
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -465,6 +466,21 @@ def _act_v13_full(model: OakRby5Model, ids: torch.Tensor, floats: torch.Tensor, 
         return model(ids, floats.bfloat16() if amp else floats, legal, with_q=model.cfg.q_head, hard_mask=False)
 
 
+def _act_v13_full_rec(
+    model: OakRby5Model,
+    ids: torch.Tensor,
+    floats: torch.Tensor,
+    legal: torch.Tensor,
+    h_in: torch.Tensor,
+    amp: bool,
+):
+    with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
+        return model(
+            ids, floats.bfloat16() if amp else floats, legal,
+            with_q=model.cfg.q_head, hard_mask=False, h_in=h_in, seq_len=1, return_h=True,
+        )
+
+
 def _act_v13_pol(model: OakRby5Model, ids: torch.Tensor, floats: torch.Tensor, legal: torch.Tensor, amp: bool):
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
         return model(ids, floats.bfloat16() if amp else floats, legal, policy_only=True, hard_mask=False)[0]
@@ -502,8 +518,10 @@ def flat_rl_step_v13(
     pp_w: float,
     bel_w: float,
     magnet_kind: str = "attack_switch",
+    h_in: torch.Tensor | None = None,
+    seq_len: int = 1,
 ):
-    """Single compiled oak-style PPO + Expected SARSA + capped Dual PP + detached belief step."""
+    """Single compiled oak-style PPO + Expected SARSA + capped Dual PP + detached belief step (supports K-step GRU BPTT)."""
     legal = legal_u8 > 0
     use_q = model.cfg.q_head and q_coef > 0.0
     use_aux = (model.cfg.pp_aux and pp_w > 0.0 and pp_usage_tgt is not None) or (
@@ -518,6 +536,8 @@ def flat_rl_step_v13(
             taken_action=action if use_q else None,
             return_aux=use_aux,
             hard_mask=False,
+            h_in=h_in,
+            seq_len=seq_len,
         )
     if use_aux:
         logits, val_logits, q_taken, aux = out
@@ -575,10 +595,10 @@ def flat_rl_step_v13(
         "bel": bel_loss.detach(),
         "kl_data": kl_data.detach(),
         "kl_mag": kl_mag.detach(),
-        "H": ent.mean().detach(),
-        "Hn": (ent / torch.log(n_leg)).mean().detach(),
-        "p99": (pmax > 0.99).float().mean().detach(),
-        "clip": ((ratio - 1.0).abs() > clip).float().mean().detach(),
+        "H": (ent * wn).mean().detach(),
+        "Hn": ((ent / torch.log(n_leg)) * wn).mean().detach(),
+        "p99": ((pmax > 0.99).float() * wn).mean().detach(),
+        "clip": (((ratio - 1.0).abs() > clip).float() * wn).mean().detach(),
     }
     return loss, metrics
 
@@ -677,6 +697,8 @@ def measure_trunk_grad_split(
     q_coef: float,
     pp_w: float,
     bel_w: float,
+    h_in: torch.Tensor | None = None,
+    seq_len: int = 1,
 ) -> dict[str, float]:
     """Compute exact L2 gradient norm into trunk blocks from each loss component separately."""
     trunk_params = [p for p in model.blocks.parameters() if p.requires_grad]
@@ -700,6 +722,7 @@ def measure_trunk_grad_split(
             out = model(
                 ids, floats.bfloat16() if amp else floats.float(), legal_u8,
                 with_q=use_q, taken_action=action if use_q else None, return_aux=use_aux, hard_mask=False,
+                h_in=h_in, seq_len=seq_len,
             )
         if use_aux:
             logits, val_logits, q_taken, aux = out
@@ -1024,6 +1047,246 @@ class OakCollector:
         return b, boot, stats
 
 
+class PLRMidgameArchive:
+    """Prioritized Level Replay (Jiang et al., ICML 2021) middlegame starting-state archive.
+
+    Maintains a fixed-capacity per-lane archive of complex middlegame simulator states (via Zig
+    `env.snap_save` / `env.snap_restore`) paired with exact recurrent GRU hidden states `(h_p1, h_p2)`:
+      - Score S(i) = 4 * p_i * (1 - p_i) in [0, 1] (exact Bernoulli outcome variance from V_net,
+        symmetrized across P1 and P2, refreshed whenever a snapshot is replayed).
+      - Sampling distribution (PLR Eq. 1-4):
+            P_PLR(i) = (1 - rho) * P_S(i) + rho * P_C(i)
+        with rank-prioritized score P_S(i) ~ rank(S_i)^(-1/beta) and staleness P_C(i) ~ (c - c_i).
+      - Complex middlegame filter: turn >= min_turn, both sides >= min_alive_each alive, and
+        total alive <= max_alive_total (excludes Turn-1 full 6v6 openings and 1v1/2v1 endgames).
+    """
+
+    def __init__(
+        self,
+        env,
+        *,
+        cap: int = 4096,
+        hist_d: int = 0,
+        beta: float = 1.0,
+        rho: float = 0.10,
+        min_turn: int = 8,
+        min_alive_each: int = 2,
+        max_alive_total: int = 10,
+        min_fill: int = 64,
+        insert_per_step: int = 16,
+    ):
+        self.cap = max(64, int(cap))
+        self.hist_d = int(hist_d)
+        self.beta = max(float(beta), 1e-3)
+        self.rho = min(max(float(rho), 0.0), 1.0)
+        self.min_turn = int(min_turn)
+        self.min_alive_each = int(min_alive_each)
+        self.max_alive_total = int(max_alive_total)
+        self.min_fill = min(self.cap, max(8, int(min_fill)))
+        self.insert_per_step = max(1, int(insert_per_step))
+
+        env.snap_reserve(self.cap)
+        self.scores = np.zeros(self.cap, dtype=np.float64)
+        self.timestamps = np.zeros(self.cap, dtype=np.int64)
+        self.h_states = torch.zeros((self.cap, 2, self.hist_d), dtype=torch.float16) if self.hist_d > 0 else None
+        self.active_snap = np.full(env.n_games, -1, dtype=np.int32)
+        self.size = 0
+        self.clock = 0
+
+    def sampling_probs(self) -> np.ndarray:
+        """Exact PLR Eq. 1-4 probability distribution over archived states [0..size-1]."""
+        n = self.size
+        if n <= 0:
+            return np.zeros(0, dtype=np.float64)
+        order = np.argsort(-self.scores[:n], kind="mergesort")
+        ranks = np.empty(n, dtype=np.float64)
+        ranks[order] = np.arange(1, n + 1, dtype=np.float64)
+        ps = np.power(ranks, -1.0 / self.beta)
+        ps /= ps.sum()
+        stale = np.maximum(self.clock - self.timestamps[:n], 0).astype(np.float64)
+        s_sum = float(stale.sum())
+        pc = (stale / s_sum) if s_sum > 0.0 else np.full(n, 1.0 / float(n), dtype=np.float64)
+        p = (1.0 - self.rho) * ps + self.rho * pc
+        p /= p.sum()
+        return p
+
+    def record_candidates(
+        self,
+        env,
+        raw_obs: dict,
+        v_probs_cpu: torch.Tensor,
+        h_prev_cpu: torch.Tensor | None,
+        rng: np.random.Generator,
+    ) -> int:
+        """Refresh scores on just-replayed snapshots and insert up to `insert_per_step` middlegame states."""
+        self.clock += 1
+        G = env.n_games
+        valid = raw_obs["valid"].numpy().astype(bool).reshape(G, 2)
+        forced = raw_obs["forced"].numpy().astype(bool).reshape(G, 2)
+        both_dec = valid[:, 0] & (~forced[:, 0]) & valid[:, 1] & (~forced[:, 1])
+
+        # Symmetrized Bernoulli outcome variance S = 4 * p * (1 - p) in [0, 1]
+        vp = v_probs_cpu.float().numpy().reshape(G, 2, 3)
+        p1 = vp[:, 0, 0] + 0.5 * vp[:, 0, 2]
+        p2 = vp[:, 1, 0] + 0.5 * vp[:, 1, 2]
+        p_sym = np.clip(0.5 * (p1 + (1.0 - p2)), 0.0, 1.0)
+        b_var = 4.0 * p_sym * (1.0 - p_sym)
+
+        # 1. Exact PLR score refresh on games that were just restored from an archived snapshot
+        act_g = np.flatnonzero((self.active_snap >= 0) & both_dec)
+        if act_g.size > 0:
+            sids_r = self.active_snap[act_g]
+            self.scores[sids_r] = b_var[act_g]
+            self.timestamps[sids_r] = self.clock
+            self.active_snap[act_g] = -1
+
+        # 2. Identify eligible complex middlegame states (exclude Turn-1 6v6 openings & 1v1/2v1 endgames)
+        turn = raw_obs["turn"].numpy()
+        own_hp = raw_obs["floats"][:, 0:60:10].numpy().reshape(G, 2, 6)
+        alive = (own_hp > 1e-4).sum(axis=-1)  # [G, 2] exact true alive counts for P1 and P2
+        elig_mask = (
+            both_dec
+            & (turn >= self.min_turn)
+            & (alive[:, 0] >= self.min_alive_each)
+            & (alive[:, 1] >= self.min_alive_each)
+            & ((alive[:, 0] + alive[:, 1]) <= self.max_alive_total)
+            & (self.active_snap < 0)
+        )
+        elig = np.flatnonzero(elig_mask)
+        if elig.size == 0:
+            return 0
+
+        k = min(self.insert_per_step, int(elig.size))
+        if elig.size > k:
+            chosen = rng.choice(elig, size=k, replace=False)
+        else:
+            chosen = elig
+
+        save_sids = np.empty(k, dtype=np.int32)
+        save_gids = chosen.astype(np.int32)
+        for j in range(k):
+            g = int(save_gids[j])
+            sc = float(b_var[g])
+            if self.size < self.cap:
+                sid = self.size
+                self.size += 1
+            else:
+                # Evict lowest score with gentle staleness aging so archive tracks current policy
+                eff = self.scores - 1e-4 * (self.clock - self.timestamps)
+                sid = int(np.argmin(eff))
+            self.scores[sid] = sc
+            self.timestamps[sid] = self.clock
+            if self.h_states is not None and h_prev_cpu is not None:
+                self.h_states[sid, 0].copy_(h_prev_cpu[2 * g])
+                self.h_states[sid, 1].copy_(h_prev_cpu[2 * g + 1])
+            save_sids[j] = sid
+
+        env.snap_save(torch.from_numpy(save_sids), torch.from_numpy(save_gids))
+        return k
+
+    def maybe_restore_ended(
+        self,
+        env,
+        ended_h: torch.Tensor,
+        reset_frac: float,
+        h_lane: torch.Tensor | None,
+        rng: np.random.Generator,
+    ) -> int:
+        """With probability `reset_frac`, replace freshly restarted games with PLR-sampled middlegame snapshots."""
+        if reset_frac <= 0.0 or self.size < self.min_fill or not bool(ended_h.any()):
+            return 0
+        ended_g = np.flatnonzero(ended_h.numpy())
+        if ended_g.size == 0:
+            return 0
+        # Clear active_snap on any ended game
+        self.active_snap[ended_g] = -1
+        take_mask = rng.random(ended_g.size) < reset_frac
+        rst_g = ended_g[take_mask].astype(np.int32)
+        if rst_g.size == 0:
+            return 0
+
+        probs = self.sampling_probs()
+        sids = rng.choice(self.size, size=rst_g.size, replace=True, p=probs).astype(np.int32)
+        seeds = rng.integers(1, (1 << 62), size=rst_g.size, dtype=np.int64)
+        env.snap_restore(torch.from_numpy(rst_g), torch.from_numpy(sids), torch.from_numpy(seeds))
+        self.timestamps[sids] = self.clock
+        self.active_snap[rst_g] = sids
+
+        if h_lane is not None and self.h_states is not None:
+            g_t = torch.from_numpy(rst_g.astype(np.int64))
+            s_t = torch.from_numpy(sids.astype(np.int64))
+            h_src = self.h_states[s_t].to(device=h_lane.device, dtype=h_lane.dtype)  # [M, 2, hd]
+            r0 = (2 * g_t).to(h_lane.device)
+            r1 = r0 + 1
+            h_lane[r0] = h_src[:, 0]
+            h_lane[r1] = h_src[:, 1]
+            # Preserve restored h_lane on next step (do NOT zero h as a fresh Turn-1 game!)
+            env.obs["first"][2 * g_t] = 0
+            env.obs["first"][2 * g_t + 1] = 0
+        return int(rst_g.size)
+
+
+def build_bptt_chunks(
+    cg_data: dict[str, torch.Tensor],
+    f_adv: torch.Tensor,
+    f_tgt_v: torch.Tensor,
+    f_q_tgt: torch.Tensor,
+    kept_idx: torch.Tensor,
+    row_w: torch.Tensor,
+    *,
+    seq_len: int,
+    device: torch.device,
+) -> dict[str, torch.Tensor]:
+    """Slice complete contiguous trajectories into fixed `seq_len` BPTT chunks for recurrent GRU PPO.
+
+    Advantage-filtered rows get `weight = 0.0` (preserving exact contiguous GRU turn transitions without
+    applying policy/value loss to dropped rows); chunks with zero active rows are discarded.
+    """
+    K = max(1, int(seq_len))
+    N = int(cg_data["ids"].shape[0])
+    w_all = torch.zeros(N, dtype=torch.float32, device=device)
+    w_all[kept_idx] = row_w.float()
+    w_all_cpu = w_all.cpu()
+
+    starts = cg_data["start"].tolist()
+    lengths = cg_data["length"].tolist()
+    c_starts: list[int] = []
+    c_lens: list[int] = []
+    for s, L in zip(starts, lengths):
+        for off in range(0, L, K):
+            cl = min(K, L - off)
+            if float(w_all_cpu[s + off : s + off + cl].sum().item()) > 0.0:
+                c_starts.append(s + off)
+                c_lens.append(cl)
+
+    if not c_starts:
+        return {}
+
+    cs_t = torch.tensor(c_starts, dtype=torch.long)
+    cl_t = torch.tensor(c_lens, dtype=torch.long)
+    offs = torch.arange(K, dtype=torch.long)
+    raw_idx = cs_t[:, None] + offs[None, :]
+    in_b = offs[None, :] < cl_t[:, None]
+    safe_idx = torch.where(in_b, raw_idx, cs_t[:, None])  # [C, K] CPU
+    safe_d = safe_idx.to(device)
+    in_b_d = in_b.to(device)
+
+    chunk_w = torch.where(in_b_d, w_all[safe_d], torch.zeros_like(w_all[safe_d]))  # [C, K]
+    return {
+        "n_chunks": torch.tensor(len(c_starts), dtype=torch.long),
+        "ids": cg_data["ids"][safe_idx].to(device, non_blocking=True),
+        "floats": cg_data["floats"][safe_idx].to(device, non_blocking=True),
+        "legal": cg_data["legal"][safe_idx].to(device, non_blocking=True),
+        "action": cg_data["action"][safe_idx].to(device, non_blocking=True),
+        "safe_logp": cg_data["safe_logp"][safe_idx].to(device, non_blocking=True),
+        "adv": f_adv[safe_d],
+        "tgt_v": f_tgt_v[safe_d],
+        "q_tgt": f_q_tgt[safe_d],
+        "row_w": chunk_w,
+        "h_init": cg_data["h_prev"][cs_t].to(device, non_blocking=True),  # [C, hist_d]
+    }
+
+
 class CompleteGameBuffer:
     """Vectorized CPU trajectory store matching oak/src/oak/rl/buffer.py (100% complete finished games, zero truncation).
 
@@ -1031,14 +1294,16 @@ class CompleteGameBuffer:
     and pops contiguous complete trajectories when `n_done >= games_per_iter`, compacting still-open games cleanly.
     """
 
-    COLS = ("ids", "floats", "legal", "action", "safe_logp", "probs", "q_exp", "q_pick", "q_spread", "eg_val", "eg_ok", "traj_key")
+    BASE_COLS = ("ids", "floats", "legal", "action", "safe_logp", "probs", "q_exp", "q_pick", "q_spread", "eg_val", "eg_ok", "traj_key")
 
-    def __init__(self, n_games: int, *, at_cap: str = "draw", max_turns: int = 300):
+    def __init__(self, n_games: int, *, at_cap: str = "draw", max_turns: int = 300, hist_d: int = 0):
         if at_cap not in ("draw", "drop", "bootstrap"):
             raise ValueError(f"at_cap must be draw|drop|bootstrap, got {at_cap!r}")
         self.n_games = int(n_games)
         self.at_cap = at_cap
         self.max_turns = int(max_turns)
+        self.hist_d = int(hist_d)
+        self.COLS = self.BASE_COLS + (("h_prev",) if self.hist_d > 0 else ())
         self.game_seq = torch.arange(self.n_games, dtype=torch.int64)
         self.base_seq = 0
         self.next_seq = self.n_games
@@ -1066,6 +1331,7 @@ class CompleteGameBuffer:
         q_exp: torch.Tensor,
         q_pick: torch.Tensor,
         q_spread: torch.Tensor,
+        h_prev: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor] | None:
         if not bool(mask_cpu.any()):
             return None
@@ -1089,6 +1355,8 @@ class CompleteGameBuffer:
             "eg_ok": torch.zeros((n_k,), dtype=torch.bool),
             "traj_key": traj_key,
         }
+        if self.hist_d > 0:
+            chunk["h_prev"] = h_prev if h_prev is not None else torch.zeros((n_k, self.hist_d), dtype=torch.float16)
         self.chunks.append(chunk)
         return chunk
 
@@ -1186,7 +1454,11 @@ class CompleteGameBuffer:
 
 
 class CompleteGameCollector:
-    """Exact oak-style double-buffered libpkrl collector: runs until `games_per_iter` complete games finish."""
+    """Exact oak-style double-buffered libpkrl collector: runs until `games_per_iter` complete games finish.
+
+    Optionally maintains per-lane recurrent history GRU hidden states (`cfg.hist_gru_d > 0`) and
+    Prioritized Level Replay (PLR) middlegame starting-state archives (`midgame_reset_frac > 0`).
+    """
 
     def __init__(
         self,
@@ -1201,15 +1473,25 @@ class CompleteGameCollector:
         exp3_env_indices: set[int] | None = None,
         eg_rescore: int = 0,
         ovo_per_step: int = 0,
+        midgame_reset_frac: float = 0.0,
+        midgame_cap: int = 4096,
+        midgame_beta: float = 1.0,
+        midgame_rho: float = 0.10,
+        midgame_min_turn: int = 8,
+        midgame_min_alive: int = 2,
+        midgame_max_alive: int = 10,
+        seed: int = 0,
     ):
         self.envs = list(envs)
         self.device = device
         self.cfg = cfg
-        self.act_full_fn = act_full_fn or _act_v13_full
+        self.hist_d = int(cfg.hist_gru_d)
+        self.act_full_fn = act_full_fn or (_act_v13_full_rec if self.hist_d > 0 else _act_v13_full)
         self.team_exp3 = team_exp3
         self.exp3_env_indices = set(range(len(self.envs))) if exp3_env_indices is None else set(exp3_env_indices)
         self.eg_rescore = int(eg_rescore)
         self.ovo_per_lane = max(1, int(ovo_per_step) // max(len(self.envs), 1)) if (self.eg_rescore > 0 and ovo_per_step > 0) else 0
+        self.midgame_reset_frac = float(midgame_reset_frac)
 
         self.rows = [(sum(e.rows for e in self.envs[:i]), sum(e.rows for e in self.envs[:i + 1])) for i in range(len(self.envs))]
         self.gm = [(r0 // 2, r1 // 2) for r0, r1 in self.rows]
@@ -1217,10 +1499,28 @@ class CompleteGameCollector:
         self.G = self.R // 2
         self.workers = [_LaneWorker(e) for e in self.envs]
         self.obs = [e.reset() for e in self.envs]
-        self.buf = CompleteGameBuffer(self.G, at_cap=at_cap, max_turns=max_turns)
+        self.buf = CompleteGameBuffer(self.G, at_cap=at_cap, max_turns=max_turns, hist_d=self.hist_d)
         self._pending = [False] * len(self.envs)
         self._prev_turn = [o["turn"].clone() for o in self.obs]
         self._pending_eg: list[tuple[dict[str, torch.Tensor], torch.Tensor] | None] = [None] * len(self.envs)
+        self.h = [torch.zeros((e.rows, self.hist_d), dtype=torch.float32, device=device) for e in self.envs] if self.hist_d > 0 else None
+        self._plr_rng = np.random.default_rng(int(seed) + 314159)
+        if self.midgame_reset_frac > 0.0:
+            self.plr_archives = [
+                PLRMidgameArchive(
+                    e,
+                    cap=midgame_cap,
+                    hist_d=self.hist_d,
+                    beta=midgame_beta,
+                    rho=midgame_rho,
+                    min_turn=midgame_min_turn,
+                    min_alive_each=midgame_min_alive,
+                    max_alive_total=midgame_max_alive,
+                )
+                for e in self.envs
+            ]
+        else:
+            self.plr_archives = None
 
     def close(self) -> None:
         for w in self.workers:
@@ -1242,6 +1542,7 @@ class CompleteGameCollector:
         self._sync_team_weights()
 
         total_ended = 0
+        total_restored = 0
         turns_run = 0
         team_ids_list, team_probs_list, team_out_list = [], [], []
 
@@ -1275,6 +1576,11 @@ class CompleteGameCollector:
                         team_ids_list.append(et[ended_h].clone())
                         team_probs_list.append(ep[ended_h].clone())
                         team_out_list.append(out_h[ended_h].clone())
+                    if self.plr_archives is not None and n_end > 0:
+                        total_restored += self.plr_archives[i].maybe_restore_ended(
+                            self.envs[i], ended_h, self.midgame_reset_frac,
+                            self.h[i] if self.h is not None else None, self._plr_rng,
+                        )
 
                 raw = self.obs[i]
                 ids_h = raw["ids"]
@@ -1291,12 +1597,24 @@ class CompleteGameCollector:
                 legal_s[~valid, 0] = 1
                 legal_b = legal_s > 0
 
-                out = self.act_full_fn(model, ids, floats, legal_s, amp)
-                if model.cfg.q_head:
-                    logits, val_logits, q_all = out
+                h_prev = None
+                if self.hist_d > 0:
+                    first = _to(raw["first"]).bool() & valid
+                    h_prev = torch.where(first[:, None], torch.zeros_like(self.h[i]), self.h[i])
+                    out = self.act_full_fn(model, ids, floats, legal_s, h_prev, amp)
+                    if model.cfg.q_head:
+                        logits, val_logits, q_all, h_new = out
+                    else:
+                        logits, val_logits, h_new = out
+                        q_all = None
+                    self.h[i] = torch.where(valid[:, None], h_new.float(), h_prev)
                 else:
-                    logits, val_logits = out
-                    q_all = None
+                    out = self.act_full_fn(model, ids, floats, legal_s, amp)
+                    if model.cfg.q_head:
+                        logits, val_logits, q_all = out
+                    else:
+                        logits, val_logits = out
+                        q_all = None
 
                 logits_f = logits.float()
                 val_f = val_logits.float()
@@ -1319,6 +1637,14 @@ class CompleteGameCollector:
                 action = torch.multinomial(probs_a.clamp_min(1e-12), 1, generator=gen).squeeze(-1)
                 q_pick = q_p.gather(1, action.unsqueeze(1)).squeeze(1) if q_p is not None else q_exp
 
+                # PLR middlegame archive: save live states + exact pre-step h_prev BEFORE env.step() advances them
+                if self.plr_archives is not None:
+                    self.plr_archives[i].record_candidates(
+                        self.envs[i], raw, v_probs.cpu(),
+                        h_prev.half().cpu() if h_prev is not None else None,
+                        self._plr_rng,
+                    )
+
                 # Record ONLY real decision points (valid & ~forced) before submitting env.step()
                 keep_h = valid_h & (~forced_h)
                 act_host = action.to(torch.uint8).cpu()
@@ -1336,6 +1662,7 @@ class CompleteGameCollector:
                         q_exp[k_idx_d].cpu(),
                         q_pick[k_idx_d].cpu(),
                         q_sp[k_idx_d].cpu(),
+                        h_prev=h_prev[k_idx_d].half().cpu() if h_prev is not None else None,
                     )
                     if self.ovo_per_lane > 0 and chunk_ref is not None:
                         row_map = torch.full((keep_h.numel(),), -1, dtype=torch.int32)
@@ -1381,6 +1708,11 @@ class CompleteGameCollector:
                     team_ids_list.append(et[ended_h].clone())
                     team_probs_list.append(ep[ended_h].clone())
                     team_out_list.append(out_h[ended_h].clone())
+                if self.plr_archives is not None and n_end > 0:
+                    total_restored += self.plr_archives[i].maybe_restore_ended(
+                        self.envs[i], ended_h, self.midgame_reset_frac,
+                        self.h[i] if self.h is not None else None, self._plr_rng,
+                    )
 
         if self.team_exp3 is not None and team_out_list:
             self.team_exp3.update(
@@ -1390,7 +1722,16 @@ class CompleteGameCollector:
             )
 
         data = self.buf.take()
-        stats = {"games": total_ended, "turns": turns_run, "pool_wins": 0.0, "pool_games": 0}
+        plr_size = sum(a.size for a in self.plr_archives) if self.plr_archives is not None else 0
+        plr_mean_s = (
+            float(np.mean([a.scores[:a.size].mean() for a in self.plr_archives if a.size > 0]))
+            if (self.plr_archives is not None and plr_size > 0)
+            else 0.0
+        )
+        stats = {
+            "games": total_ended, "turns": turns_run, "pool_wins": 0.0, "pool_games": 0,
+            "plr_size": plr_size, "plr_restored": total_restored, "plr_mean_s": plr_mean_s,
+        }
         return data, stats
 
 
@@ -1983,7 +2324,11 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         log(out_dir, "starting v13 RL from scratch (random init)")
 
     do_compile = (args.compile == "on") or (args.compile == "auto" and device.type == "cuda")
-    act_full_fn = torch.compile(_act_v13_full) if do_compile else _act_v13_full
+    use_rec = cfg.hist_gru_d > 0
+    if use_rec and not args.complete_games:
+        raise ValueError("hist_gru_d > 0 requires complete_games=true for contiguous K-step BPTT")
+    _act_raw = _act_v13_full_rec if use_rec else _act_v13_full
+    act_full_fn = torch.compile(_act_raw) if do_compile else _act_raw
     act_pol_fn = torch.compile(_act_v13_pol) if do_compile else _act_v13_pol
     step_fn = torch.compile(flat_rl_step_v13) if do_compile else flat_rl_step_v13
 
@@ -2071,14 +2416,20 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         if args.lr_schedule == "adaptive"
         else f"{args.lr_schedule}(s0={args.start_step:g})"
     )
+    hist_str = f" hist={cfg.hist_gru_d}(bptt={args.bptt_len})" if cfg.hist_gru_d > 0 else ""
+    plr_cfg_str = (
+        f" plr(p={args.midgame_reset_frac:.2f},cap={args.midgame_cap},b={args.midgame_beta:g},r={args.midgame_rho:g})"
+        if args.midgame_reset_frac > 0.0
+        else ""
+    )
     log(
         out_dir,
         f"v13 RL: OakRby5Model {pb['total']:,} params (d={cfg.d} L={cfg.layers} H={cfg.heads} ff={cfg.ff} "
-        f"emb={cfg.emb} pair_bias={cfg.pair_bias} obs_v2={cfg.extra_obs_v2} qh={cfg.q_head} pp_aux={cfg.pp_aux}@{cfg.aux_trunk_scale} "
+        f"emb={cfg.emb} pair_bias={cfg.pair_bias} obs_v2={cfg.extra_obs_v2}{hist_str} qh={cfg.q_head} pp_aux={cfg.pp_aux}@{cfg.aux_trunk_scale} "
         f"bel_detach={cfg.belief_head}) | opt={args.optimizer}(wd={args.weight_decay}) sched={sched_str} "
         f"mb={args.minibatch}/ub={args.microbatch} kl={args.kl_coef} vf={args.vf_coef} q={args.q_coef} "
         f"pp_w={args.pp_w} bel_w={args.bel_w} filt={args.adv_filt_mode} pool={args.pool_frac:.2f} "
-        f"eg1v1={args.ovo_per_step}@{args.eg_rescore} gamma={args.gamma} td={args.td_lambda} gae={args.gae_lambda} ema={args.ema}{div_str} | "
+        f"eg1v1={args.ovo_per_step}@{args.eg_rescore}{plr_cfg_str} gamma={args.gamma} td={args.td_lambda} gae={args.gae_lambda} ema={args.ema}{div_str} | "
         f"{col_mode} on {device} ({n_threads}t)",
     )
 
@@ -2088,6 +2439,14 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             act_full_fn=act_full_fn, at_cap=args.at_cap, max_turns=args.max_turns,
             team_exp3=team_exp3, exp3_env_indices=exp3_env_indices,
             eg_rescore=args.eg_rescore, ovo_per_step=args.ovo_per_step,
+            midgame_reset_frac=args.midgame_reset_frac,
+            midgame_cap=args.midgame_cap,
+            midgame_beta=args.midgame_beta,
+            midgame_rho=args.midgame_rho,
+            midgame_min_turn=args.midgame_min_turn,
+            midgame_min_alive=args.midgame_min_alive,
+            midgame_max_alive=args.midgame_max_alive,
+            seed=args.seed + start_it,
         )
     else:
         col = OakCollector(
@@ -2239,24 +2598,39 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 row_w = torch.ones(n_dec, dtype=torch.float32, device=device)
 
             n_kept = int(kept_idx.numel())
-            shuf = torch.randperm(n_kept, generator=gen, device=device)
-            if args.complete_games:
-                # Upload ONLY the kept rows from CPU to GPU (minimal VRAM + fast PCIe)
-                kept_cpu = kept_idx.cpu()
-                f_ids = cg_data["ids"][kept_cpu].to(device, non_blocking=True)
-                f_fl = cg_data["floats"][kept_cpu].to(device, non_blocking=True)
-                f_leg = cg_data["legal"][kept_cpu].to(device, non_blocking=True)
-                f_act = cg_data["action"][kept_cpu].to(device, non_blocking=True)
-                f_slp = cg_data["safe_logp"][kept_cpu].to(device, non_blocking=True)
-                f_adv = f_adv[kept_idx]
-                f_tgt_v = f_tgt_v[kept_idx]
-                f_q_tgt = f_q_tgt[kept_idx]
-                perm = shuf
-                perm_w = row_w[shuf]
+            kept_adv_rms = float(f_adv[kept_idx].float().pow(2).mean().sqrt().item())
+            bptt_k = max(1, int(args.bptt_len))
+            bptt_chunks = None
+            perm_c = None
+            n_chunks = 0
+            if args.complete_games and use_rec:
+                bptt_chunks = build_bptt_chunks(
+                    cg_data, f_adv, f_tgt_v, f_q_tgt, kept_idx, row_w,
+                    seq_len=bptt_k, device=device,
+                )
+                if not bptt_chunks:
+                    continue
+                n_chunks = int(bptt_chunks["n_chunks"].item())
+                perm_c = torch.randperm(n_chunks, generator=gen, device=device)
+                perm = perm_w = None
             else:
-                perm = kept_idx[shuf]
-                perm_w = row_w[shuf]
-            kept_adv_rms = float(f_adv[perm].float().pow(2).mean().sqrt().item())
+                shuf = torch.randperm(n_kept, generator=gen, device=device)
+                if args.complete_games:
+                    # Upload ONLY the kept rows from CPU to GPU (minimal VRAM + fast PCIe)
+                    kept_cpu = kept_idx.cpu()
+                    f_ids = cg_data["ids"][kept_cpu].to(device, non_blocking=True)
+                    f_fl = cg_data["floats"][kept_cpu].to(device, non_blocking=True)
+                    f_leg = cg_data["legal"][kept_cpu].to(device, non_blocking=True)
+                    f_act = cg_data["action"][kept_cpu].to(device, non_blocking=True)
+                    f_slp = cg_data["safe_logp"][kept_cpu].to(device, non_blocking=True)
+                    f_adv = f_adv[kept_idx]
+                    f_tgt_v = f_tgt_v[kept_idx]
+                    f_q_tgt = f_q_tgt[kept_idx]
+                    perm = shuf
+                    perm_w = row_w[shuf]
+                else:
+                    perm = kept_idx[shuf]
+                    perm_w = row_w[shuf]
 
             lr, magnet, sched_step, in_cd = lr_and_magnet_v13(
                 seen, it,
@@ -2283,57 +2657,135 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             grad_norm_sum = 0.0
             grad_clip_cnt = 0
 
-            for s in range(0, n_kept, mb):
-                grp = perm[s:s + mb]
-                grp_w = perm_w[s:s + mb]
-                g_len = int(grp.numel())
-                if g_len < 64:
-                    continue
-                opt.zero_grad(set_to_none=True)
-                for k in range(0, g_len, ub):
-                    sl = grp[k:k + ub]
-                    sl_w = grp_w[k:k + ub]
-                    m_len = int(sl.numel())
-                    fn = step_fn if m_len == ub else flat_rl_step_v13
-                    loss, m = fn(
-                        model, f_ids[sl], f_fl[sl], f_leg[sl], f_act[sl], f_slp[sl],
-                        f_adv[sl], f_tgt_v[sl], f_q_tgt[sl], sl_w,
-                        f_ppu[sl] if f_ppu is not None else None,
-                        f_ppm[sl] if f_ppm is not None else None,
-                        f_ppok[sl] if f_ppok is not None else None,
-                        f_pids[sl] if f_pids is not None else None,
-                        f_pfl[sl] if f_pfl is not None else None,
-                        amp=amp, clip=args.clip, policy_coef=args.policy_coef,
-                        vf_coef=args.vf_coef, kl_coef=args.kl_coef, magnet_t=magnet_t,
-                        q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
-                        magnet_kind=args.magnet_kind,
-                    )
-                    scale = m_len / float(g_len)
-                    (loss * scale).backward()
-                    for mk, mv in m.items():
-                        sums[mk] = sums.get(mk, 0.0) + float(mv) * scale
-                gn = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm))
-                opt.step()
-                grad_norm_sum += gn
-                if gn > args.max_grad_norm:
-                    grad_clip_cnt += 1
-                opt_steps += 1
+            if bptt_chunks is not None:
+                # Recurrent K-step Truncated BPTT PPO over contiguous trajectory chunks
+                mb_c = max(1, mb // bptt_k)
+                ub_c = max(1, ub // bptt_k)
+                c_ids = bptt_chunks["ids"]
+                c_fl = bptt_chunks["floats"]
+                c_leg = bptt_chunks["legal"]
+                c_act = bptt_chunks["action"]
+                c_slp = bptt_chunks["safe_logp"]
+                c_adv = bptt_chunks["adv"]
+                c_tv = bptt_chunks["tgt_v"]
+                c_qt = bptt_chunks["q_tgt"]
+                c_w = bptt_chunks["row_w"]
+                c_h = bptt_chunks["h_init"]
+                for s in range(0, n_chunks, mb_c):
+                    grp_c = perm_c[s:s + mb_c]
+                    if grp_c.numel() < max(4, 64 // bptt_k):
+                        continue
+                    g_wsum = float(c_w[grp_c].sum().item())
+                    if g_wsum < 1e-6:
+                        continue
+                    opt.zero_grad(set_to_none=True)
+                    g_nc = int(grp_c.numel())
+                    for k in range(0, g_nc, ub_c):
+                        sl_c = grp_c[k:k + ub_c]
+                        m_nc = int(sl_c.numel())
+                        sl_w = c_w[sl_c].reshape(-1)
+                        m_wsum = float(sl_w.sum().item())
+                        if m_wsum < 1e-6:
+                            continue
+                        fn = step_fn if m_nc == ub_c else flat_rl_step_v13
+                        loss, m = fn(
+                            model,
+                            c_ids[sl_c].reshape(-1, c_ids.shape[-1]),
+                            c_fl[sl_c].reshape(-1, c_fl.shape[-1]),
+                            c_leg[sl_c].reshape(-1, c_leg.shape[-1]),
+                            c_act[sl_c].reshape(-1),
+                            c_slp[sl_c].reshape(-1, c_slp.shape[-1]),
+                            c_adv[sl_c].reshape(-1),
+                            c_tv[sl_c].reshape(-1, 3),
+                            c_qt[sl_c].reshape(-1),
+                            sl_w,
+                            None, None, None, None, None,
+                            amp=amp, clip=args.clip, policy_coef=args.policy_coef,
+                            vf_coef=args.vf_coef, kl_coef=args.kl_coef, magnet_t=magnet_t,
+                            q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
+                            magnet_kind=args.magnet_kind,
+                            h_in=c_h[sl_c], seq_len=bptt_k,
+                        )
+                        scale = m_wsum / g_wsum
+                        (loss * scale).backward()
+                        for mk, mv in m.items():
+                            sums[mk] = sums.get(mk, 0.0) + float(mv) * scale
+                    gn = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm))
+                    opt.step()
+                    grad_norm_sum += gn
+                    if gn > args.max_grad_norm:
+                        grad_clip_cnt += 1
+                    opt_steps += 1
+            else:
+                for s in range(0, n_kept, mb):
+                    grp = perm[s:s + mb]
+                    grp_w = perm_w[s:s + mb]
+                    g_len = int(grp.numel())
+                    if g_len < 64:
+                        continue
+                    opt.zero_grad(set_to_none=True)
+                    for k in range(0, g_len, ub):
+                        sl = grp[k:k + ub]
+                        sl_w = grp_w[k:k + ub]
+                        m_len = int(sl.numel())
+                        fn = step_fn if m_len == ub else flat_rl_step_v13
+                        loss, m = fn(
+                            model, f_ids[sl], f_fl[sl], f_leg[sl], f_act[sl], f_slp[sl],
+                            f_adv[sl], f_tgt_v[sl], f_q_tgt[sl], sl_w,
+                            f_ppu[sl] if f_ppu is not None else None,
+                            f_ppm[sl] if f_ppm is not None else None,
+                            f_ppok[sl] if f_ppok is not None else None,
+                            f_pids[sl] if f_pids is not None else None,
+                            f_pfl[sl] if f_pfl is not None else None,
+                            amp=amp, clip=args.clip, policy_coef=args.policy_coef,
+                            vf_coef=args.vf_coef, kl_coef=args.kl_coef, magnet_t=magnet_t,
+                            q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
+                            magnet_kind=args.magnet_kind,
+                        )
+                        scale = m_len / float(g_len)
+                        (loss * scale).backward()
+                        for mk, mv in m.items():
+                            sums[mk] = sums.get(mk, 0.0) + float(mv) * scale
+                    gn = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm))
+                    opt.step()
+                    grad_norm_sum += gn
+                    if gn > args.max_grad_norm:
+                        grad_clip_cnt += 1
+                    opt_steps += 1
 
             update_ema(ema, model, args.ema)
             # Loxias-style post-update end-of-iter KL probe: KL(pi_new || pi_old) on a 4096-row slice
             kl_iter = 0.0
             if n_kept > 0 and opt_steps > 0:
                 with torch.no_grad():
-                    sl_k = perm[:min(4096, n_kept)]
                     model.eval()
-                    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                        fl_k = f_fl[sl_k].bfloat16() if amp else f_fl[sl_k].float()
-                        lg_k, _ = model(f_ids[sl_k], fl_k, f_leg[sl_k], policy_only=True)
-                    leg_k = f_leg[sl_k] > 0
-                    lp_new = torch.log_softmax(lg_k.float().masked_fill(~leg_k, NEG_LOGIT), dim=-1)
-                    p_new = torch.where(leg_k, lp_new.exp(), torch.zeros_like(lp_new))
-                    kl_rows = torch.where(leg_k, p_new * (lp_new - f_slp[sl_k].float()), torch.zeros_like(lp_new)).sum(dim=-1)
-                    kl_iter = float(kl_rows.mean().item())
+                    if bptt_chunks is not None:
+                        sl_ck = perm_c[:min(max(1, 4096 // bptt_k), n_chunks)]
+                        ids_k = bptt_chunks["ids"][sl_ck].reshape(-1, bptt_chunks["ids"].shape[-1])
+                        fl_k = bptt_chunks["floats"][sl_ck].reshape(-1, bptt_chunks["floats"].shape[-1])
+                        leg_u8_k = bptt_chunks["legal"][sl_ck].reshape(-1, bptt_chunks["legal"].shape[-1])
+                        slp_k = bptt_chunks["safe_logp"][sl_ck].reshape(-1, bptt_chunks["safe_logp"].shape[-1])
+                        w_k = bptt_chunks["row_w"][sl_ck].reshape(-1)
+                        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                            lg_k, _ = model(
+                                ids_k, fl_k.bfloat16() if amp else fl_k.float(), leg_u8_k,
+                                policy_only=True, h_in=bptt_chunks["h_init"][sl_ck], seq_len=bptt_k,
+                            )
+                        leg_k = leg_u8_k > 0
+                        lp_new = torch.log_softmax(lg_k.float().masked_fill(~leg_k, NEG_LOGIT), dim=-1)
+                        p_new = torch.where(leg_k, lp_new.exp(), torch.zeros_like(lp_new))
+                        kl_rows = torch.where(leg_k, p_new * (lp_new - slp_k.float()), torch.zeros_like(lp_new)).sum(dim=-1)
+                        kl_iter = float(((kl_rows * w_k).sum() / w_k.sum().clamp_min(1e-6)).item())
+                    else:
+                        sl_k = perm[:min(4096, n_kept)]
+                        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                            fl_k = f_fl[sl_k].bfloat16() if amp else f_fl[sl_k].float()
+                            lg_k, _ = model(f_ids[sl_k], fl_k, f_leg[sl_k], policy_only=True)
+                        leg_k = f_leg[sl_k] > 0
+                        lp_new = torch.log_softmax(lg_k.float().masked_fill(~leg_k, NEG_LOGIT), dim=-1)
+                        p_new = torch.where(leg_k, lp_new.exp(), torch.zeros_like(lp_new))
+                        kl_rows = torch.where(leg_k, p_new * (lp_new - f_slp[sl_k].float()), torch.zeros_like(lp_new)).sum(dim=-1)
+                        kl_iter = float(kl_rows.mean().item())
             seen += n_dec
             t2 = time.perf_counter()
             t2_w = time.time()
@@ -2342,18 +2794,36 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             # Live trunk gradient norm split diagnostic
             g_str = ""
             if args.log_grad_split_every > 0 and it % args.log_grad_split_every == 0:
-                sl_g = perm[:min(2048, n_kept)]
-                gs = measure_trunk_grad_split(
-                    model, f_ids[sl_g], f_fl[sl_g], f_leg[sl_g], f_act[sl_g], f_slp[sl_g],
-                    f_adv[sl_g], f_tgt_v[sl_g], f_q_tgt[sl_g],
-                    f_ppu[sl_g] if f_ppu is not None else None,
-                    f_ppm[sl_g] if f_ppm is not None else None,
-                    f_ppok[sl_g] if f_ppok is not None else None,
-                    f_pids[sl_g] if f_pids is not None else None,
-                    f_pfl[sl_g] if f_pfl is not None else None,
-                    amp=amp, clip=args.clip, kl_coef=args.kl_coef, magnet_t=magnet_t,
-                    q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
-                )
+                if bptt_chunks is not None:
+                    sl_cg = perm_c[:min(max(1, 2048 // bptt_k), n_chunks)]
+                    gs = measure_trunk_grad_split(
+                        model,
+                        bptt_chunks["ids"][sl_cg].reshape(-1, bptt_chunks["ids"].shape[-1]),
+                        bptt_chunks["floats"][sl_cg].reshape(-1, bptt_chunks["floats"].shape[-1]),
+                        bptt_chunks["legal"][sl_cg].reshape(-1, bptt_chunks["legal"].shape[-1]),
+                        bptt_chunks["action"][sl_cg].reshape(-1),
+                        bptt_chunks["safe_logp"][sl_cg].reshape(-1, bptt_chunks["safe_logp"].shape[-1]),
+                        bptt_chunks["adv"][sl_cg].reshape(-1),
+                        bptt_chunks["tgt_v"][sl_cg].reshape(-1, 3),
+                        bptt_chunks["q_tgt"][sl_cg].reshape(-1),
+                        None, None, None, None, None,
+                        amp=amp, clip=args.clip, kl_coef=args.kl_coef, magnet_t=magnet_t,
+                        q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
+                        h_in=bptt_chunks["h_init"][sl_cg], seq_len=bptt_k,
+                    )
+                else:
+                    sl_g = perm[:min(2048, n_kept)]
+                    gs = measure_trunk_grad_split(
+                        model, f_ids[sl_g], f_fl[sl_g], f_leg[sl_g], f_act[sl_g], f_slp[sl_g],
+                        f_adv[sl_g], f_tgt_v[sl_g], f_q_tgt[sl_g],
+                        f_ppu[sl_g] if f_ppu is not None else None,
+                        f_ppm[sl_g] if f_ppm is not None else None,
+                        f_ppok[sl_g] if f_ppok is not None else None,
+                        f_pids[sl_g] if f_pids is not None else None,
+                        f_pfl[sl_g] if f_pfl is not None else None,
+                        amp=amp, clip=args.clip, kl_coef=args.kl_coef, magnet_t=magnet_t,
+                        q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
+                    )
                 g_str = f" | g_trunk(p={gs['p']:.2f},v={gs['v']:.2f},q={gs['q']:.2f},pp={gs['pp']:.2f},bel={gs['bel']:.2f})"
 
             # Optional recent pool snapshot update
@@ -2370,6 +2840,10 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             if args.ovo_per_step > 0 and args.eg_rescore > 0:
                 eg_kept = int(f_eg_ok[kept_idx].sum().item()) if f_eg_ok is not None else 0
                 eg_str = f" | eg1v1({eg_kept}/{eg_solved_all})"
+
+            plr_str = ""
+            if args.midgame_reset_frac > 0.0:
+                plr_str = f" | plr(n={cstats.get('plr_size', 0)},rst={cstats.get('plr_restored', 0)},S={cstats.get('plr_mean_s', 0.0):.2f})"
 
             exp3_str = ""
             if team_exp3 is not None:
@@ -2403,7 +2877,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 f"H {avg.get('H', 0):.3f} Hn {avg.get('Hn', 0):.3f} p99 {100*avg.get('p99', 0):.1f}% "
                 f"clip {avg.get('clip', 0):.3f} KL {kl_step:.4f}/{kl_iter:.4f} mag {magnet:.4f} gn {grad_norm_sum/max(opt_steps,1):.2f} | "
                 f"lr {lr:.2e} steps {opt_steps} | act {t1-t0:.1f}s tr {t2-t1:.1f}s mem {mem_gb:.1f}GiB"
-                f"{gpu_str}{g_str}{eg_str}{pool_str}{exp3_str}",
+                f"{gpu_str}{g_str}{eg_str}{plr_str}{pool_str}{exp3_str}",
             )
 
             state = {
@@ -2464,7 +2938,8 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
     },
     "arch": {
         "d", "layers", "heads", "ff", "emb",
-        "qk_norm", "manual_attn", "pair_bias", "extra_obs_v2", "q_head", "pp_aux", "belief_head", "aux_trunk_scale",
+        "qk_norm", "manual_attn", "pair_bias", "extra_obs_v2", "hist_gru_d",
+        "q_head", "pp_aux", "belief_head", "aux_trunk_scale",
     },
     "distill": {
         "enabled", "teacher", "iterations", "games", "turns", "microbatch",
@@ -2475,6 +2950,8 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
     "rl": {
         "games", "turns", "complete_games", "games_per_iter", "at_cap", "minibatch", "microbatch",
         "shrink_alpha", "perturb_beta", "eg_rescore", "ovo_per_step",
+        "bptt_len", "midgame_reset_frac", "midgame_cap", "midgame_beta", "midgame_rho",
+        "midgame_min_turn", "midgame_min_alive", "midgame_max_alive",
         "optimizer", "weight_decay", "muon_lr_ratio", "max_grad_norm",
         "lr_schedule", "start_step", "schedule_decisions", "lr_coef", "lr_decay", "lr_init", "lr_ceil", "lr_floor", "lr_warmup_iters",
         "desired_kl", "kl_lr_factor", "kl_high_mult", "kl_low_mult",
@@ -2540,7 +3017,7 @@ def load_v13_config(path: str | Path, mode: str) -> tuple[dict, dict]:
         if k in tm:
             d[k] = tm[k]
 
-    for k in ("d", "layers", "heads", "ff", "emb", "aux_trunk_scale", "extra_obs_v2"):
+    for k in ("d", "layers", "heads", "ff", "emb", "aux_trunk_scale", "extra_obs_v2", "hist_gru_d"):
         if k in ar:
             d[k] = ar[k]
     for flag, dest in (
@@ -2617,6 +3094,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--no-pp-aux", action="store_true")
     ap.add_argument("--no-belief-head", action="store_true")
     ap.add_argument("--aux-trunk-scale", type=float, default=0.10)
+    ap.add_argument("--hist-gru-d", type=int, default=0)
 
     # Data & environments
     ap.add_argument("--tables", default="selfplay/data/tables")
@@ -2657,6 +3135,14 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--perturb-beta", type=float, default=0.0)
     ap.add_argument("--eg-rescore", type=int, default=0)
     ap.add_argument("--ovo-per-step", type=int, default=0)
+    ap.add_argument("--bptt-len", type=int, default=8)
+    ap.add_argument("--midgame-reset-frac", type=float, default=0.0)
+    ap.add_argument("--midgame-cap", type=int, default=4096)
+    ap.add_argument("--midgame-beta", type=float, default=1.0)
+    ap.add_argument("--midgame-rho", type=float, default=0.10)
+    ap.add_argument("--midgame-min-turn", type=int, default=8)
+    ap.add_argument("--midgame-min-alive", type=int, default=2)
+    ap.add_argument("--midgame-max-alive", type=int, default=10)
     ap.add_argument("--fresh-opt", action="store_true")
     ap.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw")
     ap.add_argument("--weight-decay", type=float, default=0.0)
@@ -2786,6 +3272,7 @@ def main() -> None:
         pp_aux=not args.no_pp_aux,
         belief_head=not args.no_belief_head,
         aux_trunk_scale=args.aux_trunk_scale,
+        hist_gru_d=int(args.hist_gru_d),
     )
     if args.mode == "distill":
         run_distill(args, cfg, out_dir, device, amp)

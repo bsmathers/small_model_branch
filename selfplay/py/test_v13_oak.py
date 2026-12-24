@@ -631,6 +631,175 @@ def test_7_extra_obs_v2_shrink_perturb_and_eg1v1():
     print(f"[PASS] test_7 extra_obs_v2 S_4xS_5xS_6 + exact expansion({err_exp:.2e}) + shrink&perturb + eg1v1 + v13_oak_v2.toml")
 
 
+def test_8_recurrent_hist_gru_and_plr_midgame_curriculum():
+    """Verify hist_gru_d>0 (exact warm-start, K-step BPTT parity & gradients, fast paths, evaluate.py) + PLR archive."""
+    from pathlib import Path
+    import numpy as np
+    import pkrl
+    from train_v13_oak import (
+        CompleteGameCollector,
+        PLRMidgameArchive,
+        build_bptt_chunks,
+        complete_game_returns_and_advantages,
+        complete_game_sarsa_targets,
+        flat_rl_step_v13,
+        load_init_weights,
+        parse_args_with_config,
+    )
+
+    torch.manual_seed(808)
+    ids, floats, legal = _make_realistic_obs(B=16, seed=808)
+
+    # 8a. Exact function-preserving warm-start from stateless (hist_gru_d=0) -> recurrent (hist_gru_d=32)
+    cfg0 = OakRby5Config(d=64, layers=2, heads=4, ff=128, emb=16, pair_bias=True, extra_obs_v2=True, q_head=True, pp_aux=False, belief_head=False, hist_gru_d=0)
+    cfg_r = OakRby5Config(d=64, layers=2, heads=4, ff=128, emb=16, pair_bias=True, extra_obs_v2=True, q_head=True, pp_aux=False, belief_head=False, hist_gru_d=32)
+    m0 = OakRby5Model(cfg0).eval()
+    mr = OakRby5Model(cfg_r).eval()
+    with torch.no_grad():
+        p0, v0, q0 = m0(ids, floats, legal, with_q=True, hard_mask=False)
+    st0 = load_init_weights(mr, m0.state_dict(), shrink_alpha=1.0, perturb_beta=0.0)
+    assert st0["skipped"] == 0 and st0["new"] > 0, st0
+    with torch.no_grad():
+        pr, vr, qr, hr = mr(ids, floats, legal, with_q=True, hard_mask=False, return_h=True)
+    err_ws = max((pr - p0).abs().max().item(), (vr - v0).abs().max().item(), (qr - q0).abs().max().item())
+    assert err_ws < 1e-5 and hr.shape == (16, 32), f"warm-start mismatch: {err_ws}"
+
+    # 8b. Step-by-step seq_len=1 vs fused seq_len=4 BPTT exact numerical parity + multi-step gradient flow
+    mr_sp = OakRby5Model(cfg_r)
+    load_init_weights(mr_sp, m0.state_dict(), shrink_alpha=0.80, perturb_beta=0.20)
+    mr_sp.eval()
+    B_seq, K = 4, 4
+    h_init = torch.randn(B_seq, 32, requires_grad=True)
+    # Fused K-step BPTT forward
+    p_seq, v_seq, q_seq, h_end_seq = mr_sp(ids, floats, legal, with_q=True, hard_mask=False, h_in=h_init, seq_len=K, return_h=True)
+    # Step-by-step seq_len=1 reference forward
+    h_cur = h_init.detach().clone()
+    p_steps, v_steps = [], []
+    for k in range(K):
+        idx_k = torch.arange(B_seq) * K + k
+        pk, vk, _, h_cur = mr_sp(ids[idx_k], floats[idx_k], legal[idx_k], with_q=True, hard_mask=False, h_in=h_cur, seq_len=1, return_h=True)
+        p_steps.append(pk)
+        v_steps.append(vk)
+    p_ref = torch.stack(p_steps, dim=1).reshape(B_seq * K, 9)
+    v_ref = torch.stack(v_steps, dim=1).reshape(B_seq * K, 3)
+    err_bptt = max((p_seq - p_ref).abs().max().item(), (v_seq - v_ref).abs().max().item(), (h_end_seq - h_cur).abs().max().item())
+    assert err_bptt < 1e-4, f"BPTT vs step-by-step mismatch: {err_bptt}"
+
+    # Verify policy_only & value_only parity with h_in
+    with torch.no_grad():
+        po_l, po_h = mr_sp(ids[:B_seq], floats[:B_seq], legal[:B_seq], policy_only=True, h_in=h_init.detach(), return_h=True, hard_mask=False)
+        vo_v = mr_sp(ids[:B_seq], floats[:B_seq], legal[:B_seq], value_only=True, h_in=h_init.detach())
+        pf_l, vf_v, hf_h = mr_sp(ids[:B_seq], floats[:B_seq], legal[:B_seq], h_in=h_init.detach(), return_h=True, hard_mask=False)
+    assert (po_l - pf_l).abs().max().item() < 1e-4 and (vo_v - vf_v).abs().max().item() < 1e-4 and (po_h - hf_h).abs().max().item() < 1e-5
+
+    # Verify loss on ONLY final timestep t=K-1 flows gradient through GRU back to h_init at t=0!
+    last_idx = torch.arange(B_seq) * K + (K - 1)
+    (v_seq[last_idx].sum() + p_seq[last_idx].masked_fill(legal[last_idx] == 0, 0.0).sum()).backward()
+    assert h_init.grad is not None and h_init.grad.abs().sum().item() > 0.0, "no BPTT gradient to h_init!"
+    assert mr_sp.hist_gru.weight_hh_l0.grad is not None and mr_sp.hist_gru.weight_hh_l0.grad.abs().sum().item() > 0.0
+
+    # 8c. v13_oak_v4_midgame.toml strict parsing
+    v4_cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "v13_oak_v4_midgame.toml"))
+    assert os.path.isfile(v4_cfg), f"missing config: {v4_cfg}"
+    a4 = parse_args_with_config(["/tmp/v13_v4_test", "--config", v4_cfg, "--mode", "rl"])
+    assert a4.hist_gru_d == 128 and a4.bptt_len == 8
+    assert abs(a4.midgame_reset_frac - 0.20) < 1e-9 and a4.midgame_cap == 4096 and a4.midgame_beta == 1.0 and abs(a4.midgame_rho - 0.10) < 1e-9
+
+    # 8d. Live libpkrl integration: Zig snap_save/snap_restore + PLRMidgameArchive + CompleteGameCollector + BPTT PPO + evaluate.py
+    repo = Path(__file__).resolve().parents[2]
+    tables = str(repo / "selfplay/data/tables")
+    teams_dir = str(repo / "selfplay/teams/superpool/gen1ou")
+    if not (Path(tables).is_dir() and Path(teams_dir).is_dir() and pkrl.DEFAULT_LIB.is_file()):
+        print(f"[PASS] test_8 hist_gru warm-start({err_ws:.2e}) + BPTT({err_bptt:.2e}) + v4_midgame.toml (skipped live libpkrl)")
+        return
+
+    # Direct PLR sampling distribution verification + Zig snap_save/snap_restore
+    env = pkrl.Env(4, 2, 123, tables, (teams_dir,), max_turns=60)
+    try:
+        env.set_skip_events(True)
+        obs = env.reset()
+        plr = PLRMidgameArchive(env, cap=16, hist_d=32, beta=1.0, rho=0.10, min_turn=2, min_alive_each=1, max_alive_total=12, min_fill=2)
+        for _ in range(4):
+            obs = env.step(pkrl.random_actions(obs))
+        t_saved = int(obs["turn"][0].item())
+        hp_saved = obs["floats"][0, 0:60:10].clone()
+        env.snap_save(torch.tensor([0], dtype=torch.int32), torch.tensor([0], dtype=torch.int32))
+        for _ in range(3):
+            obs = env.step(pkrl.random_actions(obs))
+        env.snap_restore(torch.tensor([1], dtype=torch.int32), torch.tensor([0], dtype=torch.int32), torch.tensor([99999], dtype=torch.int64))
+        assert int(env.obs["turn"][1].item()) == t_saved, f"restored turn mismatch: {env.obs['turn'][1].item()} != {t_saved}"
+        assert torch.allclose(env.obs["floats"][2, 0:60:10], hp_saved, atol=1e-5), "restored HP mismatch!"
+        # Verify PLR rank-prioritization puts strictly more mass on higher-variance (50/50) state
+        plr.size = 3
+        plr.clock = 10
+        plr.scores[:3] = np.array([0.99, 0.50, 0.05])
+        plr.timestamps[:3] = np.array([10, 10, 10])
+        probs_plr = plr.sampling_probs()
+        assert probs_plr[0] > probs_plr[1] > probs_plr[2] and abs(probs_plr.sum() - 1.0) < 1e-9
+    finally:
+        env.close()
+
+    # Live end-to-end recurrent CompleteGameCollector + PLR + build_bptt_chunks + flat_rl_step_v13 + evaluate.play
+    envs = [pkrl.Env(8, 2, 777, tables, (teams_dir,), max_turns=40)]
+    envs[0].set_skip_events(True)
+    col = CompleteGameCollector(
+        envs, torch.device("cpu"), cfg_r,
+        at_cap="draw", max_turns=40,
+        midgame_reset_frac=0.25, midgame_cap=64, midgame_min_turn=3, midgame_min_alive=1, midgame_max_alive=12, seed=7,
+    )
+    try:
+        gen = torch.Generator().manual_seed(9)
+        cg_data, cstats = col.run(mr_sp, amp=False, gen=gen, games_per_iter=8)
+        assert cg_data and "h_prev" in cg_data and cg_data["h_prev"].shape[1] == 32
+        f_tv, f_adv = complete_game_returns_and_advantages(
+            cg_data["probs"], cg_data["start"], cg_data["length"], cg_data["reward"], cg_data["truncated"],
+        )
+        f_qt, _ = complete_game_sarsa_targets(
+            cg_data["q_exp"], cg_data["q_pick"], cg_data["start"], cg_data["length"], cg_data["reward"], cg_data["truncated"],
+        )
+        N = cg_data["ids"].shape[0]
+        kept = torch.arange(0, N, 2, dtype=torch.long)  # simulate 50% advantage filtering
+        chunks = build_bptt_chunks(
+            cg_data, f_adv, f_tv, f_qt, kept, torch.ones(kept.numel()), seq_len=4, device=torch.device("cpu"),
+        )
+        assert chunks and int(chunks["n_chunks"].item()) > 0
+        nc = min(4, int(chunks["n_chunks"].item()))
+        mr_sp.train()
+        mr_sp.zero_grad(set_to_none=True)
+        loss, m_rec = flat_rl_step_v13(
+            mr_sp,
+            chunks["ids"][:nc].reshape(-1, IDS_DIM),
+            chunks["floats"][:nc].reshape(-1, FLOATS_DIM),
+            chunks["legal"][:nc].reshape(-1, 9),
+            chunks["action"][:nc].reshape(-1),
+            chunks["safe_logp"][:nc].reshape(-1, 9),
+            chunks["adv"][:nc].reshape(-1),
+            chunks["tgt_v"][:nc].reshape(-1, 3),
+            chunks["q_tgt"][:nc].reshape(-1),
+            chunks["row_w"][:nc].reshape(-1),
+            None, None, None, None, None,
+            amp=False, clip=0.20, policy_coef=1.0, vf_coef=1.0, kl_coef=0.10,
+            magnet_t=torch.tensor(0.005), q_coef=1.0, pp_w=0.0, bel_w=0.0,
+            h_in=chunks["h_init"][:nc], seq_len=4,
+        )
+        loss.backward()
+        assert torch.isfinite(loss) and mr_sp.hist_gru.weight_ih_l0.grad.abs().sum().item() > 0.0
+    finally:
+        col.close()
+
+    # Live evaluate.py play() with recurrent OakRby5Model vs stateless OakRby5Model
+    r_ev = evalmod.play(
+        evalmod.SelfPlayPlayer(mr_sp.eval()), evalmod.SelfPlayPlayer(m0.eval()),
+        games=4, tables=tables, teams=(teams_dir,), threads=2, seed=42, temperature=1.0,
+        device=torch.device("cpu"), amp=False, max_turns=40,
+    )
+    assert r_ev["games"] == 4 and r_ev["invalid_actions"] == 0, r_ev
+    print(
+        f"[PASS] test_8 hist_gru warm-start({err_ws:.2e}) + BPTT({err_bptt:.2e}) + Zig snap_save/restore "
+        f"+ PLR(size={cstats['plr_size']},rst={cstats['plr_restored']}) + live PPO & evaluate.py!"
+    )
+
+
 if __name__ == "__main__":
     test_1_params_and_fast_paths()
     test_2_permutation_equivariance()
@@ -639,4 +808,5 @@ if __name__ == "__main__":
     test_5_toml_config_loading_and_validation()
     test_6_exact_oak_complete_games()
     test_7_extra_obs_v2_shrink_perturb_and_eg1v1()
+    test_8_recurrent_hist_gru_and_plr_midgame_curriculum()
     print("\nALL v13 OAK TESTS PASSED!")
