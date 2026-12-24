@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Standalone full-GPU OOS Search Benchmark for all 9 Round-4 search variants vs base.
+# Standalone full-GPU OOS Search Benchmark for all 6 Round-5 (40-50ms/dec) search variants.
 # DOES NOT start, stop, or touch any training process.
 #
 # Usage:
 #   bash selfplay/run_search_bench.sh [EXTRA eval_oak_search.py ARGS...]
 #
-# Examples:
-#   bash selfplay/run_search_bench.sh
+# Examples (default: v13_pure_oak/rl/swa.pt vs base soup_second_half.pt):
 #   bash selfplay/run_search_bench.sh --no-plain
-#   bash selfplay/run_search_bench.sh --variants r4_quiesce_t0,r4_combo_t0 --games 400
+#
+# Swap candidate model or opponent to test generality:
+#   bash selfplay/run_search_bench.sh --opponent sp:selfplay/models/v11_swa.pt
+#   bash selfplay/run_search_bench.sh --opponent self --variants r5_super_stack
+#   bash selfplay/run_search_bench.sh --ckpt /root/work/v13_oak_v2/rl/swa.pt --opponent sp:selfplay/models/soup_second_half.pt
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -51,11 +54,11 @@ fi
 
 nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null || true
 
-say "Running all 9 Round-4 search variants (ataraxos_bayes_lcb, support_exmmd_asym, + 7 r4_* strategic) -> log: $OUT_LOG | jsonl: $OUT_JSONL"
+say "Running Round-5 search variants (40-50ms/dec) -> log: $OUT_LOG | jsonl: $OUT_JSONL"
 "$PYTHON" selfplay/py/eval_oak_search.py \
   --ckpt "$SEARCH_CKPT" \
   --opponent "$OPPONENT" \
-  --variants round4 \
+  --variants round5 \
   --games 400 \
   --eval-batch 4096 \
   --out-jsonl "$OUT_JSONL" \

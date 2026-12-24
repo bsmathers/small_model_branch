@@ -440,6 +440,103 @@ def test_11_round4_strategic_variants_live_integration():
     print(f"[PASS] test_11 all {len(osrch.ROUND4_VARIANTS)} Round-4 variants passed live libpkrl + belief + leaf-ensemble integration!")
 
 
+def test_12_round5_upgraded_winners_live_integration():
+    """End-to-end live libpkrl + belief + fixed BayesWorldBank + TD(lam) + Epistemic-LCB test for ALL 6 Round-5 variants."""
+    from pathlib import Path
+    import torch
+    import pkrl
+    import belief_sampler as bmod
+    from oak_rby5_model import OakRby5Config, OakRby5Model
+
+    assert len(osrch.ROUND5_VARIANTS) == 6
+    for v in osrch.ROUND5_VARIANTS:
+        c = osrch.make_variant_config(v)
+        assert c.use_belief and c.own_types == 1 and c.bayes_world_weight and c.bayes_v2 and c.solve_1v1_budget == 4000, (v, c)
+        assert c.budget <= 256 and c.sh_stages == 2, (v, c)
+
+    # Unit-verify fixed _BayesWorldBank reads ids[:, 73] (true last_opp_move) & reweights consistent worlds properly
+    bank = osrch._BayesWorldBank(4, ess_resample=True)
+    sp_a = np.array([10, 20, 30, 40, 50, 60], dtype=np.uint16)
+    mv_hi = np.array([[5, 6, 7, 8]] * 6, dtype=np.uint16)
+    mv_lo = np.array([[5, 6, 7, 8]] * 6, dtype=np.uint16)
+    bank._state[0] = {
+        "sp": np.stack([sp_a, sp_a, sp_a, sp_a], axis=0),
+        "mv": np.stack([mv_hi, mv_hi, mv_lo, mv_lo], axis=0),
+        "log_w": np.zeros(4, dtype=np.float64),
+        "prev_act_sp": 10,
+        "prev_pi2": np.array([
+            [0.90, 0.05, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.90, 0.05, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.05, 0.85, 0.10, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.05, 0.85, 0.10, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ], dtype=np.float64),
+        "prev_mv_ids": np.tile(np.array([[5, 6, 7, 8]], dtype=np.uint16), (4, 1)),
+        "prev_sw_sp": np.tile(np.array([[20, 30, 40, 50, 60]], dtype=np.uint16), (4, 1)),
+    }
+
+    class _DummyBelief:
+        def sample_teams(self, obs_live, s_rows, target, n_samples, rng):
+            return np.broadcast_to(sp_a, (len(s_rows), n_samples, 6)).copy(), np.broadcast_to(mv_hi, (len(s_rows), n_samples, 6, 4)).copy()
+
+    fake_obs = {
+        "first": torch.zeros(2, dtype=torch.uint8),
+        "ids": torch.zeros((2, 78), dtype=torch.int16),
+        "floats": torch.zeros((2, 592), dtype=torch.float32),
+    }
+    fake_obs["ids"][0, 36] = 10   # opp active species = 10
+    fake_obs["floats"][0, 60 + 2] = 1.0  # slot 0 active
+    fake_obs["ids"][0, 73] = 5    # TRUE last_opp_move = 5 (high prob in worlds 0,1; low prob in worlds 2,3!)
+    fake_obs["ids"][0, 76] = 99   # decoy status slot (old bug read this!)
+    _, _, w_out = bank.get_worlds_and_weights(_DummyBelief(), fake_obs, np.array([0], dtype=np.int64), np.random.default_rng(0))
+    assert w_out[0, 0] > w_out[0, 2] * 2.0, f"expected Bayesian reweighting to favor high-likelihood worlds: {w_out[0]}"
+
+    repo = Path(__file__).resolve().parents[2]
+    tables = str(repo / "selfplay/data/tables")
+    teams_dir = str(repo / "selfplay/teams/superpool/gen1ou")
+    if not (Path(tables).is_dir() and Path(teams_dir).is_dir() and pkrl.DEFAULT_LIB.is_file()):
+        print("[SKIP] test_12 live libpkrl integration (missing local tables/teams/lib)")
+        return
+
+    torch.manual_seed(5)
+    mcfg = OakRby5Config(d=64, layers=1, heads=4, ff=128, q_head=False, pp_aux=False, belief_head=False)
+    model = OakRby5Model(mcfg).eval()
+    runner = osrch.StatelessNetRunner(model, torch.device("cpu"), batch_size=256, compile_mode="off")
+    bmodel = bmod.TrajectoryBeliefModel().to(torch.device("cpu"))
+
+    for vname in osrch.ROUND5_VARIANTS:
+        scfg = osrch.make_variant_config(vname, worlds=4, budget=32, depth=3)
+        searcher = osrch.BatchedOakSearcher(runner, scfg, seed=505)
+        tracker = bmod.BatchedBeliefTracker(
+            2, torch.device("cpu"), tables_dir=tables,
+            track_own=(scfg.own_types > 1 or scfg.info_hide_lam > 0.0), model=bmodel,
+        )
+        env = pkrl.Env(2, 2, 99, tables, (teams_dir,), max_turns=30)
+        try:
+            obs = env.reset()
+            cand_rows = torch.tensor([0, 2], dtype=torch.long)
+            for _t in range(4):
+                valid = obs["valid"].bool()
+                c_act = cand_rows[valid[cand_rows]]
+                if c_act.numel() == 0:
+                    break
+                tracker.update_from_obs(obs, c_act)
+                picks, _ = searcher.search(env, obs, c_act, belief=tracker)
+                assert picks.shape == (c_act.numel(),)
+                leg_c = obs["legal"][c_act].numpy()
+                for idx_i, p_a in enumerate(picks.numpy()):
+                    assert leg_c[idx_i, int(p_a)] > 0, f"{vname} picked illegal action {p_a}"
+                act = torch.zeros(4, dtype=torch.uint8)
+                act[c_act] = picks
+                for opp_r in (1, 3):
+                    if valid[opp_r]:
+                        ls = np.flatnonzero(obs["legal"][opp_r].numpy())
+                        act[opp_r] = int(ls[0]) if len(ls) > 0 else 0
+                obs = env.step(act)
+        finally:
+            env.close()
+    print(f"[PASS] test_12 all {len(osrch.ROUND5_VARIANTS)} Round-5 variants + fixed BayesWorldBank(73/75) + TD(lam) + Epistemic-LCB passed!")
+
+
 if __name__ == "__main__":
     test_1_exmmd_bayesian_nash_and_extragradient()
     test_2_rd_matrix_recovers_bne()
@@ -452,4 +549,5 @@ if __name__ == "__main__":
     test_9_belief_sampler_and_3x3_zero_leak()
     test_10_round3_variants_live_integration()
     test_11_round4_strategic_variants_live_integration()
+    test_12_round5_upgraded_winners_live_integration()
     print("\nALL OAK SEARCH TESTS PASSED!")

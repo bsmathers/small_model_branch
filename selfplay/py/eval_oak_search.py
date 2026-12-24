@@ -68,7 +68,7 @@ def run_paired_match(
         raise ValueError(f"paired eval requires even --games, got {games}")
     amp = device.type == "cuda"
     opp_stateless = bool(getattr(opp_player, "stateless", False))
-    opp_needs_events = (not opp_stateless) and (not isinstance(opp_player, evalmod.PolicyValuePlayer))
+    opp_needs_events = bool(getattr(opp_player, "needs_events", (not opp_stateless) and (not isinstance(opp_player, evalmod.PolicyValuePlayer))))
 
     searcher = (
         osrch.BatchedOakSearcher(runner, scfg, seed=seed + 77, leaf_runner=leaf_runner)
@@ -233,11 +233,11 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ckpt", default="/root/work/v13_pure_oak/rl/swa.pt", help="Candidate stateless model checkpoint (v13p / v13_oak_v2 / v11)")
     ap.add_argument("--leaf-ckpt", default="auto", help="Optional secondary model for cross-architecture leaf ensemble ('auto', 'none', or path)")
-    ap.add_argument("--opponent", default="sp:selfplay/models/soup_second_half.pt", help="Opponent spec (sp:PATH or pv:PATH)")
+    ap.add_argument("--opponent", default="sp:selfplay/models/soup_second_half.pt", help="Opponent spec (sp:PATH, pv:PATH, or 'self' for same --ckpt)")
     ap.add_argument(
         "--variants",
-        default="round4",
-        help=f"Variant suite ('round4', 'round3', 'belief', 'round2', 'round1', 'all') or comma-separated names from {','.join(osrch.ALL_VARIANTS)}",
+        default="round5",
+        help=f"Variant suite ('round5', 'round4', 'round3', 'belief', 'round2', 'round1', 'all') or comma-separated names from {','.join(osrch.ALL_VARIANTS)}",
     )
     ap.add_argument("--belief", action="store_true", help="Force causal belief-model determinization on all selected variants")
     ap.add_argument("--games", type=int, default=400, help="Paired games per variant (must be even; 400 -> SE ~2.2%%)")
@@ -278,12 +278,15 @@ def main(argv: list[str] | None = None) -> None:
     cand_model = evalmod.load_selfplay(args.ckpt, device)
     runner = osrch.StatelessNetRunner(cand_model, device, batch_size=args.eval_batch, compile_mode=args.compile)
 
-    print(f"Loading opponent : {args.opponent} (opp_temp={args.opp_temp})...", flush=True)
-    opp_player = evalmod.make_player(args.opponent, device)
+    opp_spec = f"sp:{args.ckpt}" if args.opponent.strip().lower() == "self" else args.opponent
+    print(f"Loading opponent : {opp_spec} (opp_temp={args.opp_temp})...", flush=True)
+    opp_player = evalmod.make_player(opp_spec, device)
 
     v_arg = args.variants.strip()
     if v_arg == "all":
         variant_names = list(osrch.ALL_VARIANTS)
+    elif v_arg == "round5":
+        variant_names = list(osrch.ROUND5_VARIANTS)
     elif v_arg == "round4":
         variant_names = list(osrch.ROUND4_VARIANTS)
     elif v_arg == "round3":
@@ -338,7 +341,7 @@ def main(argv: list[str] | None = None) -> None:
     b_lbl = str(args.budget) if args.budget > 0 else "preset"
     d_lbl = str(args.depth) if args.depth > 0 else "preset"
     print(
-        f"\nOOS Search Benchmark: {Path(args.ckpt).name} vs {args.opponent} | "
+        f"\nOOS Search Benchmark: {Path(args.ckpt).name} vs {opp_spec} | "
         f"suite={v_arg} games={args.games} (paired) W={w_lbl} B={b_lbl} D={d_lbl} opp_T={args.opp_temp} threads={threads}\n",
         flush=True,
     )

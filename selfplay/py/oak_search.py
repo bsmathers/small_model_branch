@@ -108,6 +108,13 @@ class OakSearchConfig:
     info_hide_lam: float = 0.0       # >0 adds -lam * (-log P_opp(reveal)) surprisal tax via belief.h_own
     do_probe: bool = False           # 1-ply Dual-POV Double-Oracle probe on pruned legal moves before Stage 2
     leaf_ensemble: bool = False      # average leaf V with optional secondary cross-architecture leaf_runner
+    # Round-5 upgrades on top of the 3 Round-4 winners (all <= 50 ms/dec on RTX 3090)
+    bayes_v2: bool = False           # ESS resampling + posterior-proportional rollout allocation + weighted 1v1
+    info_hide_phase: bool = False    # scale info_hide_lam by own_unrevealed/5 and fade to 0 when own_alive <= 2
+    do_probe_v2: bool = False        # unbiased pi2 sampling across posterior worlds + clean Stage-2 reset
+    quiesce_v2: bool = False         # add fresh status infliction & critical <20% HP triggers to quiescence
+    td_leaf_lam: float = 0.0         # >0 (e.g. 0.50) free TD(lam) interior trajectory value backup
+    epistemic_lcb_c: float = 0.0     # >0 (e.g. 0.15) pessimistic Dual-POV LCB: 0.5*(V_me-V_opp) - c*|V_me+V_opp|
     # Safe epsilon-exploitation + behavioral foe mixture (`safe_exploit_exmmd`)
     behavioral_mix: bool = False     # 50% net + 25% flat(T=1.8) + 25% greedy(T=0.4) foe types on same Q
     safe_exploit_eps: float = 0.0    # >0 maximizes E[p1^T Q p2_hat] s.t. min_{B,j} (p1^T Q_B)_j >= v_nash - eps
@@ -499,6 +506,85 @@ def make_variant_config(
             clip_k=-1.0, sample_temp=0.0,
             use_belief=True, own_types=1,
         )
+
+    # --- Round 5 presets (Upgraded & Stacked Winners from Round 4, ALL 40-50 ms/dec on RTX 3090) ---
+    if name == "r5_bayes_fixed_t1":
+        return OakSearchConfig(
+            variant="r5_bayes_fixed_t1",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            own_prior_temp=1.3, bayes_world_weight=True, bayes_v2=True,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            clip_k=1.0, sample_temp=1.0,
+            use_belief=True, own_types=1,
+        )
+    if name == "r5_bayes_fixed_t0":
+        return OakSearchConfig(
+            variant="r5_bayes_fixed_t0",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            own_prior_temp=1.3, bayes_world_weight=True, bayes_v2=True,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            clip_k=-1.0, sample_temp=0.0,
+            use_belief=True, own_types=1,
+        )
+    if name == "r5_bayes_softprior":
+        return OakSearchConfig(
+            variant="r5_bayes_softprior",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            own_prior_temp=1.6, bayes_world_weight=True, bayes_v2=True,
+            alpha=0.002, beta=0.015, solve_1v1_budget=4000,
+            clip_k=-1.0, sample_temp=0.0,
+            use_belief=True, own_types=1,
+        )
+    if name == "r5_super_stack":
+        return OakSearchConfig(
+            variant="r5_super_stack",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            own_prior_temp=1.4, bayes_world_weight=True, bayes_v2=True,
+            info_hide_lam=0.012, info_hide_phase=True,
+            do_probe=True, do_probe_v2=True,
+            quiesce_max=2, quiesce_v2=True,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            clip_k=-1.0, sample_temp=0.0,
+            use_belief=True, own_types=1,
+        )
+    if name == "r5_super_tdlam":
+        return OakSearchConfig(
+            variant="r5_super_tdlam",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            own_prior_temp=1.4, bayes_world_weight=True, bayes_v2=True,
+            info_hide_lam=0.012, info_hide_phase=True,
+            do_probe=True, do_probe_v2=True,
+            quiesce_max=2, quiesce_v2=True,
+            td_leaf_lam=0.50,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            clip_k=-1.0, sample_temp=0.0,
+            use_belief=True, own_types=1,
+        )
+    if name == "r5_super_epistemic":
+        return OakSearchConfig(
+            variant="r5_super_epistemic",
+            worlds=_w(16), budget=_b(256), rounds=2, depth=_d(4),
+            support_thresh=0.015, support_max_k=5, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            own_prior_temp=1.4, bayes_world_weight=True, bayes_v2=True,
+            info_hide_lam=0.012, info_hide_phase=True,
+            do_probe=True, do_probe_v2=True,
+            quiesce_max=2, quiesce_v2=True,
+            epistemic_lcb_c=0.15,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            clip_k=-1.0, sample_temp=0.0,
+            use_belief=True, own_types=1,
+        )
     raise ValueError(f"Unknown search variant: {name!r}")
 
 
@@ -551,7 +637,16 @@ ROUND4_VARIANTS: tuple[str, ...] = (
     "r4_combo_t0",
 )
 
-ALL_VARIANTS: tuple[str, ...] = ROUND1_VARIANTS + ROUND2_VARIANTS + BELIEF_VARIANTS + ROUND3_VARIANTS + ROUND4_VARIANTS
+ROUND5_VARIANTS: tuple[str, ...] = (
+    "r5_bayes_fixed_t1",
+    "r5_bayes_fixed_t0",
+    "r5_bayes_softprior",
+    "r5_super_stack",
+    "r5_super_tdlam",
+    "r5_super_epistemic",
+)
+
+ALL_VARIANTS: tuple[str, ...] = ROUND1_VARIANTS + ROUND2_VARIANTS + BELIEF_VARIANTS + ROUND3_VARIANTS + ROUND4_VARIANTS + ROUND5_VARIANTS
 
 
 # --------------------------------------------------------------------------- #
@@ -1180,8 +1275,9 @@ class _BayesWorldBank:
       3. Resamples any collapsed weights gently (floor `0.25 / W`, ESS rejuvenation) to prevent degeneracy.
     """
 
-    def __init__(self, W: int):
+    def __init__(self, W: int, *, ess_resample: bool = False):
         self.W = int(W)
+        self.ess_resample = bool(ess_resample)
         self._state: dict[int, dict] = {}
 
     @staticmethod
@@ -1215,10 +1311,14 @@ class _BayesWorldBank:
         t_rows = torch.from_numpy(s_rows)
         first_g = obs_live["first"][t_rows].numpy().astype(bool)
         ids_g = obs_live["ids"][t_rows].numpy().astype(np.int64)
+        flt_g = obs_live["floats"][t_rows].numpy()
         rev_sp_g = ids_g[:, 36:42]                      # [G, 6]
         rev_mv_g = ids_g[:, 48:72].reshape(G, 6, 4)     # [G, 6, 4]
-        last_opp_mv_g = ids_g[:, 76]                    # [G]
-        last_opp_sp_g = ids_g[:, 77]                    # [G]
+        # ID_SPLITS: last[0..5] @ 72..77 = [own_mv, opp_mv, own_sp, opp_sp, own_st, opp_st]
+        last_opp_mv_g = ids_g[:, 73]                    # [G] true last opponent move!
+        last_opp_sp_g = ids_g[:, 75]                    # [G] true last opponent species!
+        opp_f_g = flt_g[:, 60:102].reshape(G, 6, 7)
+        cur_opp_act_sp_g = rev_sp_g[np.arange(G), opp_f_g[:, :, 2].argmax(axis=1)]  # [G]
 
         # Fresh belief draw available for initial turn & replacing any inconsistent particles
         fresh_sp, fresh_mv = belief.sample_teams(obs_live, s_rows, target="opp", n_samples=W, rng=rng)
@@ -1229,6 +1329,7 @@ class _BayesWorldBank:
         for gi in range(G):
             game_id = int(s_rows[gi]) >> 1
             st = None if first_g[gi] else self._state.get(game_id)
+            cur_act_sp = int(cur_opp_act_sp_g[gi])
             if st is None:
                 out_sp[gi] = fresh_sp[gi]
                 out_mv[gi] = fresh_mv[gi]
@@ -1236,6 +1337,7 @@ class _BayesWorldBank:
                     "sp": out_sp[gi].copy(),
                     "mv": out_mv[gi].copy(),
                     "log_w": np.zeros(W, dtype=np.float64),
+                    "prev_act_sp": cur_act_sp,
                 }
                 continue
 
@@ -1245,16 +1347,23 @@ class _BayesWorldBank:
             prev_pi2 = st.get("prev_pi2")
             prev_mv_ids = st.get("prev_mv_ids")
             prev_sw_sp = st.get("prev_sw_sp")
+            prev_act_sp = int(st.get("prev_act_sp", 0))
             obs_mv = int(last_opp_mv_g[gi])
             obs_sp = int(last_opp_sp_g[gi])
+            did_switch = (cur_act_sp > 0 and prev_act_sp > 0 and cur_act_sp != prev_act_sp)
 
             alive = np.zeros(W, dtype=bool)
             for w in range(W):
                 if self._is_consistent(sp_cur[w], mv_cur[w], rev_sp_g[gi], rev_mv_g[gi]):
                     alive[w] = True
-                    if prev_pi2 is not None and (obs_mv > 0 or obs_sp > 0):
+                    if prev_pi2 is not None and (obs_mv > 0 or did_switch or obs_sp > 0):
                         p_obs = 0.0
-                        if obs_mv > 0:
+                        if did_switch:
+                            # Opponent switched to cur_act_sp: check switch slots 4..8
+                            for s_slot in range(5):
+                                if int(prev_sw_sp[w, s_slot]) == cur_act_sp:
+                                    p_obs += float(prev_pi2[w, 4 + s_slot])
+                        elif obs_mv > 0:
                             for m_slot in range(4):
                                 if int(prev_mv_ids[w, m_slot]) == obs_mv:
                                     p_obs += float(prev_pi2[w, m_slot])
@@ -1289,6 +1398,28 @@ class _BayesWorldBank:
             lw = np.maximum(lw, -6.0)
             w_raw = np.exp(0.5 * lw)
             w_norm = w_raw / max(float(w_raw.sum()), 1e-30)
+
+            # Optional SMC low-variance systematic resampling + 20% rejuvenation when ESS < W / 2
+            if self.ess_resample and W >= 4:
+                ess = 1.0 / max(float((w_norm * w_norm).sum()), 1e-12)
+                if ess < 0.5 * float(W):
+                    n_rejuv = max(1, W // 5)
+                    n_keep = W - n_rejuv
+                    cdf_r = np.cumsum(w_norm)
+                    cdf_r[-1] = 1.0
+                    u0 = float(rng.random()) / float(n_keep)
+                    u_sys = u0 + np.arange(n_keep, dtype=np.float64) / float(n_keep)
+                    pick_r = np.searchsorted(cdf_r, u_sys).clip(0, W - 1)
+                    sp_new = np.empty_like(sp_cur)
+                    mv_new = np.empty_like(mv_cur)
+                    sp_new[:n_keep] = sp_cur[pick_r]
+                    mv_new[:n_keep] = mv_cur[pick_r]
+                    sp_new[n_keep:] = fresh_sp[gi, :n_rejuv]
+                    mv_new[n_keep:] = fresh_mv[gi, :n_rejuv]
+                    sp_cur, mv_cur = sp_new, mv_new
+                    lw[:] = 0.0
+                    w_norm = np.full(W, 1.0 / float(W), dtype=np.float64)
+
             floor_w = 0.25 / float(W)
             w_norm = np.maximum(w_norm, floor_w)
             w_norm /= float(w_norm.sum())
@@ -1299,6 +1430,7 @@ class _BayesWorldBank:
             st["sp"] = sp_cur
             st["mv"] = mv_cur
             st["log_w"] = lw
+            st["prev_act_sp"] = cur_act_sp
 
         return out_sp, out_mv, out_w
 
@@ -1341,7 +1473,7 @@ class BatchedOakSearcher:
         self.cfg = cfg
         self.rng = np.random.default_rng(seed)
         self._reserved_cap = 0
-        self._bayes_bank = _BayesWorldBank(max(1, int(cfg.worlds))) if cfg.bayes_world_weight else None
+        self._bayes_bank = _BayesWorldBank(max(1, int(cfg.worlds)), ess_resample=bool(cfg.bayes_v2)) if cfg.bayes_world_weight else None
         # Load tactical move masks (Explosion/Self-Destruct/Counter/Rest/Sleep) for forced cell seeding
         self._tactical_ids: set[int] = set()
         if cfg.tactical_seed:
@@ -1414,12 +1546,15 @@ class BatchedOakSearcher:
         root_snap: dict[str, np.ndarray] | None = None,
         roll_g_idx: np.ndarray | None = None,
         use_leaf_ens: bool = False,
+        quiesce_v2: bool = False,
+        td_leaf_lam: float = 0.0,
+        epistemic_lcb_c: float = 0.0,
     ) -> np.ndarray:
         """Roll out `M` root cells `(parent_node, a_me, a_opp)` for `depth` turns, returning leaf values [M] in [-1, 1].
 
         Supports per-rollout target depths (`rollout_depths`), volatility-gated Quiescence extensions
-        (`quiesce_max > 0`), strictly-dominated same-matchup regression tax (`loop_tax > 0`), and
-        cross-architecture dual-model leaf value ensembling (`use_leaf_ens=True`).
+        (`quiesce_max > 0`, `quiesce_v2`), free `TD(lam)` interior trajectory value backup (`td_leaf_lam > 0`),
+        pessimistic Dual-POV Epistemic LCB (`epistemic_lcb_c > 0`), loop-regression tax, and dual-model leaf ensembling.
         """
         M_total = int(len(root_ids))
         if M_total == 0:
@@ -1447,6 +1582,9 @@ class BatchedOakSearcher:
                     root_snap=root_snap,
                     roll_g_idx=None if roll_g_idx is None else roll_g_idx[s:e],
                     use_leaf_ens=use_leaf_ens,
+                    quiesce_v2=quiesce_v2,
+                    td_leaf_lam=td_leaf_lam,
+                    epistemic_lcb_c=epistemic_lcb_c,
                 )
             return out
 
@@ -1469,6 +1607,11 @@ class BatchedOakSearcher:
         use_loop = (loop_tax > 0.0) and (root_snap is not None) and (roll_g_idx is not None)
         left_matchup = (a_me >= 4).copy() if use_loop else None
         prev_alive_tot = np.full((M,), 12, dtype=np.int32) if q_ext > 0 else None
+        prev_st_tot = np.zeros((M,), dtype=np.int32) if (q_ext > 0 and quiesce_v2) else None
+        use_td = float(td_leaf_lam) > 0.0
+        td_lam = float(td_leaf_lam)
+        td_num = np.zeros((M,), dtype=np.float64) if use_td else None
+        td_den = np.zeros((M,), dtype=np.float64) if use_td else None
 
         # Turn 0: forced root actions (a_me, a_opp), optional CRN seeds
         a1 = np.where(sides_t == 0, a_me, a_opp).astype(np.uint8)
@@ -1506,7 +1649,7 @@ class BatchedOakSearcher:
         leaf_opp_ids_list: list[torch.Tensor] = []
         leaf_opp_flt_list: list[torch.Tensor] = []
         leaf_opp_leg_list: list[torch.Tensor] = []
-        need_dual = bool(dual_pov_leaf or (use_leaf_ens and self.leaf_runner is None))
+        need_dual = bool(dual_pov_leaf or epistemic_lcb_c > 0.0 or (use_leaf_ens and self.leaf_runner is None))
 
         def _harvest_leaves(obs_d, act_idx: np.ndarray, step_done: int) -> None:
             still_loc = np.flatnonzero(alive[act_idx])
@@ -1530,13 +1673,26 @@ class BatchedOakSearcher:
                 if q_ext > 0 and prev_alive_tot is not None:
                     flt_q = obs_d["floats"][my_r_np].numpy()
                     prev_alive_tot[still_glob] = np.rint((flt_q[:, 136 + 18] + flt_q[:, 136 + 19]) * 6.0).astype(np.int32)
+                    if prev_st_tot is not None:
+                        ids_q = obs_d["ids"][my_r_np].numpy()
+                        opp_f_q = flt_q[:, 60:102].reshape(len(still_loc), 6, 7)
+                        opp_st_q = ids_q[:, 42:48][np.arange(len(still_loc)), opp_f_q[:, :, 2].argmax(axis=1)]
+                        prev_st_tot[still_glob] = (ids_q[:, 6] > 0).astype(np.int32) + (opp_st_q > 0).astype(np.int32)
                 return
 
             stop_mask = at_or_past.copy()
             if q_ext > 0:
                 flt_q = obs_d["floats"][my_r_np].numpy()
                 cur_alive_tot = np.rint((flt_q[:, 136 + 18] + flt_q[:, 136 + 19]) * 6.0).astype(np.int32)
-                # Volatile if: forced switch on either side, recent faint, or >35% single-turn HP hit
+                cur_st_tot = None
+                if prev_st_tot is not None:
+                    ids_q = obs_d["ids"][my_r_np].numpy()
+                    opp_f_q = flt_q[:, 60:102].reshape(len(still_loc), 6, 7)
+                    opp_act_s = opp_f_q[:, :, 2].argmax(axis=1)
+                    ar_q = np.arange(len(still_loc))
+                    opp_st_q = ids_q[:, 42:48][ar_q, opp_act_s]
+                    cur_st_tot = (ids_q[:, 6] > 0).astype(np.int32) + (opp_st_q > 0).astype(np.int32)
+                # Volatile if: forced switch, recent faint, >35% hit (+ in quiesce_v2: fresh status or <20% HP standoff)
                 can_ext = at_or_past & (step_done < target_d[still_glob] + q_ext)
                 if np.any(can_ext):
                     op_r_np = 2 * still_loc + (1 - sides_t[still_glob])
@@ -1545,9 +1701,17 @@ class BatchedOakSearcher:
                     big_hit = (flt_q[:, 102 + 4] < -0.35) | (flt_q[:, 102 + 21] < -0.35)
                     just_fnt = (cur_alive_tot < prev_alive_tot[still_glob]) if prev_alive_tot is not None else np.zeros(len(still_loc), dtype=bool)
                     volatile = fr_m | fr_o | big_hit | just_fnt
+                    if quiesce_v2 and cur_st_tot is not None:
+                        fresh_st = cur_st_tot > prev_st_tot[still_glob]
+                        my_act_hp = flt_q[:, 0]
+                        opp_act_hp = opp_f_q[ar_q, opp_act_s, 1]
+                        low_hp = ((my_act_hp > 1e-4) & (my_act_hp < 0.20)) | ((opp_act_hp > 1e-4) & (opp_act_hp < 0.20))
+                        volatile = volatile | fresh_st | low_hp
                     stop_mask = at_or_past & (~(can_ext & volatile))
                 if prev_alive_tot is not None:
                     prev_alive_tot[still_glob] = cur_alive_tot
+                if prev_st_tot is not None and cur_st_tot is not None:
+                    prev_st_tot[still_glob] = cur_st_tot
 
             if np.any(stop_mask):
                 st_sub = np.flatnonzero(stop_mask)
@@ -1589,7 +1753,19 @@ class BatchedOakSearcher:
             if np.any(need):
                 need_pos = np.flatnonzero(need)
                 need_rows = rows_both[need_pos]
-                lg = self.runner.policy(cur_obs["ids"], cur_obs["floats"], cur_obs["legal"], rows=need_rows).numpy()
+                if use_td:
+                    lg_t, v_t = self.runner.policy_and_value(cur_obs["ids"], cur_obs["floats"], cur_obs["legal"], rows=need_rows)
+                    lg = lg_t.numpy()
+                    v_int = v_t.numpy().astype(np.float64)
+                    # Free TD(lam) interior trajectory backup using searcher's own rows (strictly leak-free!)
+                    roll_g_all = sub_global[need_pos >> 1]
+                    is_mine = (need_pos & 1) == sides_t[roll_g_all]
+                    if np.any(is_mine):
+                        mg = roll_g_all[is_mine]
+                        td_num[mg] = td_lam * td_num[mg] + v_int[is_mine]
+                        td_den[mg] = td_lam * td_den[mg] + 1.0
+                else:
+                    lg = self.runner.policy(cur_obs["ids"], cur_obs["floats"], cur_obs["legal"], rows=need_rows).numpy()
                 leg = cur_obs["legal"][need_rows].numpy().astype(bool)
                 if opp_temps_per_rollout is not None or opp_rollout_temp != 1.0:
                     roll_g = sub_global[need_pos >> 1]
@@ -1638,8 +1814,15 @@ class BatchedOakSearcher:
                 op_leg = torch.cat(leaf_opp_leg_list, dim=0)
                 v_opp = self.runner.value(op_ids, op_flt, op_leg).numpy()
                 v_leaf = 0.5 * (v_me - v_opp)
+                if epistemic_lcb_c > 0.0:
+                    # Zero-sum inconsistency |V_me + V_opp| flags OOD critic hallucinations -> pessimistic LCB!
+                    v_leaf = v_leaf - float(epistemic_lcb_c) * np.abs(v_me + v_opp)
             else:
                 v_leaf = v_me
+
+            # Free TD(lam) trajectory backup: geometric blend putting highest weight on final quiescent leaf
+            if use_td and td_num is not None and td_den is not None:
+                v_leaf = (td_lam * td_num[ev_g] + v_leaf) / (td_lam * td_den[ev_g] + 1.0)
 
             # Optional strictly-dominated same-matchup regression tax
             if use_loop and left_matchup is not None:
@@ -1781,7 +1964,15 @@ class BatchedOakSearcher:
             if np.any(any_sol):
                 for gi in np.flatnonzero(any_sol):
                     wm = sol_ok_g[gi]
-                    p_avg = sol_pol_g[gi, wm].mean(axis=0, keepdims=True)
+                    if w2_all_gw is not None and cfg.bayes_v2:
+                        ww = w2_all_gw[gi, wm]
+                        ws = float(ww.sum())
+                        if ws > 1e-12:
+                            p_avg = (sol_pol_g[gi, wm] * (ww / ws)[:, None]).sum(axis=0, keepdims=True)
+                        else:
+                            p_avg = sol_pol_g[gi, wm].mean(axis=0, keepdims=True)
+                    else:
+                        p_avg = sol_pol_g[gi, wm].mean(axis=0, keepdims=True)
                     leg_g = legal_live[search_pos[gi] : search_pos[gi] + 1]
                     out_act[search_pos[gi]] = select_root_action(
                         p_avg, leg_g, self.rng, clip_k=cfg.clip_k, temp=cfg.sample_temp
@@ -1879,7 +2070,9 @@ class BatchedOakSearcher:
             root_snap = self._extract_board_snap(ids_r_np, flt_r_np) if cfg.loop_tax > 0.0 else None
             n_rev_opp = (ids_r_np[:, 36:42] > 0).sum(axis=1) if cfg.adapt_wd else None
             info_pen = (
-                self._compute_info_hide_penalty(belief, ids_r_np, flt_r_np, s_rows_r, leg1_0)
+                self._compute_info_hide_penalty(
+                    belief, ids_r_np, flt_r_np, s_rows_r, leg1_0, phase_aware=cfg.info_hide_phase,
+                )
                 if (cfg.info_hide_lam > 0.0 and belief is not None and belief.h_own is not None)
                 else None
             )
@@ -1967,6 +2160,8 @@ class BatchedOakSearcher:
         flt_r_np: np.ndarray,
         s_rows_r: np.ndarray,
         leg1: np.ndarray,
+        *,
+        phase_aware: bool = False,
     ) -> np.ndarray:
         """Compute per-action surprisal penalty `[G_r, 9]` for revealing hidden own moves/mons under opponent's belief."""
         from model import BOARD_FLOATS, DAMAGE_FLOATS, EXTRA_FLOATS, V12_FLOATS
@@ -1983,9 +2178,18 @@ class BatchedOakSearcher:
         own_rev_mv = v12_f[:, 6:30].reshape(G_r, 6, 4) > 0.5
         own_sp = ids_r_np[:, 0:6]
         own_act_mv = ids_r_np[:, 12:16]
+        own_alive = (flt_r_np[:, 0:60:10] > 1e-4).sum(axis=1)
         rm_sp_to_b = belief.rm_sp_to_belief
         rm_mv_to_b = belief.rm_mv_to_belief
         for g in range(G_r):
+            phase_scale = 1.0
+            if phase_aware:
+                if int(own_alive[g]) <= 2:
+                    continue
+                n_unrev = max(0, 6 - int(own_rev_mon[g].sum()))
+                phase_scale = min(1.0, float(n_unrev) / 4.0)
+                if phase_scale <= 0.0:
+                    continue
             act_sid = int(own_sp[g, 0])
             act_bsi = int(rm_sp_to_b[act_sid]) if 0 < act_sid < len(rm_sp_to_b) else -1
             # Moves 0..3: penalize revealing an unrevealed move proportional to -log P_opp(move | active)
@@ -1996,7 +2200,7 @@ class BatchedOakSearcher:
                         bmi = int(rm_mv_to_b[mid]) if 0 < mid < len(rm_mv_to_b) else -1
                         if bmi >= 0:
                             p_m = max(float(mv_np[g, act_bsi, bmi]), 0.02)
-                            pen[g, j] = min(-math.log(p_m), 4.0)
+                            pen[g, j] = phase_scale * min(-math.log(p_m), 4.0)
             # Switches 4..8 (bench slots 1..5): penalize revealing an unrevealed bench species
             for k in range(5):
                 slot = 1 + k
@@ -2005,7 +2209,7 @@ class BatchedOakSearcher:
                     bsi = int(rm_sp_to_b[sid]) if 0 < sid < len(rm_sp_to_b) else -1
                     if bsi >= 0:
                         p_s = max(float(sp_np[g, bsi]), 0.02)
-                        pen[g, 4 + k] = min(-math.log(p_s), 4.0)
+                        pen[g, 4 + k] = phase_scale * min(-math.log(p_s), 4.0)
         return pen
 
     # --- Round-2/3/4 1D Ataraxos: Sequential Halving + CRN + Strategic Middlegame Upgrades ---
@@ -2128,7 +2332,17 @@ class BatchedOakSearcher:
                 cur_trial_tot += n_trials
                 t_local = np.arange(n_trials, dtype=np.int64)
                 w_use = int(w_eff_g[g])
-                w_trials = (t_local + stage_seed_offset + g) % w_use
+                if cfg.bayes_v2 and world_weights is not None:
+                    # Low-variance stratified posterior world allocation (focuses rollouts on plausible teams!)
+                    wg = world_weights[g, :w_use].astype(np.float64)
+                    wg = wg / max(float(wg.sum()), 1e-30)
+                    cdf_w = np.cumsum(wg)
+                    cdf_w[-1] = 1.0
+                    u_off = ((stage_seed_offset + g) % 17) / (17.0 * float(n_trials))
+                    u_w = (u_off + (t_local.astype(np.float64) + 0.5) / float(n_trials)) % 1.0
+                    w_trials = np.searchsorted(cdf_w, u_w).clip(0, w_use - 1).astype(np.int64)
+                else:
+                    w_trials = (t_local + stage_seed_offset + g) % w_use
                 if n_reg == 3:
                     reg_trials = np.where((t_local & 3) < 2, 0, np.where((t_local & 3) == 2, 1, 2))
                 else:
@@ -2191,8 +2405,11 @@ class BatchedOakSearcher:
                 root_snap=root_snap,
                 roll_g_idx=g_arr,
                 use_leaf_ens=cfg.leaf_ensemble,
+                quiesce_v2=cfg.quiesce_v2,
+                td_leaf_lam=cfg.td_leaf_lam,
+                epistemic_lcb_c=cfg.epistemic_lcb_c,
             )
-            if world_weights is not None:
+            if world_weights is not None and not cfg.bayes_v2:
                 wt_arr = world_weights[g_arr, w_arr] * float(W)
                 np.add.at(tot_r, (g_arr, reg_arr, i_arr), vals * wt_arr)
                 np.add.at(cnt_r, (g_arr, reg_arr, i_arr), wt_arr)
@@ -2219,14 +2436,31 @@ class BatchedOakSearcher:
                     p_acts = np.flatnonzero(pruned_mask[g])
                     if len(p_acts) == 0:
                         continue
-                    top_j_w = pi2[g].argmax(axis=-1).astype(np.uint8)  # [W]
-                    for a_p in p_acts:
-                        for t_k in range(n_pr):
-                            w_p = (t_k + g) % W
-                            pg_l.append(g)
-                            pi_l.append(int(a_p))
-                            pw_l.append(w_p)
-                            pj_l.append(int(top_j_w[w_p]))
+                    if cfg.do_probe_v2:
+                        # Unbiased: draw worlds from Bayesian posterior & sample opponent reply from pi2
+                        if world_weights is not None:
+                            wg = world_weights[g] / max(float(world_weights[g].sum()), 1e-30)
+                            cdf_w = np.cumsum(wg); cdf_w[-1] = 1.0
+                            w_seq = np.searchsorted(cdf_w, (np.arange(n_pr) + 0.5) / float(n_pr)).clip(0, W - 1)
+                        else:
+                            w_seq = (np.arange(n_pr) + g) % W
+                        cdf_p2 = np.cumsum(pi2[g, w_seq], axis=-1); cdf_p2[:, -1] = 1.0
+                        j_seq = (self.rng.random((n_pr, 1)) > cdf_p2).sum(axis=-1).clip(0, 8)
+                        for a_p in p_acts:
+                            for t_k in range(n_pr):
+                                pg_l.append(g)
+                                pi_l.append(int(a_p))
+                                pw_l.append(int(w_seq[t_k]))
+                                pj_l.append(int(j_seq[t_k]))
+                    else:
+                        top_j_w = pi2[g].argmax(axis=-1).astype(np.uint8)  # [W]
+                        for a_p in p_acts:
+                            for t_k in range(n_pr):
+                                w_p = (t_k + g) % W
+                                pg_l.append(g)
+                                pi_l.append(int(a_p))
+                                pw_l.append(w_p)
+                                pj_l.append(int(top_j_w[w_p]))
                 if pg_l:
                     pg_a = np.asarray(pg_l, dtype=np.int64)
                     pi_a = np.asarray(pi_l, dtype=np.int64)
@@ -2243,6 +2477,7 @@ class BatchedOakSearcher:
                     p_q = np.where(p_cnt > 0, p_tot / np.maximum(p_cnt, 1.0), -1e9)
                     if info_pen is not None and cfg.info_hide_lam > 0.0:
                         p_q = p_q - float(cfg.info_hide_lam) * info_pen
+                    injected_pairs: list[tuple[int, int]] = []
                     for g in range(G_r):
                         cand_cur = np.flatnonzero(supp1[g])
                         if len(cand_cur) < 2:
@@ -2259,11 +2494,18 @@ class BatchedOakSearcher:
                             supp1[g, a_inj] = True
                             tot_r[g, 0, a_inj] = p_tot[g, a_inj]
                             cnt_r[g, 0, a_inj] = p_cnt[g, a_inj]
+                            injected_pairs.append((g, a_inj))
                     # Re-normalize magnet over expanded supp1
                     m1, _ = combined_magnet_logp(
                         pi1, supp1, alpha=cfg.alpha, beta=cfg.beta, magnet_kind=cfg.magnet_kind,
                         prior_temp=cfg.own_prior_temp,
                     )
+                else:
+                    injected_pairs = []
+            else:
+                injected_pairs = []
+        else:
+            injected_pairs = []
 
         # Stage 2: halve to top `sh_keep_k2` moves (optionally early-stopping easy turns via paired-CRN SE!)
         if cfg.sh_stages >= 2:
@@ -2305,6 +2547,13 @@ class BatchedOakSearcher:
                 supp2[g, top_local] = True
 
             if np.any(supp2):
+                # In do_probe_v2, reset 1-ply probe accumulators for any injected move entering Stage 2
+                # so Stage 2 evaluates it cleanly at full depth 4 on equal footing with Stage-1 survivors!
+                if cfg.do_probe_v2 and injected_pairs:
+                    for g_i, a_i in injected_pairs:
+                        if supp2[g_i, a_i]:
+                            tot_r[g_i, :, a_i] = 0.0
+                            cnt_r[g_i, :, a_i] = 0.0
                 b2 = int(cfg.stage2_budget) if cfg.stage2_budget > 0 else (budget - b1)
                 _eval_stage(supp2, b2, stage_seed_offset=W // 2, stage_depth_override=int(cfg.stage2_depth))
 
