@@ -23,7 +23,9 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
 if [ -z "${SEARCH_CKPT:-}" ]; then
-  if [ -f "/root/work/oak_nano_1m/rl/swa.pt" ]; then
+  if [ -f "/root/work/oak_nano_1m/rl/ema_150.pt" ]; then
+    SEARCH_CKPT="/root/work/oak_nano_1m/rl/ema_150.pt"
+  elif [ -f "/root/work/oak_nano_1m/rl/swa.pt" ]; then
     SEARCH_CKPT="/root/work/oak_nano_1m/rl/swa.pt"
   elif [ -f "/root/work/oak_nano_1m/rl/latest.pt" ]; then
     SEARCH_CKPT="/root/work/oak_nano_1m/rl/latest.pt"
