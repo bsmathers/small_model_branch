@@ -72,6 +72,9 @@ def _load(path: Path) -> ctypes.CDLL:
     if hasattr(lib, "pkrl_set_turn_offset_frac"):
         lib.pkrl_set_turn_offset_frac.argtypes = [ctypes.c_void_p, ctypes.c_float]
         lib.pkrl_set_turn_offset_frac.restype = None
+    if hasattr(lib, "pkrl_set_skip_tree_damage"):
+        lib.pkrl_set_skip_tree_damage.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        lib.pkrl_set_skip_tree_damage.restype = None
     lib.pkrl_rescore_1v1.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
     lib.pkrl_rescore_1v1.restype = ctypes.c_uint32
     lib.pkrl_solve_1v1_nodes.argtypes = [
@@ -237,6 +240,11 @@ class Env:
             raise RuntimeError(self.lib.pkrl_error().decode())
         return self.obs
 
+    def set_skip_tree_damage(self, on: bool) -> None:
+        """Skip 6x6 damageMatrix + writePrivate on search-tree nodes only (live games keep full obs)."""
+        if hasattr(self.lib, "pkrl_set_skip_tree_damage"):
+            self.lib.pkrl_set_skip_tree_damage(self.handle, 1 if on else 0)
+
     def set_random_lead_frac(self, frac: float) -> None:
         """v12: Randomly permute lead slot 0 with a bench slot on `frac` of non-paired games."""
         if hasattr(self.lib, "pkrl_set_random_lead_frac"):
@@ -306,7 +314,8 @@ class Env:
 
     def _tree_bufs(self, n: int) -> dict:
         if getattr(self, "_tree", None) is None or self._tree["n"] < n:
-            cap = max(n, 2 * (self._tree["n"] if getattr(self, "_tree", None) else 512))
+            prev = self._tree["n"] if getattr(self, "_tree", None) else 0
+            cap = max(n, min(2 * prev, prev + 32768)) if prev > 0 else max(n, 512)
             obs = self._make_obs(2 * cap, cap)
             self._tree = {"n": cap, "obs": obs,
                           "bufs": _Buffers(*(ctypes.c_void_p(obs[k].data_ptr()) for k, _ in _Buffers._fields_))}

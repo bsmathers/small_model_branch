@@ -87,7 +87,7 @@ def run_paired_match(
     runner.eval_calls = 0
     runner.eval_rows = 0
 
-    env = pkrl.Env(games, min(threads, 16), seed, tables, team_dirs, shares=team_shares, max_turns=max_turns)
+    env = pkrl.Env(games, min(threads, 64), seed, tables, team_dirs, shares=team_shares, max_turns=max_turns)
     env.set_paired(True)
     if scfg is not None:
         env.set_team_det(scfg.whole_teams)
@@ -237,7 +237,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument(
         "--variants",
         default="round5",
-        help=f"Variant suite ('round5', 'round4', 'round3', 'belief', 'round2', 'round1', 'all') or comma-separated names from {','.join(osrch.ALL_VARIANTS)}",
+        help=f"Variant suite ('nano_v11', 'round5', 'round4', 'round3', 'belief', 'round2', 'round1', 'all') or comma-separated names from {','.join(osrch.ALL_VARIANTS)}",
     )
     ap.add_argument("--belief", action="store_true", help="Force causal belief-model determinization on all selected variants")
     ap.add_argument("--games", type=int, default=400, help="Paired games per variant (must be even; 400 -> SE ~2.2%%)")
@@ -255,6 +255,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--shares", default="1,1,1")
     ap.add_argument("--max-turns", type=int, default=300)
     ap.add_argument("--eval-batch", type=int, default=4096)
+    ap.add_argument("--max-rollouts", type=int, default=65536, help="Max concurrent rollouts per search wave (caps peak RAM)")
     ap.add_argument("--compile", choices=["auto", "on", "off"], default="auto", help="torch.compile policy/value fast paths (3-4x faster on CUDA)")
     ap.add_argument("--log-every", type=int, default=15, help="Print progress every N turns during search")
     ap.add_argument("--seed", type=int, default=12345)
@@ -285,6 +286,8 @@ def main(argv: list[str] | None = None) -> None:
     v_arg = args.variants.strip()
     if v_arg == "all":
         variant_names = list(osrch.ALL_VARIANTS)
+    elif v_arg == "nano_v11":
+        variant_names = list(osrch.NANO_V11_VARIANTS)
     elif v_arg == "round5":
         variant_names = list(osrch.ROUND5_VARIANTS)
     elif v_arg == "round4":
@@ -379,6 +382,7 @@ def main(argv: list[str] | None = None) -> None:
     for vname in variant_names:
         scfg = osrch.make_variant_config(vname, worlds=args.worlds, budget=args.budget, depth=args.depth)
         scfg.eval_batch = args.eval_batch
+        scfg.max_rollouts = args.max_rollouts
         if args.belief:
             scfg.use_belief = True
         if args.clip_k is not None:
@@ -396,17 +400,17 @@ def main(argv: list[str] | None = None) -> None:
         _record(vname, res, asdict(scfg))
 
     # Ranked final summary table
-    print("\n" + "=" * 96)
-    print(f"{'Variant':22s} | {'Winrate vs Base':15s} | {'Delta vs T=0':12s} | {'W-L-T':13s} | {'ms/dec':7s} | {'1v1':5s} | {'Time':7s}")
-    print("-" * 96)
+    print("\n" + "=" * 98)
+    print(f"{'Variant':24s} | {'Winrate vs Opp':15s} | {'Delta vs T=0':12s} | {'W-L-T':13s} | {'ms/dec':7s} | {'1v1':5s} | {'Time':7s}")
+    print("-" * 98)
     for lbl, r in sorted(results, key=lambda kv: kv[1]["score"], reverse=True):
         delta = f"{100*(r['score'] - plain_t0_score):+5.1f}%" if plain_t0_score is not None else "   n/a"
         wlt = f"{r['wins']}-{r['losses']}-{r['ties']}"
         print(
-            f"{lbl:22s} | {100*r['score']:5.1f}% ± {100*r['se']:4.1f}% | {delta:12s} | {wlt:13s} | "
+            f"{lbl:24s} | {100*r['score']:5.1f}% ± {100*r['se']:4.1f}% | {delta:12s} | {wlt:13s} | "
             f"{r['ms_per_dec']:6.2f}ms | {r['solved_1v1']:5d} | {r['seconds']:6.1f}s"
         )
-    print("=" * 96)
+    print("=" * 98)
 
 
 if __name__ == "__main__":

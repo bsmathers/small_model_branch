@@ -537,6 +537,121 @@ def test_12_round5_upgraded_winners_live_integration():
     print(f"[PASS] test_12 all {len(osrch.ROUND5_VARIANTS)} Round-5 variants + fixed BayesWorldBank(73/75) + TD(lam) + Epistemic-LCB passed!")
 
 
+def test_13_nano_v11_parallel_search_and_skip_tree_damage():
+    """Verify OakNano-1M 100x-200x GPU-parallel search suite (8 variants), _solve_d2_reg_nash,
+    Zig skip_tree_damage exact parity (live games keep full damageMatrix for v11!), wave-chunking, and sample_actions."""
+    from pathlib import Path
+    import torch
+    import pkrl
+    import belief_sampler as bmod
+    from oak_tiny_models import OakNanoModel, OakTinyConfig
+
+    # 13a. Verify all 8 nano_v11 presets
+    assert len(osrch.NANO_V11_VARIANTS) == 8
+    for v in osrch.NANO_V11_VARIANTS:
+        c = osrch.make_variant_config(v)
+        assert c.use_belief and c.solve_1v1_budget == 4000 and c.eval_batch == 32768 and c.budget >= 25600, (v, c)
+
+    # 13b. Exact vectorized Depth-2 regularized-Nash solver check (Matching Pennies + dominated game)
+    M_mp = np.array([[[1.0, -1.0], [-1.0, 1.0]], [[0.8, 0.8], [-0.5, -0.5]]], dtype=np.float64)
+    p_unif = np.full((2, 2), 0.5, dtype=np.float64)
+    leg_all = np.ones((2, 2), dtype=bool)
+    v_eq = osrch._solve_d2_reg_nash(M_mp, p_unif, p_unif, leg_all, leg_all, beta=0.01, iters=50)
+    assert abs(v_eq[0]) < 1e-4 and abs(v_eq[1] - 0.8) < 1e-3, f"unexpected _solve_d2_reg_nash: {v_eq}"
+
+    repo = Path(__file__).resolve().parents[2]
+    tables = str(repo / "selfplay/data/tables")
+    teams_dir = str(repo / "selfplay/teams/superpool/gen1ou")
+    if not (Path(tables).is_dir() and Path(teams_dir).is_dir() and pkrl.DEFAULT_LIB.is_file()):
+        print("[SKIP] test_13 live libpkrl integration (missing local tables/teams/lib)")
+        return
+
+    torch.manual_seed(13)
+    ncfg = OakTinyConfig(arch="oak_nano", d=64, layers=2, heads=4, ff=128, emb=16)
+    nano = OakNanoModel(ncfg).eval()
+    runner = osrch.StatelessNetRunner(nano, torch.device("cpu"), batch_size=256, compile_mode="off")
+
+    # 13c. Verify Zig skip_tree_damage: live games keep full damageMatrix for v11, tree nodes zero it, OakNano diff == 0.0!
+    env_full = pkrl.Env(2, 2, 777, tables, (teams_dir,), max_turns=30)
+    env_fast = pkrl.Env(2, 2, 777, tables, (teams_dir,), max_turns=30)
+    try:
+        env_fast.set_skip_tree_damage(True)
+        obs_full = env_full.reset()
+        obs_fast = env_fast.reset()
+        # Live games MUST still have full non-zero damage matrix for v11 opponent!
+        assert float(obs_fast["floats"][:, 175:463].abs().sum().item()) > 0.0
+        assert float((obs_fast["floats"] - obs_full["floats"]).abs().max().item()) == 0.0
+
+        env_full.tree_reserve(16)
+        env_fast.tree_reserve(16)
+        r_ids = torch.tensor([0, 1], dtype=torch.int32)
+        g_ids = torch.tensor([0, 1], dtype=torch.int32)
+        seeds = torch.tensor([12345, 67890], dtype=torch.int64)
+        sides = torch.tensor([0, 1], dtype=torch.uint8)
+        tr_full = env_full.tree_root(r_ids, g_ids, seeds, sides)
+        tr_fast = env_fast.tree_root(r_ids, g_ids, seeds, sides)
+        assert float(tr_fast["floats"][:, 175:463].abs().max().item()) == 0.0
+        assert float(tr_full["floats"][:, 175:463].abs().sum().item()) > 0.0
+        with torch.no_grad():
+            p_full, v_full = nano(tr_full["ids"], tr_full["floats"], tr_full["legal"], hard_mask=False)
+            p_fast, v_fast = nano(tr_fast["ids"], tr_fast["floats"], tr_fast["legal"], hard_mask=False)
+        assert float((p_full - p_fast).abs().max().item()) == 0.0
+        assert float((v_full - v_fast).abs().max().item()) == 0.0
+
+        # Also test sample_actions returns strictly legal uint8 actions
+        sa, sv = runner.sample_actions(tr_fast["ids"], tr_fast["floats"], tr_fast["legal"], need_values=True)
+        assert sa.shape == (4,) and sa.dtype == np.uint8 and sv is not None and sv.shape == (4,)
+        leg_np = tr_fast["legal"].numpy()
+        for idx_i in range(4):
+            if leg_np[idx_i].sum() > 0:
+                assert leg_np[idx_i, int(sa[idx_i])] > 0
+    finally:
+        env_full.close()
+        env_fast.close()
+
+    # 13d. Live integration across ALL 8 nano_v11 variants with wave-chunking forced (4 games, small max_rollouts)!
+    bmodel = bmod.TrajectoryBeliefModel().to(torch.device("cpu"))
+    for vname in osrch.NANO_V11_VARIANTS:
+        scfg = osrch.make_variant_config(vname, worlds=3, budget=24, depth=3)
+        if scfg.puct_wave > 8:
+            scfg.puct_wave = 8
+        scfg.d2_k = 2
+        scfg.crn_rolls = 1
+        scfg.support_max_k = 3
+        scfg.foe_support_max_k = 3
+        scfg.max_rollouts = 32  # forces multi-wave chunking across 4 games!
+        searcher = osrch.BatchedOakSearcher(runner, scfg, seed=606)
+        tracker = bmod.BatchedBeliefTracker(
+            4, torch.device("cpu"), tables_dir=tables,
+            track_own=(scfg.own_types > 1 or scfg.info_hide_lam > 0.0), model=bmodel,
+        )
+        env = pkrl.Env(4, 2, 1313, tables, (teams_dir,), max_turns=30)
+        try:
+            obs = env.reset()
+            cand_rows = torch.tensor([0, 2, 4, 6], dtype=torch.long)
+            for _t in range(3):
+                valid = obs["valid"].bool()
+                c_act = cand_rows[valid[cand_rows]]
+                if c_act.numel() == 0:
+                    break
+                tracker.update_from_obs(obs, c_act)
+                picks, _ = searcher.search(env, obs, c_act, belief=tracker)
+                assert picks.shape == (c_act.numel(),)
+                leg_c = obs["legal"][c_act].numpy()
+                for idx_i, p_a in enumerate(picks.numpy()):
+                    assert leg_c[idx_i, int(p_a)] > 0, f"{vname} picked illegal action {p_a}"
+                act = torch.zeros(8, dtype=torch.uint8)
+                act[c_act] = picks
+                for opp_r in (1, 3, 5, 7):
+                    if valid[opp_r]:
+                        ls = np.flatnonzero(obs["legal"][opp_r].numpy())
+                        act[opp_r] = int(ls[0]) if len(ls) > 0 else 0
+                obs = env.step(act)
+        finally:
+            env.close()
+    print(f"[PASS] test_13 all {len(osrch.NANO_V11_VARIANTS)} nano_v11 GPU-parallel variants + skip_tree_damage(0.00 diff) + wave-chunking passed!")
+
+
 if __name__ == "__main__":
     test_1_exmmd_bayesian_nash_and_extragradient()
     test_2_rd_matrix_recovers_bne()
@@ -550,4 +665,5 @@ if __name__ == "__main__":
     test_10_round3_variants_live_integration()
     test_11_round4_strategic_variants_live_integration()
     test_12_round5_upgraded_winners_live_integration()
+    test_13_nano_v11_parallel_search_and_skip_tree_damage()
     print("\nALL OAK SEARCH TESTS PASSED!")

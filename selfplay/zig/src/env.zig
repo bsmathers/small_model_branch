@@ -688,6 +688,9 @@ pub const Env = struct {
     std_spe: [N_SPECIES_ENUM]u16 = @splat(0),
     /// Optional stateless fast-path: skip protocol log serialization & event decoding (off by default)
     skip_events: bool = false,
+    /// Optional search-tree fast-path: skip 6x6 damageMatrix & writePrivate inside pkrl_tree_* only
+    /// (live env.step/reset still compute full damageMatrix so v11/Loxias/OakRby5 opponents stay exact!)
+    skip_tree_damage: bool = false,
     /// v12: probability of swapping a random bench slot into lead slot 0 on non-paired game starts
     random_lead_frac: f32 = 0.0,
     /// v12: probability of adding a random visual turn offset (500..850) to extra[60] (turn-count anti-shortcut)
@@ -866,6 +869,12 @@ pub export fn pkrl_set_paired(env: *Env, on: u32) void {
 /// Skip battle protocol logging and event decoding (safe for stateless LoxiasModel with no recurrent opponent).
 pub export fn pkrl_set_skip_events(env: *Env, on: u32) void {
     env.skip_events = on != 0;
+}
+
+/// Skip 6x6 damageMatrix + writePrivate on search-tree nodes only (live games keep full observations).
+/// Huge CPU speedup for OakNano-1M / OakPerceiver-1M high-budget tree search!
+pub export fn pkrl_set_skip_tree_damage(env: *Env, on: u32) void {
+    env.skip_tree_damage = on != 0;
 }
 
 /// v12: Randomly permute lead slot 0 with a bench slot on `frac` of non-paired games (anti-collapse lead diversity).
@@ -1598,12 +1607,12 @@ fn readLog(job: *Job, game: *Game, log: []const u8) void {
 
 /// Each player's observation after an update (or a game's start): its native feature node and, at a decision, its row.
 fn observeBoth(job: *Job, game: *Game, g: usize, last: [2]rnative.Act, sent: [2]rnative.Option) !void {
-    for (0..2) |p| try observePlayer(job, game, p, last, sent, 2 * g + p);
+    for (0..2) |p| try observePlayer(job, game, p, last, sent, 2 * g + p, false);
     job.bufs.turn[g] = @intCast(@min(game.battle.turn, 65535));
 }
 
 /// Player p's observation: its node, and at a decision its row r of job.bufs (with the privileged labels).
-fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [2]rnative.Option, r: usize) !void {
+fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [2]rnative.Option, r: usize, skip_dmg: bool) !void {
     const env = job.env;
     const bufs = job.bufs;
     const pl = &game.players[p];
@@ -1625,7 +1634,10 @@ fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [
     var slots: [pkmn.CHOICES_SIZE]f32 = undefined;
     var input: rmodel.Input = .{};
     var damage: [DAMAGE_W]f32 = @splat(0);
-    const decision = try rnative.observeDamage(env.tables, parent, sent[p], &node.snap, node, &slots, &input, &damage);
+    const decision = if (skip_dmg)
+        try rnative.observe(env.tables, parent, sent[p], &node.snap, node, &slots, &input)
+    else
+        try rnative.observeDamage(env.tables, parent, sent[p], &node.snap, node, &slots, &input, &damage);
     pl.current = slot;
     if (!decision) return;
     pl.anchor = slot;
@@ -1665,7 +1677,9 @@ fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [
         bufs.n_events[r] = @intCast(pl.n_pending);
         pl.n_pending = 0;
     }
-    writePrivate(env, game, p, bufs.priv_ids[r * PRIV_IDS ..][0..PRIV_IDS], bufs.priv_floats[r * PRIV_FLOATS ..][0..PRIV_FLOATS]);
+    if (!skip_dmg) {
+        writePrivate(env, game, p, bufs.priv_ids[r * PRIV_IDS ..][0..PRIV_IDS], bufs.priv_floats[r * PRIV_FLOATS ..][0..PRIV_FLOATS]);
+    }
     job.stats.decisions += 1;
 }
 
@@ -2298,7 +2312,7 @@ const DurationTicks = struct {
 /// node as hiddenInfoCheck does: its legal options and slot mapping are set in the copy's player; with `write`, its board
 /// input (ids, floats, legal, valid, forced) goes to row i of the buffers (not its log events: the caller has those).
 /// False when q has no decision now.
-fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool) !bool {
+fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool, skip_dmg: bool) !bool {
     const env = job.env;
     const bufs = job.bufs;
     const pl = &game.players[q];
@@ -2310,7 +2324,11 @@ fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool) !bool {
     var slots: [pkmn.CHOICES_SIZE]f32 = undefined;
     var input: rmodel.Input = .{};
     var damage: [DAMAGE_W]f32 = @splat(0);
-    if (!try rnative.observeDamage(env.tables, parent, pl.sent, &node.snap, &node, &slots, &input, &damage)) return false;
+    const ok = if (skip_dmg)
+        try rnative.observe(env.tables, parent, pl.sent, &node.snap, &node, &slots, &input)
+    else
+        try rnative.observeDamage(env.tables, parent, pl.sent, &node.snap, &node, &slots, &input, &damage);
+    if (!ok) return false;
     pl.slot_choice = @splat(NONE);
     var legal: [SLOTS]u8 = @splat(0);
     var mapped: usize = 0;
@@ -2454,7 +2472,7 @@ fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8
         var fb: u32 = 0;
         determinize(env, &game, det_for, dr.random(), &fb);
         // (the searcher's opponent's options in the determinized copy: its moves may differ)
-        const shown = try observeOnly(job, &game, 1 - @as(usize, det_for), i, observe != 0);
+        const shown = try observeOnly(job, &game, 1 - @as(usize, det_for), i, observe != 0, false);
         if (observe != 0) {
             if (!shown) bufs.valid[i] = 0;
             return;
@@ -2502,7 +2520,7 @@ fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8
     }
     const last = [2]rnative.Act{ rnative.actOf(&before, &game.battle, 0, c[0]), rnative.actOf(&before, &game.battle, 1, c[1]) };
     const sent = [2]rnative.Option{ rnative.optionOf(&before, 0, c[0]), rnative.optionOf(&before, 1, c[1]) };
-    try observePlayer(job, &game, p, last, sent, i);
+    try observePlayer(job, &game, p, last, sent, i, false);
 }
 
 // ---------------------------------------------------------------- search trees: stored game states, stepped in batches
@@ -2662,7 +2680,7 @@ fn treeRoot(tj: *TreeJob, i: usize) !void {
         bufs.forced[r] = 0;
         bufs.first[r] = 0;
         bufs.n_events[r] = 0;
-        _ = try observeOnly(&tj.job, game, q, r, true);
+        _ = try observeOnly(&tj.job, game, q, r, true, env.skip_tree_damage);
     }
 }
 
@@ -2730,7 +2748,7 @@ fn treeStep(tj: *TreeJob, i: usize) !void {
     }
     const last = [2]rnative.Act{ rnative.actOf(&before, &game.battle, 0, c[0]), rnative.actOf(&before, &game.battle, 1, c[1]) };
     const sent = [2]rnative.Option{ rnative.optionOf(&before, 0, c[0]), rnative.optionOf(&before, 1, c[1]) };
-    for (0..2) |q| try observePlayer(&tj.job, game, q, last, sent, 2 * i + q);
+    for (0..2) |q| try observePlayer(&tj.job, game, q, last, sent, 2 * i + q, env.skip_tree_damage);
 }
 
 // ---------------------------------------------------------------- the damage formula, for tests
