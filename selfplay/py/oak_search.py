@@ -762,14 +762,14 @@ ROUND5_VARIANTS: tuple[str, ...] = (
 )
 
 NANO_V11_VARIANTS: tuple[str, ...] = (
-    "nano_r5_bayes_100x",
-    "nano_r5_epistemic_100x",
-    "nano_r5_bayes_200x",
     "nano_d2_parallel_nash",
     "nano_d2_epistemic_tree",
     "nano_d1_parallel_rollout",
-    "nano_batched_puct_vl",
     "nano_gumbel_sh_100x",
+    "nano_r5_bayes_100x",
+    "nano_r5_epistemic_100x",
+    "nano_batched_puct_vl",
+    "nano_r5_bayes_200x",
 )
 
 ALL_VARIANTS: tuple[str, ...] = (
@@ -2116,15 +2116,31 @@ class BatchedOakSearcher:
         max_r = max(1024, int(cfg.max_rollouts))
         wave_g = max(1, max_r // per_g_est)
         if G > wave_g:
+            import time as _time
             tot_searched = 0
             tot_1v1 = 0
-            for gs in range(0, G, wave_g):
+            t_w0 = _time.perf_counter()
+            t_last = t_w0
+            rows0 = self.runner.eval_rows
+            n_waves = (G + wave_g - 1) // wave_g
+            for wi, gs in enumerate(range(0, G, wave_g), start=1):
                 ge = min(G, gs + wave_g)
                 sub_pos = search_pos[gs:ge]
                 sub_acts, sub_st = self._search_wave(env, obs_live, rows_np[sub_pos], legal_live[sub_pos], belief=belief)
                 out_act[sub_pos] = sub_acts
                 tot_searched += int(sub_st["searched"])
                 tot_1v1 += int(sub_st["solved_1v1"])
+                now = _time.perf_counter()
+                if (now - t_last) >= 15.0 and wi < n_waves:
+                    dt_w = now - t_w0
+                    d_rows = self.runner.eval_rows - rows0
+                    print(
+                        f"      wave {wi:3d}/{n_waves} ({ge}/{G} dec) | "
+                        f"{1000.0 * dt_w / max(ge, 1):6.1f} ms/dec | "
+                        f"{d_rows / max(dt_w, 1e-6) / 1e3:6.1f}k evals/s | {dt_w:.1f}s",
+                        flush=True,
+                    )
+                    t_last = now
             return torch.from_numpy(out_act), {"searched": tot_searched, "solved_1v1": tot_1v1}
 
         wave_acts, wave_st = self._search_wave(env, obs_live, rows_np[search_pos], legal_live[search_pos], belief=belief)

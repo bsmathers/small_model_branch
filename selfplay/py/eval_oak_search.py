@@ -60,6 +60,7 @@ def run_paired_match(
     plain_temp: float = 0.0,
     opp_temp: float = 0.0,
     log_every: int = 40,
+    log_secs: float = 15.0,
     belief_model: bmod.TrajectoryBeliefModel | None = None,
     leaf_runner: osrch.StatelessNetRunner | None = None,
 ) -> dict:
@@ -111,6 +112,7 @@ def run_paired_match(
         solved_1v1_total = 0
         search_sec = 0.0
         t0 = time.perf_counter()
+        last_log_t = t0
 
         for turn in range(max_turns + 4):
             if bool(done.all()):
@@ -189,14 +191,20 @@ def run_paired_match(
                         game_scores[g] = 0.5
                 done |= ended
 
-            if log_every > 0 and (turn + 1) % log_every == 0:
+            now_t = time.perf_counter()
+            hit_turn = (log_every > 0 and (turn + 1) % log_every == 0)
+            hit_time = (log_secs > 0.0 and (now_t - last_log_t) >= log_secs)
+            if (hit_turn or hit_time) and (log_every > 0 or log_secs > 0.0):
                 n_fin = int(done.sum())
-                dt = time.perf_counter() - t0
+                dt = now_t - t0
+                ms_d = 1000.0 * search_sec / max(decisions, 1)
+                ev_ks = runner.eval_rows / max(search_sec, 1e-6) / 1e3
                 print(
-                    f"    turn {turn+1:3d}: {n_fin}/{games} finished "
-                    f"({wins}-{losses}-{ties}), {dt:.1f}s elapsed",
+                    f"    turn {turn+1:3d}: {n_fin:3d}/{games} finished ({wins}-{losses}-{ties}) | "
+                    f"dec={decisions:5d} | {ms_d:6.1f} ms/dec | {ev_ks:6.1f}k evals/s | {dt:.1f}s elapsed",
                     flush=True,
                 )
+                last_log_t = now_t
 
         # Any game still open at max_turns+4 counts as tie
         still = ~done
@@ -258,6 +266,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--max-rollouts", type=int, default=65536, help="Max concurrent rollouts per search wave (caps peak RAM)")
     ap.add_argument("--compile", choices=["auto", "on", "off"], default="auto", help="torch.compile policy/value fast paths (3-4x faster on CUDA)")
     ap.add_argument("--log-every", type=int, default=15, help="Print progress every N turns during search")
+    ap.add_argument("--log-secs", type=float, default=15.0, help="Also print progress whenever >= S seconds elapsed since last log")
     ap.add_argument("--seed", type=int, default=12345)
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--device", default="")
@@ -373,7 +382,7 @@ def main(argv: list[str] | None = None) -> None:
             res = run_paired_match(
                 runner, None, opp_player, args.tables, teams, shares, device,
                 games=args.games, seed=args.seed, threads=threads, max_turns=args.max_turns,
-                plain_temp=pt, opp_temp=args.opp_temp, log_every=0,
+                plain_temp=pt, opp_temp=args.opp_temp, log_every=0, log_secs=0.0,
             )
             if lbl == "plain_T0":
                 plain_t0_score = res["score"]
@@ -394,8 +403,8 @@ def main(argv: list[str] | None = None) -> None:
         res = run_paired_match(
             runner, scfg, opp_player, args.tables, teams, shares, device,
             games=args.games, seed=args.seed, threads=threads, max_turns=args.max_turns,
-            opp_temp=args.opp_temp, log_every=args.log_every, belief_model=belief_model,
-            leaf_runner=leaf_runner,
+            opp_temp=args.opp_temp, log_every=args.log_every, log_secs=args.log_secs,
+            belief_model=belief_model, leaf_runner=leaf_runner,
         )
         _record(vname, res, asdict(scfg))
 

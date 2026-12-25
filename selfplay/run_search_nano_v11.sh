@@ -94,7 +94,9 @@ say "  log: $OUT_LOG | jsonl: $OUT_JSONL"
   --games 200 \
   --eval-batch 32768 \
   --max-rollouts 65536 \
+  --log-every 1 \
+  --log-secs 15 \
   --out-jsonl "$OUT_JSONL" \
-  "$@" 2>&1 | tee -a "$OUT_LOG"
+  "$@" 2>&1 | tee "$OUT_LOG"
 
 say "OakNano-1M search benchmark complete! (Training was NOT started.)"
