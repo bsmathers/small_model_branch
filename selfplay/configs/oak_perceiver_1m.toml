@@ -82,7 +82,7 @@ aux_trunk_scale = 0.0
 
 [distill]
 enabled = true
-teacher = "/root/work/v13_pure_oak/rl/swa.pt"
+teacher = "/root/work/v13_oak_v4_midgame/rl/ema_800.pt"
 iterations = 80
 games = 6144
 turns = 32
@@ -204,6 +204,7 @@ every = 50
 games = 2000
 final_games = 4000
 opponents = [
+  "v4_800=sp:/root/work/v13_oak_v4_midgame/rl/ema_800.pt",
   "v13p=sp:/root/work/v13_pure_oak/rl/swa.pt",
   "v11=sp:/root/work/v11/rl/swa.pt",
   "base=sp:selfplay/models/soup_second_half.pt",
