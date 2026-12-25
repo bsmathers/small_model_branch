@@ -8,7 +8,7 @@
 #   - Exact S_4 x S_5 x S_6 permutation equivariance; 100% power-of-2 Tensor Core aligned (d=128, H=4, d_head=32, ff=256).
 #
 # Training pipeline (~1M-game RL polish after Stage-0 distillation):
-#   - Stage 0: 80-iter Muon DAgger distillation from strong 19.5M teacher with T=1 sharp KL + T=2 Hinton dark-knowledge KL
+#   - Stage 0: 200-iter Muon DAgger distillation from strong 19.5M teacher with T=1 sharp KL + T=2 Hinton dark-knowledge KL
 #              and 1.5x value-calibration weight.
 #   - Stage 1: 250 iters x 4,096 complete games (= 1,024,000 games) KL-adaptive PPO + PLR middlegame curriculum
 #              + exact 1v1 Nash endgame rescoring + R-NaD + Dual-Clip PPO, with 50-iter 1-sqrt cooldown (201..250)
@@ -76,7 +76,7 @@ aux_trunk_scale = 0.0
 [distill]
 enabled = true
 teacher = "/root/work/v13_oak_v4_midgame/rl/ema_800.pt"
-iterations = 80
+iterations = 200
 games = 6144
 turns = 32
 microbatch = 4096
