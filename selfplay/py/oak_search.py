@@ -1270,19 +1270,24 @@ class StatelessNetRunner:
             return lg.float(), pr[:, 0] - pr[:, 1]
 
         self.use_compile = (compile_mode == "on") or (compile_mode == "auto" and device.type == "cuda")
-        self._pol_fn = torch.compile(_pol_step) if self.use_compile else _pol_step
-        self._val_fn = torch.compile(_val_step) if self.use_compile else _val_step
-        self._pol_val_fn = torch.compile(_pol_val_step) if self.use_compile else _pol_val_step
-        # Static power-of-2 padding buckets up to 32768 (saturates RTX 3090 Tensor Cores on 1M models!)
-        self._buckets = tuple(b for b in (512, 1024, 2048, 4096, 8192, 16384, 32768) if b < self.batch_size) + (self.batch_size,)
+        self._pol_fn = torch.compile(_pol_step, dynamic=True) if self.use_compile else _pol_step
+        self._val_fn = torch.compile(_val_step, dynamic=True) if self.use_compile else _val_step
+        self._pol_val_fn = torch.compile(_pol_val_step, dynamic=True) if self.use_compile else _pol_val_step
 
-    def _bucket_size(self, n: int) -> int:
+    @torch.no_grad()
+    def warmup(self) -> None:
+        """Pre-compile the 3 dynamic-batch graphs once at startup so zero recompiles occur during search."""
         if not self.use_compile:
-            return n
-        for b in self._buckets:
-            if n <= b:
-                return b
-        return self.batch_size
+            return
+        for bs in (64, 128):
+            i_d = torch.zeros((bs, 78), dtype=torch.int16, device=self.device)
+            f_d = torch.zeros((bs, 592), dtype=torch.float32, device=self.device)
+            l_d = torch.ones((bs, 9), dtype=torch.uint8, device=self.device)
+            _ = self._pol_fn(i_d, f_d, l_d)
+            _ = self._val_fn(i_d, f_d, l_d)
+            _ = self._pol_val_fn(i_d, f_d, l_d)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
 
     def _prep_chunk(
         self,
@@ -1295,20 +1300,14 @@ class StatelessNetRunner:
         f_c = floats[sl_rows]
         l_c = legal[sl_rows]
         n = int(i_c.shape[0])
-        b = self._bucket_size(n)
-        if b > n:
-            pad = b - n
-            i_c = F.pad(i_c, (0, 0, 0, pad))
-            f_c = F.pad(f_c, (0, 0, 0, pad))
-            l_c = F.pad(l_c, (0, 0, 0, pad))
-        # Fix any all-zero legal masks (including padded rows) on CPU so we avoid GPU->CPU syncs
-        no_leg = l_c.sum(dim=-1) == 0
-        if bool(no_leg.any()):
-            l_c = l_c.clone()
-            l_c[no_leg, 0] = 1
         i_d = i_c.to(self.device, non_blocking=True)
         f_d = f_c.to(self.device, non_blocking=True)
         l_d = l_c.to(self.device, non_blocking=True)
+        # Fix any all-zero legal masks directly on GPU (zero CPU sync!)
+        no_leg = l_d.sum(dim=-1) == 0
+        if l_d.ndim == 2:
+            l_d = l_d.clone()
+            l_d[:, 0] = torch.where(no_leg, torch.ones_like(l_d[:, 0]), l_d[:, 0])
         return i_d, f_d, l_d, n
 
     @torch.no_grad()
@@ -1876,6 +1875,7 @@ class BatchedOakSearcher:
         leaf_opp_ids_list: list[torch.Tensor] = []
         leaf_opp_flt_list: list[torch.Tensor] = []
         leaf_opp_leg_list: list[torch.Tensor] = []
+        direct_leaf: tuple | None = None
         need_dual = bool(dual_pov_leaf or epistemic_lcb_c > 0.0 or (use_leaf_ens and self.leaf_runner is None))
 
         def _harvest_leaves(obs_d, act_idx: np.ndarray, step_done: int) -> None:
@@ -1941,20 +1941,26 @@ class BatchedOakSearcher:
                     prev_st_tot[still_glob] = cur_st_tot
 
             if np.any(stop_mask):
+                nonlocal direct_leaf
                 st_sub = np.flatnonzero(stop_mask)
                 st_loc = still_loc[st_sub]
                 st_glob = still_glob[st_sub]
                 alive[st_glob] = False
                 my_r_t = torch.from_numpy((2 * st_loc + sides_t[st_glob]).astype(np.int64))
-                leaf_g_list.append(st_glob)
-                leaf_ids_list.append(obs_d["ids"][my_r_t].clone())
-                leaf_flt_list.append(obs_d["floats"][my_r_t].clone())
-                leaf_leg_list.append(obs_d["legal"][my_r_t].clone())
-                if need_dual:
-                    op_r_t = torch.from_numpy((2 * st_loc + (1 - sides_t[st_glob])).astype(np.int64))
-                    leaf_opp_ids_list.append(obs_d["ids"][op_r_t].clone())
-                    leaf_opp_flt_list.append(obs_d["floats"][op_r_t].clone())
-                    leaf_opp_leg_list.append(obs_d["legal"][op_r_t].clone())
+                op_r_t = torch.from_numpy((2 * st_loc + (1 - sides_t[st_glob])).astype(np.int64)) if need_dual else None
+                # Zero-copy fast path: when ALL remaining trajectories finish on this step (100% of fixed-depth
+                # rollouts and D2 trees!), skip .clone() + torch.cat completely since obs_d won't be overwritten!
+                if not leaf_g_list and direct_leaf is None and not np.any(alive):
+                    direct_leaf = (st_glob, my_r_t, op_r_t, obs_d)
+                else:
+                    leaf_g_list.append(st_glob)
+                    leaf_ids_list.append(obs_d["ids"][my_r_t].clone())
+                    leaf_flt_list.append(obs_d["floats"][my_r_t].clone())
+                    leaf_leg_list.append(obs_d["legal"][my_r_t].clone())
+                    if need_dual and op_r_t is not None:
+                        leaf_opp_ids_list.append(obs_d["ids"][op_r_t].clone())
+                        leaf_opp_flt_list.append(obs_d["floats"][op_r_t].clone())
+                        leaf_opp_leg_list.append(obs_d["legal"][op_r_t].clone())
 
         # Harvest depth-1 leaves (or record step-1 tracking)
         _harvest_leaves(cur_obs, active_idx, step_done=1)
@@ -2025,26 +2031,42 @@ class BatchedOakSearcher:
             _harvest_leaves(cur_obs, active_idx, step_done=_step + 1)
 
         # Single batched GPU leaf evaluation for ALL harvested non-terminal leaves
-        if leaf_g_list:
-            ev_g = np.concatenate(leaf_g_list)
-            ev_ids = torch.cat(leaf_ids_list, dim=0)
-            ev_flt = torch.cat(leaf_flt_list, dim=0)
-            ev_leg = torch.cat(leaf_leg_list, dim=0)
-            v_me = self.runner.value(ev_ids, ev_flt, ev_leg).numpy()
-            if use_leaf_ens and self.leaf_runner is not None:
-                v_alt = self.leaf_runner.value(ev_ids, ev_flt, ev_leg).numpy()
-                v_leaf = 0.5 * (v_me + v_alt)
-            elif need_dual:
-                op_ids = torch.cat(leaf_opp_ids_list, dim=0)
-                op_flt = torch.cat(leaf_opp_flt_list, dim=0)
-                op_leg = torch.cat(leaf_opp_leg_list, dim=0)
-                v_opp = self.runner.value(op_ids, op_flt, op_leg).numpy()
-                v_leaf = 0.5 * (v_me - v_opp)
-                if epistemic_lcb_c > 0.0:
-                    # Zero-sum inconsistency |V_me + V_opp| flags OOD critic hallucinations -> pessimistic LCB!
-                    v_leaf = v_leaf - float(epistemic_lcb_c) * np.abs(v_me + v_opp)
+        if direct_leaf is not None or leaf_g_list:
+            if direct_leaf is not None:
+                ev_g, my_r_t, op_r_t, obs_f = direct_leaf
+                v_me = self.runner.value(obs_f["ids"], obs_f["floats"], obs_f["legal"], rows=my_r_t).numpy()
+                if use_leaf_ens and self.leaf_runner is not None:
+                    v_alt = self.leaf_runner.value(obs_f["ids"], obs_f["floats"], obs_f["legal"], rows=my_r_t).numpy()
+                    v_leaf = 0.5 * (v_me + v_alt)
+                elif need_dual and op_r_t is not None:
+                    v_opp = self.runner.value(obs_f["ids"], obs_f["floats"], obs_f["legal"], rows=op_r_t).numpy()
+                    v_leaf = 0.5 * (v_me - v_opp)
+                    if epistemic_lcb_c > 0.0:
+                        v_leaf = v_leaf - float(epistemic_lcb_c) * np.abs(v_me + v_opp)
+                else:
+                    v_leaf = v_me
+                ev_ids = obs_f["ids"][my_r_t] if (use_loop and left_matchup is not None) else None
+                ev_flt = obs_f["floats"][my_r_t] if (use_loop and left_matchup is not None) else None
             else:
-                v_leaf = v_me
+                ev_g = np.concatenate(leaf_g_list)
+                ev_ids = torch.cat(leaf_ids_list, dim=0)
+                ev_flt = torch.cat(leaf_flt_list, dim=0)
+                ev_leg = torch.cat(leaf_leg_list, dim=0)
+                v_me = self.runner.value(ev_ids, ev_flt, ev_leg).numpy()
+                if use_leaf_ens and self.leaf_runner is not None:
+                    v_alt = self.leaf_runner.value(ev_ids, ev_flt, ev_leg).numpy()
+                    v_leaf = 0.5 * (v_me + v_alt)
+                elif need_dual:
+                    op_ids = torch.cat(leaf_opp_ids_list, dim=0)
+                    op_flt = torch.cat(leaf_opp_flt_list, dim=0)
+                    op_leg = torch.cat(leaf_opp_leg_list, dim=0)
+                    v_opp = self.runner.value(op_ids, op_flt, op_leg).numpy()
+                    v_leaf = 0.5 * (v_me - v_opp)
+                    if epistemic_lcb_c > 0.0:
+                        # Zero-sum inconsistency |V_me + V_opp| flags OOD critic hallucinations -> pessimistic LCB!
+                        v_leaf = v_leaf - float(epistemic_lcb_c) * np.abs(v_me + v_opp)
+                else:
+                    v_leaf = v_me
 
             # Free TD(lam) trajectory backup: geometric blend putting highest weight on final quiescent leaf
             if use_td and td_num is not None and td_den is not None:
@@ -2104,7 +2126,7 @@ class BatchedOakSearcher:
 
         # Wave-chunk concurrent games so peak tree nodes stay <= cfg.max_rollouts (~65k) even at B=51,200!
         if cfg.variant in ("nano_d2_parallel_nash", "nano_d2_epistemic_tree"):
-            per_g_est = max(1, int(cfg.worlds) * min(42, int(cfg.support_max_k) * int(cfg.foe_support_max_k)) * max(1, int(cfg.crn_rolls)) * (int(cfg.d2_k) ** 2))
+            per_g_est = max(1, int(cfg.worlds) * min(18, int(cfg.support_max_k) * int(cfg.foe_support_max_k)) * max(1, int(cfg.crn_rolls)) * (int(cfg.d2_k) ** 2))
         elif cfg.variant in ("puct_antidet", "puct_nash_pool", "nano_batched_puct_vl"):
             per_g_est = max(1, int(cfg.puct_wave))
         elif cfg.variant == "nano_gumbel_sh_100x":
@@ -2121,7 +2143,8 @@ class BatchedOakSearcher:
             tot_1v1 = 0
             t_w0 = _time.perf_counter()
             t_last = t_w0
-            rows0 = self.runner.eval_rows
+            ge_last = 0
+            rows_last = self.runner.eval_rows
             n_waves = (G + wave_g - 1) // wave_g
             for wi, gs in enumerate(range(0, G, wave_g), start=1):
                 ge = min(G, gs + wave_g)
@@ -2131,16 +2154,19 @@ class BatchedOakSearcher:
                 tot_searched += int(sub_st["searched"])
                 tot_1v1 += int(sub_st["solved_1v1"])
                 now = _time.perf_counter()
-                if (now - t_last) >= 15.0 and wi < n_waves:
-                    dt_w = now - t_w0
-                    d_rows = self.runner.eval_rows - rows0
+                if (now - t_last) >= 10.0 and wi < n_waves:
+                    dt_int = now - t_last
+                    d_dec = max(ge - ge_last, 1)
+                    d_rows = self.runner.eval_rows - rows_last
                     print(
                         f"      wave {wi:3d}/{n_waves} ({ge}/{G} dec) | "
-                        f"{1000.0 * dt_w / max(ge, 1):6.1f} ms/dec | "
-                        f"{d_rows / max(dt_w, 1e-6) / 1e3:6.1f}k evals/s | {dt_w:.1f}s",
+                        f"{1000.0 * dt_int / d_dec:6.1f} ms/dec | "
+                        f"{d_rows / max(dt_int, 1e-6) / 1e3:6.1f}k evals/s | {now - t_w0:.1f}s",
                         flush=True,
                     )
                     t_last = now
+                    ge_last = ge
+                    rows_last = self.runner.eval_rows
             return torch.from_numpy(out_act), {"searched": tot_searched, "solved_1v1": tot_1v1}
 
         wave_acts, wave_st = self._search_wave(env, obs_live, rows_np[search_pos], legal_live[search_pos], belief=belief)

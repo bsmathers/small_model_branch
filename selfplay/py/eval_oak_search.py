@@ -287,6 +287,11 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Loading candidate: {args.ckpt} on {device} (compile={args.compile})...", flush=True)
     cand_model = evalmod.load_selfplay(args.ckpt, device)
     runner = osrch.StatelessNetRunner(cand_model, device, batch_size=args.eval_batch, compile_mode=args.compile)
+    if runner.use_compile:
+        t_wu = time.perf_counter()
+        print("Warming up dynamic torch.compile kernels (one-time)...", flush=True)
+        runner.warmup()
+        print(f"Warmup complete in {time.perf_counter() - t_wu:.1f}s.", flush=True)
 
     opp_spec = f"sp:{args.ckpt}" if args.opponent.strip().lower() == "self" else args.opponent
     print(f"Loading opponent : {opp_spec} (opp_temp={args.opp_temp})...", flush=True)
