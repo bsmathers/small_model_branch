@@ -426,6 +426,47 @@ fn v12Features(tables: *const rnative.Tables, battle: *const Battle, k: *const k
     return out;
 }
 
+const COMPACT_V12_W: usize = 30;
+const COMPACT_FLOATS: usize = BOARD_FLOATS + EXTRA_W + COMPACT_V12_W; // 175 + 63 + 30 = 268
+
+fn flattenCompactF16(x: *const rmodel.Input, extra: *const [EXTRA_W]f32, v12: *const [V12_W]f32, ids: []i16, out_f16: []f16) void {
+    var i: usize = 0;
+    for (x.own_species) |v| put(ids, &i, v);
+    for (x.own_status) |v| put(ids, &i, v);
+    for (x.own_moves) |m| for (m) |v| put(ids, &i, v);
+    for (x.opp_species) |v| put(ids, &i, v);
+    for (x.opp_status) |v| put(ids, &i, v);
+    for (x.opp_moves) |m| for (m) |v| put(ids, &i, v);
+    for ([_]u32{ x.last_own_move, x.last_opp_move, x.last_own_species, x.last_opp_species, x.last_own_status, x.last_opp_status }) |v| put(ids, &i, v);
+    std.debug.assert(i == IDS);
+    var j: usize = 0;
+    for (x.own) |r| for (r) |v| {
+        out_f16[j] = @floatCast(v);
+        j += 1;
+    };
+    for (x.opp) |r| for (r) |v| {
+        out_f16[j] = @floatCast(v);
+        j += 1;
+    };
+    for (x.last) |v| {
+        out_f16[j] = @floatCast(v);
+        j += 1;
+    }
+    for (x.field) |v| {
+        out_f16[j] = @floatCast(v);
+        j += 1;
+    }
+    for (extra) |v| {
+        out_f16[j] = @floatCast(v);
+        j += 1;
+    }
+    for (v12[0..COMPACT_V12_W]) |v| {
+        out_f16[j] = @floatCast(v);
+        j += 1;
+    }
+    std.debug.assert(j == COMPACT_FLOATS);
+}
+
 fn flatten(x: *const rmodel.Input, damage: *const [DAMAGE_W]f32, extra: *const [EXTRA_W]f32, v12: *const [V12_W]f32, ids: []i16, floats: []f32) void {
     var i: usize = 0;
     for (x.own_species) |v| put(ids, &i, v);
@@ -691,6 +732,9 @@ pub const Env = struct {
     /// Optional search-tree fast-path: skip 6x6 damageMatrix & writePrivate inside pkrl_tree_* only
     /// (live env.step/reset still compute full damageMatrix so v11/Loxias/OakRby5 opponents stay exact!)
     skip_tree_damage: bool = false,
+    /// Optional search-tree compact f16 mode: pack ONLY the 268 floats used by OakNano/OakPerceiver
+    /// (own[60]+opp[42]+last[34]+field[39]+extra[63]+v12[0..30]) as f16 into bufs.floats (4.42x less bandwidth!)
+    tree_compact_f16: bool = false,
     /// v12: probability of swapping a random bench slot into lead slot 0 on non-paired game starts
     random_lead_frac: f32 = 0.0,
     /// v12: probability of adding a random visual turn offset (500..850) to extra[60] (turn-count anti-shortcut)
@@ -875,6 +919,13 @@ pub export fn pkrl_set_skip_events(env: *Env, on: u32) void {
 /// Huge CPU speedup for OakNano-1M / OakPerceiver-1M high-budget tree search!
 pub export fn pkrl_set_skip_tree_damage(env: *Env, on: u32) void {
     env.skip_tree_damage = on != 0;
+}
+
+/// Pack search-tree observations into compact 268 x f16 floats (536 bytes/row vs 2368 bytes/row; 4.42x less PCIe).
+/// Automatically implies skip_tree_damage on tree nodes; live games keep full 592 x f32 observations!
+pub export fn pkrl_set_tree_compact_f16(env: *Env, on: u32) void {
+    env.tree_compact_f16 = on != 0;
+    if (env.tree_compact_f16) env.skip_tree_damage = true;
 }
 
 /// v12: Randomly permute lead slot 0 with a bench slot on `frac` of non-paired games (anti-collapse lead diversity).
@@ -1372,7 +1423,7 @@ fn stepGame(job: *Job, g: usize) !void {
         }
     }
     const before = game.battle;
-    const result = if (env.skip_events) blk: {
+    const result = if (env.skip_events or env.tree_compact_f16) blk: {
         var options = pkmn.battle.options(pkmn.protocol.NULL, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
         break :blk game.battle.update(c[0], c[1], &options) catch {
             job.stats.engine_errors += 1;
@@ -1666,8 +1717,13 @@ fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [
     pl.first = false;
     const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, game.turn_offset, p, &input);
     const v12 = v12Features(env.tables, &game.battle, &game.knowledge, game.turns_since_progress, &game.hist[p], game.hist_len, p, &input);
-    flatten(&input, &damage, &extra, &v12, bufs.ids[r * IDS ..][0..IDS], bufs.floats[r * FLOATS ..][0..FLOATS]);
-    if (env.skip_events) {
+    if (skip_dmg and env.tree_compact_f16) {
+        const f16_ptr: [*]f16 = @ptrCast(@alignCast(bufs.floats));
+        flattenCompactF16(&input, &extra, &v12, bufs.ids[r * IDS ..][0..IDS], f16_ptr[r * COMPACT_FLOATS ..][0..COMPACT_FLOATS]);
+    } else {
+        flatten(&input, &damage, &extra, &v12, bufs.ids[r * IDS ..][0..IDS], bufs.floats[r * FLOATS ..][0..FLOATS]);
+    }
+    if (env.skip_events or (skip_dmg and env.tree_compact_f16)) {
         bufs.n_events[r] = 0;
         pl.n_pending = 0;
     } else {
@@ -2355,7 +2411,12 @@ fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool, skip_dmg
         bufs.n_events[i] = 0;
         const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, game.turn_offset, q, &input);
         const v12 = v12Features(env.tables, &game.battle, &game.knowledge, game.turns_since_progress, &game.hist[q], game.hist_len, q, &input);
-        flatten(&input, &damage, &extra, &v12, bufs.ids[i * IDS ..][0..IDS], bufs.floats[i * FLOATS ..][0..FLOATS]);
+        if (skip_dmg and env.tree_compact_f16) {
+            const f16_ptr: [*]f16 = @ptrCast(@alignCast(bufs.floats));
+            flattenCompactF16(&input, &extra, &v12, bufs.ids[i * IDS ..][0..IDS], f16_ptr[i * COMPACT_FLOATS ..][0..COMPACT_FLOATS]);
+        } else {
+            flatten(&input, &damage, &extra, &v12, bufs.ids[i * IDS ..][0..IDS], bufs.floats[i * FLOATS ..][0..FLOATS]);
+        }
     }
     return true;
 }
@@ -2715,7 +2776,7 @@ fn treeStep(tj: *TreeJob, i: usize) !void {
     }
     if (tj.seeds[i] != 0) game.battle.rng = @TypeOf(game.battle.rng).init(tj.seeds[i]);
     const before = game.battle;
-    const result = if (env.skip_events) blk: {
+    const result = if (env.skip_events or env.tree_compact_f16) blk: {
         var options = pkmn.battle.options(pkmn.protocol.NULL, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
         break :blk game.battle.update(c[0], c[1], &options) catch {
             bufs.ended[i] = 1;

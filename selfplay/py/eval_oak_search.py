@@ -256,6 +256,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--sample-temp", type=float, default=None, help="Override search root sampling temp (0=argmax, 1.0=sample)")
     ap.add_argument("--opp-temp", type=float, default=0.0, help="Opponent sampling temperature (0.0=argmax strongest base, 1.0=stochastic)")
     ap.add_argument("--no-plain", action="store_true", help="Skip plain T=0 and T=1 no-search baselines")
+    ap.add_argument("--bench-speed", action="store_true", help="Run a 15-second speed benchmark (32g x 3 turns) for all selected variants and exit")
     ap.add_argument("--tables", default="selfplay/data/tables")
     ap.add_argument("--teams-a", default="selfplay/teams/superpool/gen1ou")
     ap.add_argument("--teams-b", default="selfplay/data/teams/hl_05_26/gen1ou")
@@ -379,6 +380,28 @@ def main(argv: list[str] | None = None) -> None:
         if out_fp is not None:
             with out_fp.open("a") as f:
                 f.write(json.dumps({"label": label, "ckpt": args.ckpt, "opponent": args.opponent, "cfg": cfg_dict, **res}) + "\n")
+
+    if args.bench_speed:
+        print(f"\n{'Variant':24s} | {'ms/dec':9s} | {'evals/dec':10s} | {'k evals/s':10s} | {'Status (<=70ms)':15s}")
+        print("-" * 80)
+        for vname in variant_names:
+            scfg = osrch.make_variant_config(vname, worlds=args.worlds, budget=args.budget, depth=args.depth)
+            scfg.eval_batch = args.eval_batch
+            scfg.max_rollouts = args.max_rollouts
+            if args.belief:
+                scfg.use_belief = True
+            res = run_paired_match(
+                runner, scfg, opp_player, args.tables, teams, shares, device,
+                games=32, seed=args.seed, threads=threads, max_turns=3,
+                opp_temp=args.opp_temp, log_every=0, log_secs=0.0,
+                belief_model=belief_model, leaf_runner=leaf_runner,
+            )
+            ms_d = res["ms_per_dec"]
+            ev_d = res["eval_rows"] / max(res["decisions"], 1)
+            ev_ks = res["eval_rows"] / max(res["seconds"], 1e-6) / 1e3
+            status = "PASS" if ms_d <= 70.0 else "OVER 70ms!"
+            print(f"{vname:24s} | {ms_d:7.2f}ms | {ev_d:10.0f} | {ev_ks:9.1f}k | {status}", flush=True)
+        return
 
     plain_t0_score = None
     if not args.no_plain:

@@ -595,95 +595,75 @@ def make_variant_config(
             use_belief=True, own_types=1,
         )
 
-    # --- Round 6 (nano_v11): <=65ms/dec GPU-Parallel Search Suite for OakNano-1M vs v11 ---
-    if name == "nano_r5_bayes_b2048":
+    # --- Round 6 (nano_v11): 10,000+ Leaves/Dec & <=65ms/dec GPU-Parallel Suite for OakNano-1M vs v11 ---
+    if name == "nano_d3_expectimax_10k":
         return OakSearchConfig(
-            variant="nano_r5_bayes_b2048",
-            worlds=_w(32), budget=_b(2048), rounds=2, depth=_d(4),
-            support_thresh=0.010, support_max_k=6, tactical_seed=True,
-            sh_stages=2, sh_keep_k2=2,
+            variant="nano_d3_expectimax_10k",
+            worlds=_w(16), budget=_b(10240), rounds=1, depth=_d(3),
+            support_thresh=0.015, support_max_k=4, tactical_seed=True,
+            foe_support_thresh=0.025, foe_support_max_k=3,
+            crn_rolls=1, d2_k=3, d2_beta=0.04, d2_net_blend=0.10,
             own_prior_temp=1.3, bayes_world_weight=True, bayes_v2=True,
             alpha=0.002, beta=0.02, solve_1v1_budget=4000,
             clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
             use_belief=True, own_types=1,
         )
-    if name == "nano_r5_epistemic_b2048":
+    if name == "nano_d3_epistemic_10k":
         return OakSearchConfig(
-            variant="nano_r5_epistemic_b2048",
-            worlds=_w(32), budget=_b(2048), rounds=2, depth=_d(4),
-            support_thresh=0.010, support_max_k=6, tactical_seed=True,
-            sh_stages=2, sh_keep_k2=2,
-            own_prior_temp=1.4, bayes_world_weight=True, bayes_v2=True,
-            info_hide_lam=0.012, info_hide_phase=True,
-            do_probe=True, do_probe_v2=True,
-            quiesce_max=2, quiesce_v2=True,
+            variant="nano_d3_epistemic_10k",
+            worlds=_w(16), budget=_b(10240), rounds=1, depth=_d(3),
+            support_thresh=0.015, support_max_k=4, tactical_seed=True,
+            foe_support_thresh=0.025, foe_support_max_k=3,
+            crn_rolls=1, d2_k=3, d2_beta=0.04, d2_net_blend=0.10,
             epistemic_lcb_c=0.15,
-            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
-            clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
-            use_belief=True, own_types=1,
-        )
-    if name == "nano_r5_bayes_b4096":
-        return OakSearchConfig(
-            variant="nano_r5_bayes_b4096",
-            worlds=_w(32), budget=_b(4096), rounds=3, depth=_d(4),
-            support_thresh=0.010, support_max_k=6, tactical_seed=True,
-            sh_stages=3, sh_keep_k2=2,
             own_prior_temp=1.3, bayes_world_weight=True, bayes_v2=True,
             alpha=0.002, beta=0.02, solve_1v1_budget=4000,
             clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
             use_belief=True, own_types=1,
         )
-    if name == "nano_gumbel_sh_b2048":
+    if name == "nano_d2_expectimax_16k":
         return OakSearchConfig(
-            variant="nano_gumbel_sh_b2048",
-            worlds=_w(32), budget=_b(2048), rounds=3, depth=_d(4),
-            support_thresh=0.010, support_max_k=6, tactical_seed=True,
-            gumbel_rounds=3, gumbel_foe_eta=1.5,
-            own_prior_temp=1.3, bayes_world_weight=True, bayes_v2=True,
-            quiesce_max=1, quiesce_v2=True,
-            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
-            clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
-            use_belief=True, own_types=1,
-        )
-    if name == "nano_d2_expectimax":
-        return OakSearchConfig(
-            variant="nano_d2_expectimax",
-            worlds=_w(16), budget=_b(4096), rounds=1, depth=_d(2),
+            variant="nano_d2_expectimax_16k",
+            worlds=_w(16), budget=_b(16384), rounds=1, depth=_d(2),
             support_thresh=0.010, support_max_k=6, tactical_seed=True,
             foe_support_thresh=0.020, foe_support_max_k=5,
-            crn_rolls=1, d2_k=3, d2_beta=0.35, d2_net_blend=0.20,
+            crn_rolls=2, d2_k=4, d2_beta=0.04, d2_net_blend=0.15,
             quiesce_max=1, quiesce_v2=True, epistemic_lcb_c=0.15,
             own_prior_temp=1.3, bayes_world_weight=True, bayes_v2=True,
-            alpha=0.002, beta=0.02, foe_alpha=0.0, foe_beta=0.35,
-            eta=1.0, mmd_iters=150, mmd_tol=1e-4, solve_1v1_budget=4000,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
             clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
             use_belief=True, own_types=1,
         )
-    if name == "nano_d1_parallel_b2048":
+    if name == "nano_d1_sub_d3_10k":
         return OakSearchConfig(
-            variant="nano_d1_parallel_b2048",
-            worlds=_w(16), budget=_b(2048), rounds=1, depth=_d(4),
+            variant="nano_d1_sub_d3_10k",
+            worlds=_w(16), budget=_b(10240), rounds=1, depth=_d(3),
             support_thresh=0.010, support_max_k=6, tactical_seed=True,
             foe_support_thresh=0.020, foe_support_max_k=5, d1_keep_k2=4,
             own_prior_temp=1.3, bayes_world_weight=True, bayes_v2=True,
-            epistemic_lcb_c=0.15,
-            alpha=0.002, beta=0.02, foe_alpha=0.0, foe_beta=0.35,
-            eta=1.0, mmd_iters=150, mmd_tol=1e-4, solve_1v1_budget=4000,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
             clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
             use_belief=True, own_types=1,
         )
-    if name == "nano_batched_puct_b2048":
+    if name == "nano_ataraxos_d2_10k":
         return OakSearchConfig(
-            variant="nano_batched_puct_b2048",
-            worlds=_w(16), budget=_b(2048), rounds=16, depth=_d(6),
-            puct_c=1.35, puct_opp_c=1.10, puct_wave=128,
-            puct_antidet_prior_mix=0.40, puct_root_mode="spreek",
-            puct_use_bayes_w=True, epistemic_lcb_c=0.15,
+            variant="nano_ataraxos_d2_10k",
+            worlds=_w(32), budget=_b(10240), rounds=2, depth=_d(2),
             support_thresh=0.010, support_max_k=6, tactical_seed=True,
-            own_prior_temp=1.3, opp_prior_temp=1.25, opp_uniform_mix=0.03,
-            bayes_world_weight=True, bayes_v2=True,
-            alpha=0.002, beta=0.02, foe_alpha=0.0, foe_beta=0.35,
-            eta=1.0, mmd_iters=150, mmd_tol=1e-4, solve_1v1_budget=4000,
+            sh_stages=2, sh_keep_k2=2,
+            own_prior_temp=1.3, bayes_world_weight=True, bayes_v2=True,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
+            use_belief=True, own_types=1,
+        )
+    if name == "nano_ataraxos_d3_10k":
+        return OakSearchConfig(
+            variant="nano_ataraxos_d3_10k",
+            worlds=_w(32), budget=_b(10240), rounds=2, depth=_d(3),
+            support_thresh=0.010, support_max_k=6, tactical_seed=True,
+            sh_stages=2, sh_keep_k2=2,
+            own_prior_temp=1.3, bayes_world_weight=True, bayes_v2=True,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
             clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
             use_belief=True, own_types=1,
         )
@@ -749,13 +729,12 @@ ROUND5_VARIANTS: tuple[str, ...] = (
 )
 
 NANO_V11_VARIANTS: tuple[str, ...] = (
-    "nano_r5_bayes_b2048",
-    "nano_r5_epistemic_b2048",
-    "nano_gumbel_sh_b2048",
-    "nano_d2_expectimax",
-    "nano_d1_parallel_b2048",
-    "nano_batched_puct_b2048",
-    "nano_r5_bayes_b4096",
+    "nano_d3_expectimax_10k",
+    "nano_d3_epistemic_10k",
+    "nano_d2_expectimax_16k",
+    "nano_d1_sub_d3_10k",
+    "nano_ataraxos_d2_10k",
+    "nano_ataraxos_d3_10k",
 )
 
 ALL_VARIANTS: tuple[str, ...] = (
@@ -1214,12 +1193,36 @@ def _solve_d2_reg_nash(
     return np.einsum("ni,nij,nj->n", xf, M, yf)
 
 
+def _solve_expectimax(
+    M: np.ndarray,
+    p1: np.ndarray,
+    p2: np.ndarray,
+    leg1: np.ndarray,
+    leg2: np.ndarray,
+    *,
+    beta: float = 0.04,
+) -> np.ndarray:
+    """Fast vectorized non-paranoid Prior-Weighted Ataraxos/Expectimax backup for `N` simultaneous `k1 x k2` nodes.
+
+    Opponent plays its neural prior `p2` (NO paranoid minimax exploitation of critic noise!); searcher plays
+    prior-regularized softmax `x* = softmax(log p1 + Q1 / beta)` where `Q1(i) = sum_j p2(j) M(i, j)`.
+    """
+    if M.shape[0] == 0:
+        return np.zeros((0,), dtype=np.float64)
+    p2_n = np.where(leg2, p2, 0.0)
+    p2_n = p2_n / np.maximum(p2_n.sum(axis=-1, keepdims=True), 1e-30)
+    q1 = np.einsum("nij,nj->ni", M, p2_n)
+    m1 = _norm_logp_np(np.log(np.maximum(p1, 1e-30)), leg1)
+    x = _softmax_np(m1 + q1 / max(float(beta), 1e-4), leg1)
+    return np.einsum("ni,ni->n", x, q1)
+
+
 # --------------------------------------------------------------------------- #
 # Batched Model Wrapper (OakRby5Model / LoxiasModel compiled fast paths)
 # --------------------------------------------------------------------------- #
 
 class StatelessNetRunner:
-    """Compiled, static-bucketed GPU evaluator for OakRby5Model / OakNanoModel / LoxiasModel."""
+    """Compiled, dynamic-batch GPU evaluator for OakRby5Model / OakNanoModel / LoxiasModel."""
 
     def __init__(self, model: torch.nn.Module, device: torch.device, *, batch_size: int = 4096, compile_mode: str = "auto", seed: int = 12345):
         self.model = model.eval()
@@ -1227,9 +1230,17 @@ class StatelessNetRunner:
         self.amp = device.type == "cuda"
         self.batch_size = int(batch_size)
         self.arch = getattr(model.cfg, "arch", "")
+        self.compact_268 = self.arch in ("oak_nano", "oak_perceiver")
         self.eval_calls = 0
         self.eval_rows = 0
         self._gpu_gen = torch.Generator(device=device).manual_seed(int(seed))
+
+        # Use fused Flash/CuDNN SDPA on CUDA for tiny 1M models (zero 85MB attention-matrix HBM writes!)
+        if self.compact_268 and device.type == "cuda":
+            for blk in getattr(model, "blocks", ()):
+                blk.manual_attn = False
+            for blk in getattr(model, "enc_blocks", ()):
+                blk.manual_attn = False
 
         is_oak = self.arch in ("oak_rby5", "oak_nano", "oak_perceiver")
         amp = self.amp
@@ -1265,15 +1276,22 @@ class StatelessNetRunner:
         """Pre-compile the 3 dynamic-batch graphs once at startup so zero recompiles occur during search."""
         if not self.use_compile:
             return
+        f_dim = 268 if self.compact_268 else 592
+        f_dt = torch.float16 if self.compact_268 else torch.float32
         for bs in (64, 128):
             i_d = torch.zeros((bs, 78), dtype=torch.int16, device=self.device)
-            f_d = torch.zeros((bs, 592), dtype=torch.float32, device=self.device)
+            f_d = torch.zeros((bs, f_dim), dtype=f_dt, device=self.device)
             l_d = torch.ones((bs, 9), dtype=torch.uint8, device=self.device)
             _ = self._pol_fn(i_d, f_d, l_d)
             _ = self._val_fn(i_d, f_d, l_d)
             _ = self._pol_val_fn(i_d, f_d, l_d)
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
+
+    def _to_compact_if_needed(self, f_d: torch.Tensor) -> torch.Tensor:
+        if self.compact_268 and f_d.shape[-1] == 592:
+            return torch.cat([f_d[:, :175], f_d[:, 463:556]], dim=-1).to(torch.float16)
+        return f_d
 
     def _prep_chunk(
         self,
@@ -1282,17 +1300,17 @@ class StatelessNetRunner:
         legal: torch.Tensor,
         sl_rows: torch.Tensor | slice,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-        # Fast GPU-gather path for pinned contiguous CPU buffers (avoids 400+ MB/dec unpinned CPU fancy-indexing!)
+        # Fast GPU-gather path for pinned contiguous CPU buffers (avoids unpinned CPU fancy-indexing!)
         if isinstance(sl_rows, torch.Tensor) and self.device.type == "cuda" and floats.is_pinned():
             n = int(sl_rows.numel())
             r_min = int(sl_rows.min().item())
             r_max = int(sl_rows.max().item())
             span = r_max - r_min + 1
             if span <= max(2 * n + 64, 4096):
-                # Contiguous pinned DMA transfer (~12 GB/s) + GPU index gather (~900 GB/s)!
                 rel_d = (sl_rows - r_min).to(self.device, non_blocking=True)
                 i_d = ids[r_min : r_max + 1].to(self.device, non_blocking=True).index_select(0, rel_d)
                 f_d = floats[r_min : r_max + 1].to(self.device, non_blocking=True).index_select(0, rel_d)
+                f_d = self._to_compact_if_needed(f_d)
                 l_d = legal[r_min : r_max + 1].to(self.device, non_blocking=True).index_select(0, rel_d)
                 no_leg = l_d.sum(dim=-1) == 0
                 l_d[:, 0] = torch.where(no_leg, torch.ones_like(l_d[:, 0]), l_d[:, 0])
@@ -1303,9 +1321,8 @@ class StatelessNetRunner:
         l_c = legal[sl_rows]
         n = int(i_c.shape[0])
         i_d = i_c.to(self.device, non_blocking=True)
-        f_d = f_c.to(self.device, non_blocking=True)
+        f_d = self._to_compact_if_needed(f_c.to(self.device, non_blocking=True))
         l_d = l_c.to(self.device, non_blocking=True)
-        # Fix any all-zero legal masks directly on GPU (zero CPU sync!)
         no_leg = l_d.sum(dim=-1) == 0
         if l_d.ndim == 2:
             l_d = l_d.clone()
@@ -2103,8 +2120,10 @@ class BatchedOakSearcher:
         and wave-chunks large batches (`G * budget > max_rollouts`) so 100x-200x budgets run in < 1.5 GB RAM.
         """
         cfg = self.cfg
-        if self.runner.arch in ("oak_nano", "oak_perceiver") and hasattr(env, "set_skip_tree_damage"):
-            env.set_skip_tree_damage(True)
+        if self.runner.compact_268:
+            if not (hasattr(env, "set_tree_compact_f16") and env.set_tree_compact_f16(True)):
+                if hasattr(env, "set_skip_tree_damage"):
+                    env.set_skip_tree_damage(True)
 
         rows_np = rows.cpu().numpy().astype(np.int64)
         N_all = len(rows_np)
@@ -2127,12 +2146,12 @@ class BatchedOakSearcher:
             return torch.from_numpy(out_act), {"searched": 0, "solved_1v1": 0}
 
         # Wave-chunk concurrent games so peak tree nodes stay <= cfg.max_rollouts (~65k)
-        if cfg.variant == "nano_d2_expectimax":
+        if cfg.variant in ("nano_d3_expectimax_10k", "nano_d3_epistemic_10k"):
+            per_g_est = max(1, int(cfg.worlds) * min(12, int(cfg.support_max_k) * int(cfg.foe_support_max_k)) * (int(cfg.d2_k) ** 2) * 6)
+        elif cfg.variant == "nano_d2_expectimax_16k":
             per_g_est = max(1, int(cfg.worlds) * min(18, int(cfg.support_max_k) * int(cfg.foe_support_max_k)) * max(1, int(cfg.crn_rolls)) * (int(cfg.d2_k) ** 2))
-        elif cfg.variant in ("puct_antidet", "puct_nash_pool", "nano_batched_puct_b2048"):
+        elif cfg.variant in ("puct_antidet", "puct_nash_pool"):
             per_g_est = max(1, int(cfg.puct_wave))
-        elif cfg.variant == "nano_gumbel_sh_b2048":
-            per_g_est = max(1, int(cfg.budget) // max(1, int(cfg.gumbel_rounds)))
         elif cfg.sh_stages >= 2:
             per_g_est = max(1, int(cfg.budget) // int(cfg.sh_stages), int(cfg.stage2_budget))
         else:
@@ -2199,22 +2218,24 @@ class BatchedOakSearcher:
         if cfg.variant == "support_cfr1p":
             est_M = G * B * 81 * max(1, int(cfg.crn_rolls))
             self._ensure_tree(env, N_roots + min(est_M, self.MAX_ROLLOUT_CHUNK) + 256)
-        elif cfg.variant == "nano_d2_expectimax":
+        elif cfg.variant in ("nano_d3_expectimax_10k", "nano_d3_epistemic_10k"):
+            est_d1 = G * B * min(81, int(cfg.support_max_k) * int(cfg.foe_support_max_k))
+            est_d2 = est_d1 * (int(cfg.d2_k) ** 2)
+            est_d3 = min(est_d2 * 6, self.MAX_ROLLOUT_CHUNK)
+            self._ensure_tree(env, N_roots + est_d1 + est_d2 + est_d3 + 256)
+        elif cfg.variant == "nano_d2_expectimax_16k":
             est_d1 = G * B * min(81, int(cfg.support_max_k) * int(cfg.foe_support_max_k)) * max(1, int(cfg.crn_rolls))
             est_d2 = min(est_d1 * (int(cfg.d2_k) ** 2), self.MAX_ROLLOUT_CHUNK)
             self._ensure_tree(env, N_roots + est_d1 + est_d2 + 256)
-        elif cfg.variant == "nano_d1_parallel_b2048":
+        elif cfg.variant == "nano_d1_sub_d3_10k":
             est_d1 = G * B * min(81, int(cfg.support_max_k) * int(cfg.foe_support_max_k))
             est_r = min(G * max(12, int(cfg.budget)), self.MAX_ROLLOUT_CHUNK)
             self._ensure_tree(env, N_roots + est_d1 + est_r + 256)
-        elif cfg.variant in ("puct_antidet", "puct_nash_pool", "nano_batched_puct_b2048"):
+        elif cfg.variant in ("puct_antidet", "puct_nash_pool"):
             est_M = G * max(1, int(cfg.puct_wave))
             self._ensure_tree(env, N_roots + min(est_M, self.MAX_ROLLOUT_CHUNK) + 256)
         elif cfg.selective_top_k > 0:
             est_M = max(G * B * 81 * max(1, int(cfg.crn_rolls)), G * max(12, int(cfg.budget)))
-            self._ensure_tree(env, N_roots + min(est_M, self.MAX_ROLLOUT_CHUNK) + 256)
-        elif cfg.variant == "nano_gumbel_sh_b2048":
-            est_M = G * (max(12, int(cfg.budget) // max(1, int(cfg.gumbel_rounds))) + 16)
             self._ensure_tree(env, N_roots + min(est_M, self.MAX_ROLLOUT_CHUNK) + 256)
         elif cfg.variant in ("vanilla_ataraxos", "vanilla_ataraxos_belief") or cfg.sh_stages >= 2:
             est_M = G * (max(12, int(cfg.budget), int(cfg.stage2_budget)) + 9)
@@ -2381,25 +2402,25 @@ class BatchedOakSearcher:
         # 4. Dispatch to variant solver
         if cfg.variant in ("vanilla_ataraxos", "vanilla_ataraxos_belief"):
             p_final = self._run_vanilla(env, root_ids_gw, sides_r, leg1_0, pi1_0, leg2, pi2, base_slot=N_roots)
-        elif cfg.variant == "nano_d2_expectimax":
+        elif cfg.variant in ("nano_d3_expectimax_10k", "nano_d3_epistemic_10k"):
+            own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy()
+            p_final = self._run_d3_parallel_expectimax(
+                env, root_ids_gw, sides_r, leg1_0, pi1_0, leg2, pi2, own_mv_ids,
+                world_weights=w2_r, base_slot=N_roots,
+            )
+        elif cfg.variant == "nano_d2_expectimax_16k":
             own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy()
             p_final = self._run_d2_parallel_tree(
                 env, root_ids_gw, sides_r, leg1_0, pi1_0, leg2, pi2, own_mv_ids,
                 world_weights=w2_r, base_slot=N_roots,
             )
-        elif cfg.variant == "nano_d1_parallel_b2048":
+        elif cfg.variant == "nano_d1_sub_d3_10k":
             own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy()
             p_final = self._run_d1_parallel_rollout(
                 env, root_ids_gw, sides_r, leg1_0, pi1_0, leg2, pi2, own_mv_ids,
                 world_weights=w2_r, base_slot=N_roots,
             )
-        elif cfg.variant == "nano_gumbel_sh_b2048":
-            own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy()
-            p_final = self._run_gumbel_sh(
-                env, root_ids_gw, sides_r, leg1_0, pi1_0, leg2, pi2, own_mv_ids,
-                world_weights=w2_r, base_slot=N_roots,
-            )
-        elif cfg.variant in ("puct_antidet", "puct_nash_pool", "nano_batched_puct_b2048"):
+        elif cfg.variant in ("puct_antidet", "puct_nash_pool"):
             own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy()
             p_final = self._run_puct(
                 env, root_ids_gw, sides_r, leg1_0, pi1_0, leg2, pi2, own_mv_ids,
@@ -3803,35 +3824,254 @@ class BatchedOakSearcher:
 
             M2_mat = np.zeros((N_al, K_d2, K_d2), dtype=np.float64)
             M2_mat[u_idx, k1_idx, k2_idx] = d2_vals
-            v_eq = _solve_d2_reg_nash(M2_mat, sub_p1, sub_p2, sub_leg1, sub_leg2, beta=cfg.d2_beta, iters=25)
+            # Non-paranoid prior-weighted Expectimax backup (avoids minimax critic-noise exploitation!)
+            v_eq = _solve_expectimax(M2_mat, sub_p1, sub_p2, sub_leg1, sub_leg2, beta=cfg.d2_beta)
             nb = float(cfg.d2_net_blend)
             d1_vals[alive_idx] = (1.0 - nb) * v_eq + nb * v_d1_net
 
-        # Aggregate Depth-1 backed values into root payoff tensor Q [G_r, 1, W, 9, 9]
-        tot = np.zeros((G_r, 1, W, 9, 9), dtype=np.float64)
-        cnt = np.zeros((G_r, 1, W, 9, 9), dtype=np.float64)
-        np.add.at(tot, (d1_g_a, 0, d1_w_a, d1_i_a, d1_j_a), d1_vals)
-        np.add.at(cnt, (d1_g_a, 0, d1_w_a, d1_i_a, d1_j_a), 1.0)
-        leg_cell = supp1[:, None, None, :, None] & supp2[:, None, :, None, :]
-        Q = cell_means(tot, cnt, leg_cell, shrink=0.0)
-
-        foe_alpha = cfg.alpha if cfg.foe_alpha < 0.0 else cfg.foe_alpha
-        foe_beta = cfg.beta if cfg.foe_beta < 0.0 else cfg.foe_beta
+        # Aggregate Depth-1 backed values into root payoff tensor Q [G_r, W, 9, 9] & non-paranoid Expectimax root
+        tot = np.zeros((G_r, W, 9, 9), dtype=np.float64)
+        cnt = np.zeros((G_r, W, 9, 9), dtype=np.float64)
+        np.add.at(tot, (d1_g_a, d1_w_a, d1_i_a, d1_j_a), d1_vals)
+        np.add.at(cnt, (d1_g_a, d1_w_a, d1_i_a, d1_j_a), 1.0)
+        Q_gw = np.where(cnt > 0, tot / np.maximum(cnt, 1.0), 0.0)
+        p2_s = np.where(supp2, pi2, 0.0)
+        p2_s = p2_s / np.maximum(p2_s.sum(axis=-1, keepdims=True), 1e-30)
+        q_gw = np.einsum("gwij,gwj->gwi", Q_gw, p2_s)  # [G_r, W, 9]
+        if world_weights is not None:
+            ww = world_weights / np.maximum(world_weights.sum(axis=-1, keepdims=True), 1e-30)
+            q_root = np.einsum("gw,gwi->gi", ww, q_gw)
+        else:
+            q_root = q_gw.mean(axis=1)
         m1, lam1 = combined_magnet_logp(
-            pi1[:, None, :], supp1[:, None, :], alpha=cfg.alpha, beta=cfg.beta,
+            pi1, supp1, alpha=cfg.alpha, beta=cfg.beta,
             magnet_kind=cfg.magnet_kind, prior_temp=cfg.own_prior_temp,
         )
-        m2, lam2 = combined_magnet_logp(
-            pi2, supp2, alpha=foe_alpha, beta=foe_beta, magnet_kind=cfg.magnet_kind,
-            prior_temp=cfg.opp_prior_temp, uniform_mix=cfg.opp_uniform_mix,
+        return _softmax_np(m1 + q_root / lam1, supp1)
+
+    # --- Round-6 Engine A2: 10,000+-Leaf Depth-3 GPU-Parallel Expectimax Tree (1.37 NN evals/leaf!) ---
+    def _run_d3_parallel_expectimax(
+        self,
+        env,
+        root_ids_gw: np.ndarray,
+        sides_r: np.ndarray,
+        leg1: np.ndarray,
+        pi1: np.ndarray,
+        leg2: np.ndarray,
+        pi2: np.ndarray,
+        own_mv_ids: np.ndarray | None,
+        *,
+        world_weights: np.ndarray | None = None,
+        base_slot: int,
+    ) -> np.ndarray:
+        """100%-vectorized 3-ply GPU-parallel Expectimax tree (~10,000-14,000 leaves in ~14k NN evals!).
+
+        - Depth 1: `W=16` belief worlds x top-4 own x top-3 opp (~192 nodes/game) -> 1 Zig step + 1 GPU pol/val
+        - Depth 2: top-3 own x top-3 opp per alive D1 node (~1,728 nodes/game) -> 1 Zig step + 1 GPU pol/val
+        - Depth 3: top-3 own x top-2 opp per alive D2 node (~10,368 leaves/game!) -> 1 Zig step + 1 GPU value
+        - Backup : Pure non-paranoid prior-weighted Ataraxos/Expectimax (D3 -> D2 -> D1 -> Root) in <2 ms!
+        """
+        cfg = self.cfg
+        G_r, W = root_ids_gw.shape
+        supp1 = self._build_own_support(leg1, pi1, own_mv_ids)
+        supp2 = np.zeros_like(leg2)
+        for g in range(G_r):
+            for w in range(W):
+                order = np.argsort(np.where(leg2[g, w], pi2[g, w], -1.0))[::-1]
+                kept = []
+                for idx in order:
+                    if not leg2[g, w, idx]:
+                        continue
+                    if len(kept) < 2 or (len(kept) < cfg.foe_support_max_k and pi2[g, w, idx] >= cfg.foe_support_thresh):
+                        kept.append(int(idx))
+                if not kept:
+                    kept = [int(np.argmax(leg2[g, w]))]
+                supp2[g, w, kept] = True
+
+        # --- Depth 1 expansion ---
+        d1_par, d1_side, d1_ame, d1_aopp, d1_g, d1_w, d1_i, d1_j, d1_seed = [], [], [], [], [], [], [], [], []
+        for g in range(G_r):
+            my_acts = np.flatnonzero(supp1[g])
+            sd = int(sides_r[g])
+            for w in range(W):
+                foe_acts = np.flatnonzero(supp2[g, w])
+                rid = int(root_ids_gw[g, w])
+                seeds_j = _nonzero_seeds((len(foe_acts),), self.rng).numpy()
+                for ji, j_act in enumerate(foe_acts):
+                    sj = int(seeds_j[ji])
+                    for i_act in my_acts:
+                        d1_par.append(rid)
+                        d1_side.append(sd)
+                        d1_ame.append(int(i_act))
+                        d1_aopp.append(int(j_act))
+                        d1_g.append(g)
+                        d1_w.append(w)
+                        d1_i.append(int(i_act))
+                        d1_j.append(int(j_act))
+                        d1_seed.append(sj)
+
+        M1 = len(d1_par)
+        if M1 == 0:
+            return pi1
+        d1_g_a = np.asarray(d1_g, dtype=np.int64)
+        d1_w_a = np.asarray(d1_w, dtype=np.int64)
+        d1_i_a = np.asarray(d1_i, dtype=np.int64)
+        d1_j_a = np.asarray(d1_j, dtype=np.int64)
+        d1_side_a = np.asarray(d1_side, dtype=np.int64)
+        d1_ame_a = np.asarray(d1_ame, dtype=np.uint8)
+        d1_aopp_a = np.asarray(d1_aopp, dtype=np.uint8)
+        d1_slots = np.arange(base_slot, base_slot + M1, dtype=np.int32)
+
+        obs_d1 = env.tree_step(
+            torch.from_numpy(np.asarray(d1_par, dtype=np.int32)),
+            torch.from_numpy(d1_slots),
+            torch.from_numpy(np.where(d1_side_a == 0, d1_ame_a, d1_aopp_a).astype(np.uint8)),
+            torch.from_numpy(np.where(d1_side_a == 0, d1_aopp_a, d1_ame_a).astype(np.uint8)),
+            torch.from_numpy(np.asarray(d1_seed, dtype=np.int64)),
         )
-        w1 = np.ones((1,), dtype=np.float64)
-        w2 = world_weights if world_weights is not None else np.full((W,), 1.0 / float(W), dtype=np.float64)
-        l1_sol, _, _, _, _ = exmmd_solve(
-            Q, w1, w2, m1, m2, lam1, lam2, supp1[:, None, :], supp2,
-            eta=cfg.eta, iters=cfg.mmd_iters, tol=cfg.mmd_tol, extra=True,
+
+        def _extract_topk(obs_x, al_idx, sides_al, k1_max: int, k2_max: int, *, dual_val: bool = False):
+            N_a = len(al_idx)
+            my_r = 2 * al_idx + sides_al
+            op_r = 2 * al_idx + (1 - sides_al)
+            lg1_t, v1_t = self.runner.policy_and_value(obs_x["ids"], obs_x["floats"], obs_x["legal"], rows=my_r)
+            lg1 = lg1_t.numpy()
+            v1 = v1_t.numpy().astype(np.float64)
+            if dual_val and cfg.epistemic_lcb_c > 0.0:
+                lg2_t, v2_t = self.runner.policy_and_value(obs_x["ids"], obs_x["floats"], obs_x["legal"], rows=op_r)
+                lg2 = lg2_t.numpy()
+                v2 = v2_t.numpy().astype(np.float64)
+                v_net = 0.5 * (v1 - v2) - float(cfg.epistemic_lcb_c) * np.abs(v1 + v2)
+            else:
+                lg2 = self.runner.policy(obs_x["ids"], obs_x["floats"], obs_x["legal"], rows=op_r).numpy()
+                v_net = v1
+
+            v1_b = obs_x["valid"][my_r].numpy().astype(bool)
+            f1_b = obs_x["forced"][my_r].numpy().astype(bool)
+            l1_b = obs_x["legal"][my_r].numpy().astype(bool)
+            nm1 = (~v1_b) | (l1_b.sum(axis=-1) == 0)
+            if np.any(nm1):
+                l1_b[nm1] = False
+                l1_b[nm1, 0] = True
+            p1_a = _softmax_np(lg1, l1_b)
+
+            v2_b = obs_x["valid"][op_r].numpy().astype(bool)
+            f2_b = obs_x["forced"][op_r].numpy().astype(bool)
+            l2_b = obs_x["legal"][op_r].numpy().astype(bool)
+            nm2 = (~v2_b) | (l2_b.sum(axis=-1) == 0)
+            if np.any(nm2):
+                l2_b[nm2] = False
+                l2_b[nm2, 0] = True
+            p2_a = _softmax_np(lg2, l2_b)
+
+            ord1 = np.argsort(np.where(l1_b, p1_a, -1.0), axis=-1)[:, ::-1][:, :k1_max]
+            ord2 = np.argsort(np.where(l2_b, p2_a, -1.0), axis=-1)[:, ::-1][:, :k2_max]
+            ar = np.arange(N_a)[:, None]
+            sl1 = l1_b[ar, ord1]
+            sl2 = l2_b[ar, ord2]
+            o1 = f1_b | (~v1_b)
+            o2 = f2_b | (~v2_b)
+            if np.any(o1):
+                sl1[o1, 1:] = False
+            if np.any(o2):
+                sl2[o2, 1:] = False
+            sp1 = np.where(sl1, p1_a[ar, ord1], 0.0)
+            sp1 = sp1 / np.maximum(sp1.sum(axis=-1, keepdims=True), 1e-30)
+            sp2 = np.where(sl2, p2_a[ar, ord2], 0.0)
+            sp2 = sp2 / np.maximum(sp2.sum(axis=-1, keepdims=True), 1e-30)
+            return ord1, ord2, sl1, sl2, sp1, sp2, v_net
+
+        d1_vals = np.zeros(M1, dtype=np.float64)
+        end1 = obs_d1["ended"].numpy().astype(bool)
+        if np.any(end1):
+            o1 = obs_d1["outcome"].numpy().astype(np.float64)
+            o1 = np.where(np.abs(o1) <= 1.0, o1, 0.0)
+            d1_vals[end1] = np.where(d1_side_a[end1] == 0, o1[end1], -o1[end1])
+
+        al1 = np.flatnonzero(~end1)
+        N1 = len(al1)
+        if N1 > 0:
+            K2 = max(1, min(9, int(cfg.d2_k)))
+            ord1_d1, ord2_d1, sl1_d1, sl2_d1, sp1_d1, sp2_d1, v1_net = _extract_topk(obs_d1, al1, d1_side_a[al1], K2, K2)
+
+            # --- Depth 2 expansion ---
+            pm2 = sl1_d1[:, :, None] & sl2_d1[:, None, :]
+            u1, k1_2, k2_2 = np.nonzero(pm2)
+            M2 = len(u1)
+            d2_slots = np.arange(base_slot + M1, base_slot + M1 + M2, dtype=np.int32)
+            d2_side_a = d1_side_a[al1[u1]]
+            d2_ame_a = ord1_d1[u1, k1_2].astype(np.uint8)
+            d2_aopp_a = ord2_d1[u1, k2_2].astype(np.uint8)
+            seeds_d2 = _nonzero_seeds((N1, K2), self.rng).numpy()[u1, k2_2]
+
+            obs_d2 = env.tree_step(
+                torch.from_numpy(d1_slots[al1[u1]]),
+                torch.from_numpy(d2_slots),
+                torch.from_numpy(np.where(d2_side_a == 0, d2_ame_a, d2_aopp_a).astype(np.uint8)),
+                torch.from_numpy(np.where(d2_side_a == 0, d2_aopp_a, d2_ame_a).astype(np.uint8)),
+                torch.from_numpy(seeds_d2.astype(np.int64)),
+            )
+
+            d2_vals = np.zeros(M2, dtype=np.float64)
+            end2 = obs_d2["ended"].numpy().astype(bool)
+            if np.any(end2):
+                o2 = obs_d2["outcome"].numpy().astype(np.float64)
+                o2 = np.where(np.abs(o2) <= 1.0, o2, 0.0)
+                d2_vals[end2] = np.where(d2_side_a[end2] == 0, o2[end2], -o2[end2])
+
+            al2 = np.flatnonzero(~end2)
+            N2 = len(al2)
+            if N2 > 0:
+                K3_me, K3_opp = min(3, K2), min(2, K2)
+                ord1_d2, ord2_d2, sl1_d2, sl2_d2, sp1_d2, sp2_d2, v2_net = _extract_topk(obs_d2, al2, d2_side_a[al2], K3_me, K3_opp)
+
+                # --- Depth 3 leaf expansion (~10k-14k leaves/game -> 1 batched GPU value call!) ---
+                pm3 = sl1_d2[:, :, None] & sl2_d2[:, None, :]
+                u2, k1_3, k2_3 = np.nonzero(pm3)
+                d3_par = d2_slots[al2[u2]]
+                d3_sides = d2_side_a[al2[u2]]
+                d3_ame = ord1_d2[u2, k1_3].astype(np.uint8)
+                d3_aopp = ord2_d2[u2, k2_3].astype(np.uint8)
+                seeds_d3 = _nonzero_seeds((N2, K3_opp, 1), self.rng).numpy()[u2, k2_3]
+
+                d3_leaf_vals = self._rollout_from_cells(
+                    env, d3_par, d3_sides, d3_ame, d3_aopp,
+                    depth=1, base_slot=base_slot + M1 + M2,
+                    step_seeds=seeds_d3,
+                    epistemic_lcb_c=cfg.epistemic_lcb_c,
+                )
+
+                M3_mat = np.zeros((N2, K3_me, K3_opp), dtype=np.float64)
+                M3_mat[u2, k1_3, k2_3] = d3_leaf_vals
+                v2_backed = _solve_expectimax(M3_mat, sp1_d2, sp2_d2, sl1_d2, sl2_d2, beta=cfg.d2_beta)
+                nb = float(cfg.d2_net_blend)
+                d2_vals[al2] = (1.0 - nb) * v2_backed + nb * v2_net
+
+            M2_mat = np.zeros((N1, K2, K2), dtype=np.float64)
+            M2_mat[u1, k1_2, k2_2] = d2_vals
+            v1_backed = _solve_expectimax(M2_mat, sp1_d1, sp2_d1, sl1_d1, sl2_d1, beta=cfg.d2_beta)
+            nb = float(cfg.d2_net_blend)
+            d1_vals[al1] = (1.0 - nb) * v1_backed + nb * v1_net
+
+        # Root non-paranoid Expectimax over posterior-weighted worlds
+        tot = np.zeros((G_r, W, 9, 9), dtype=np.float64)
+        cnt = np.zeros((G_r, W, 9, 9), dtype=np.float64)
+        np.add.at(tot, (d1_g_a, d1_w_a, d1_i_a, d1_j_a), d1_vals)
+        np.add.at(cnt, (d1_g_a, d1_w_a, d1_i_a, d1_j_a), 1.0)
+        Q_gw = np.where(cnt > 0, tot / np.maximum(cnt, 1.0), 0.0)
+        p2_s = np.where(supp2, pi2, 0.0)
+        p2_s = p2_s / np.maximum(p2_s.sum(axis=-1, keepdims=True), 1e-30)
+        q_gw = np.einsum("gwij,gwj->gwi", Q_gw, p2_s)
+        if world_weights is not None:
+            ww = world_weights / np.maximum(world_weights.sum(axis=-1, keepdims=True), 1e-30)
+            q_root = np.einsum("gw,gwi->gi", ww, q_gw)
+        else:
+            q_root = q_gw.mean(axis=1)
+        m1, lam1 = combined_magnet_logp(
+            pi1, supp1, alpha=cfg.alpha, beta=cfg.beta,
+            magnet_kind=cfg.magnet_kind, prior_temp=cfg.own_prior_temp,
         )
-        return np.where(supp1, np.exp(l1_sol[:, 0, :]), 0.0)
+        return _softmax_np(m1 + q_root / lam1, supp1)
 
     # --- Round-6 Engine B: Depth-1 Exact Branching + Bandit-Pruned Parallel D=3 Subtree Rollouts ---
     def _run_d1_parallel_rollout(
@@ -4043,25 +4283,20 @@ class BatchedOakSearcher:
             np.add.at(tot, (rg_a, 0, rw_a, ri_a, rj_a), sub_vals)
             np.add.at(cnt, (rg_a, 0, rw_a, ri_a, rj_a), 1.0)
 
-        leg_cell = supp1[:, None, None, :, None] & supp2[:, None, :, None, :]
-        Q = cell_means(tot, cnt, leg_cell, shrink=0.0)
-        foe_alpha = cfg.alpha if cfg.foe_alpha < 0.0 else cfg.foe_alpha
-        foe_beta = cfg.beta if cfg.foe_beta < 0.0 else cfg.foe_beta
+        Q_gw = np.where(cnt[:, 0] > 0, tot[:, 0] / np.maximum(cnt[:, 0], 1.0), 0.0)
+        p2_s = np.where(supp2, pi2, 0.0)
+        p2_s = p2_s / np.maximum(p2_s.sum(axis=-1, keepdims=True), 1e-30)
+        q_gw = np.einsum("gwij,gwj->gwi", Q_gw, p2_s)
+        if world_weights is not None:
+            ww = world_weights / np.maximum(world_weights.sum(axis=-1, keepdims=True), 1e-30)
+            q_root = np.einsum("gw,gwi->gi", ww, q_gw)
+        else:
+            q_root = q_gw.mean(axis=1)
         m1, lam1 = combined_magnet_logp(
-            pi1[:, None, :], supp1[:, None, :], alpha=cfg.alpha, beta=cfg.beta,
+            pi1, supp1, alpha=cfg.alpha, beta=cfg.beta,
             magnet_kind=cfg.magnet_kind, prior_temp=cfg.own_prior_temp,
         )
-        m2, lam2 = combined_magnet_logp(
-            pi2, supp2, alpha=foe_alpha, beta=foe_beta, magnet_kind=cfg.magnet_kind,
-            prior_temp=cfg.opp_prior_temp, uniform_mix=cfg.opp_uniform_mix,
-        )
-        w1 = np.ones((1,), dtype=np.float64)
-        w2 = world_weights if world_weights is not None else np.full((W,), 1.0 / float(W), dtype=np.float64)
-        l1_sol, _, _, _, _ = exmmd_solve(
-            Q, w1, w2, m1, m2, lam1, lam2, supp1[:, None, :], supp2,
-            eta=cfg.eta, iters=cfg.mmd_iters, tol=cfg.mmd_tol, extra=True,
-        )
-        return np.where(supp1, np.exp(l1_sol[:, 0, :]), 0.0)
+        return _softmax_np(m1 + q_root / lam1, supp1)
 
     # --- Round-6 Engine C: Gumbel Sequential Halving + Online Opponent Best-Response (100% Parallel Rounds) ---
     def _run_gumbel_sh(

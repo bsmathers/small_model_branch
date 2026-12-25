@@ -2,14 +2,16 @@
 # Standalone full-GPU 100x-200x Search Benchmark: OakNano-1M (+ GPU-parallel search) vs v11 (LoxiasModel, T=0).
 # DOES NOT start, stop, or touch any training process.
 #
-# Suite (`nano_v11`, 7 GPU-parallel <=65ms/dec variants + plain_T0 / plain_T1):
-#   1. nano_r5_bayes_b2048      : R5 Bayes-LCB Ataraxos at 8x budget (W=32, B=2048, R=2, D=4, ~25-45ms/dec)
-#   2. nano_r5_epistemic_b2048  : R5 Epistemic-LCB + quiesce_v2 + info_hide (W=32, B=2048, D=4, ~35-55ms/dec)
-#   3. nano_gumbel_sh_b2048     : 3-round parallel Gumbel-SH + mild online foe-BR (W=32, B=2048, D=4, ~25-45ms/dec)
-#   4. nano_d2_expectimax       : Fixed non-paranoid Depth-2 parallel tree (foe_beta=0.35 + quiesce + epistemic LCB)
-#   5. nano_d1_parallel_b2048   : Exact D1 branching + bandit reply pruning -> 2048 parallel D=3 sub-rollouts
-#   6. nano_batched_puct_b2048  : 16-wave x 128-leaf GPU-batched simultaneous-move PUCT-MCTS with virtual loss (D=6)
-#   7. nano_r5_bayes_b4096      : 16x budget 3-stage SH Ataraxos (W=32, B=4096, R=3, D=4, ~45-65ms/dec)
+# Suite (`nano_v11`, 6 GPU-parallel 10,000+-leaf & <=65ms/dec variants + plain_T0 / plain_T1):
+#   1. nano_d3_expectimax_10k : 100%-vectorized Depth-3 Expectimax tree (~10k-14k leaves, ~14k evals, ~20-30ms/dec)
+#   2. nano_d3_epistemic_10k  : Depth-3 Expectimax tree + Dual-POV Epistemic LCB (~10k-14k leaves, ~30-45ms/dec)
+#   3. nano_d2_expectimax_16k : Wide Depth-2 Expectimax tree (~12k-20k leaves, quiesce_v2 + Epistemic LCB, ~22-35ms/dec)
+#   4. nano_d1_sub_d3_10k     : Exact D1 branching + bandit reply pruning -> 10,240 D=2 sub-rollouts (3-ply, ~35-50ms/dec)
+#   5. nano_ataraxos_d2_10k   : R5 Bayes-v2 SH Ataraxos (W=32, B=10,240, R=2, D=2, ~35-48ms/dec)
+#   6. nano_ataraxos_d3_10k   : R5 Bayes-v2 SH Ataraxos (W=32, B=10,240, R=2, D=3, ~50-65ms/dec)
+#
+# Quick 15-second speed check across all 6 variants before full benchmark:
+#   bash selfplay/run_search_nano_v11.sh --bench-speed
 #
 # Usage:
 #   bash selfplay/run_search_nano_v11.sh                          # default: 200 paired games, 32k GPU batch

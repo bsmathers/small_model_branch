@@ -546,18 +546,20 @@ def test_13_nano_v11_parallel_search_and_skip_tree_damage():
     import belief_sampler as bmod
     from oak_tiny_models import OakNanoModel, OakTinyConfig
 
-    # 13a. Verify all 7 <=65ms/dec nano_v11 presets
-    assert len(osrch.NANO_V11_VARIANTS) == 7
+    # 13a. Verify all 6 10,000+-leaf & <=65ms/dec nano_v11 presets
+    assert len(osrch.NANO_V11_VARIANTS) == 6
     for v in osrch.NANO_V11_VARIANTS:
         c = osrch.make_variant_config(v)
-        assert c.use_belief and c.solve_1v1_budget == 4000 and c.eval_batch == 32768 and 2048 <= c.budget <= 4096, (v, c)
+        assert c.use_belief and c.solve_1v1_budget == 4000 and c.eval_batch == 32768 and c.budget >= 10240, (v, c)
 
-    # 13b. Exact vectorized Depth-2 regularized-Nash solver check (Matching Pennies + dominated game)
+    # 13b. Exact vectorized Depth-2/3 solvers check (Expectimax + reg-Nash)
     M_mp = np.array([[[1.0, -1.0], [-1.0, 1.0]], [[0.8, 0.8], [-0.5, -0.5]]], dtype=np.float64)
     p_unif = np.full((2, 2), 0.5, dtype=np.float64)
     leg_all = np.ones((2, 2), dtype=bool)
     v_eq = osrch._solve_d2_reg_nash(M_mp, p_unif, p_unif, leg_all, leg_all, beta=0.01, iters=50)
     assert abs(v_eq[0]) < 1e-4 and abs(v_eq[1] - 0.8) < 1e-3, f"unexpected _solve_d2_reg_nash: {v_eq}"
+    v_ex = osrch._solve_expectimax(M_mp, p_unif, p_unif, leg_all, leg_all, beta=0.01)
+    assert abs(v_ex[0]) < 1e-4 and abs(v_ex[1] - 0.8) < 1e-3, f"unexpected _solve_expectimax: {v_ex}"
 
     repo = Path(__file__).resolve().parents[2]
     tables = str(repo / "selfplay/data/tables")
@@ -571,14 +573,15 @@ def test_13_nano_v11_parallel_search_and_skip_tree_damage():
     nano = OakNanoModel(ncfg).eval()
     runner = osrch.StatelessNetRunner(nano, torch.device("cpu"), batch_size=256, compile_mode="off")
 
-    # 13c. Verify Zig skip_tree_damage: live games keep full damageMatrix for v11, tree nodes zero it, OakNano diff == 0.0!
+    # 13c. Verify Zig tree_compact_f16 (268 x f16): live games stay full 592 x f32 for v11, tree nodes pack 268 x f16, OakNano parity!
     env_full = pkrl.Env(2, 2, 777, tables, (teams_dir,), max_turns=30)
     env_fast = pkrl.Env(2, 2, 777, tables, (teams_dir,), max_turns=30)
     try:
-        env_fast.set_skip_tree_damage(True)
+        assert env_fast.set_tree_compact_f16(True)
         obs_full = env_full.reset()
         obs_fast = env_fast.reset()
-        # Live games MUST still have full non-zero damage matrix for v11 opponent!
+        # Live games MUST still have full 592 x f32 with non-zero damage matrix for v11 opponent!
+        assert obs_fast["floats"].shape[-1] == 592 and obs_fast["floats"].dtype == torch.float32
         assert float(obs_fast["floats"][:, 175:463].abs().sum().item()) > 0.0
         assert float((obs_fast["floats"] - obs_full["floats"]).abs().max().item()) == 0.0
 
@@ -590,15 +593,15 @@ def test_13_nano_v11_parallel_search_and_skip_tree_damage():
         sides = torch.tensor([0, 1], dtype=torch.uint8)
         tr_full = env_full.tree_root(r_ids, g_ids, seeds, sides)
         tr_fast = env_fast.tree_root(r_ids, g_ids, seeds, sides)
-        assert float(tr_fast["floats"][:, 175:463].abs().max().item()) == 0.0
+        assert tr_fast["floats"].shape[-1] == 268 and tr_fast["floats"].dtype == torch.float16
         assert float(tr_full["floats"][:, 175:463].abs().sum().item()) > 0.0
         with torch.no_grad():
-            p_full, v_full = nano(tr_full["ids"], tr_full["floats"], tr_full["legal"], hard_mask=False)
-            p_fast, v_fast = nano(tr_fast["ids"], tr_fast["floats"], tr_fast["legal"], hard_mask=False)
-        assert float((p_full - p_fast).abs().max().item()) == 0.0
-        assert float((v_full - v_fast).abs().max().item()) == 0.0
+            p_full, v_full = nano(tr_full["ids"], tr_full["floats"].float(), tr_full["legal"], hard_mask=False)
+            p_fast, v_fast = nano(tr_fast["ids"], tr_fast["floats"].float(), tr_fast["legal"], hard_mask=False)
+        assert float((p_full - p_fast).abs().max().item()) < 2e-3, (p_full - p_fast).abs().max()
+        assert float((v_full - v_fast).abs().max().item()) < 2e-3, (v_full - v_fast).abs().max()
 
-        # Also test sample_actions returns strictly legal uint8 actions
+        # Also test sample_actions on compact 268 x f16 tree buffer
         sa, sv = runner.sample_actions(tr_fast["ids"], tr_fast["floats"], tr_fast["legal"], need_values=True)
         assert sa.shape == (4,) and sa.dtype == np.uint8 and sv is not None and sv.shape == (4,)
         leg_np = tr_fast["legal"].numpy()
