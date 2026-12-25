@@ -546,11 +546,11 @@ def test_13_nano_v11_parallel_search_and_skip_tree_damage():
     import belief_sampler as bmod
     from oak_tiny_models import OakNanoModel, OakTinyConfig
 
-    # 13a. Verify all 8 nano_v11 presets
-    assert len(osrch.NANO_V11_VARIANTS) == 8
+    # 13a. Verify all 7 <=65ms/dec nano_v11 presets
+    assert len(osrch.NANO_V11_VARIANTS) == 7
     for v in osrch.NANO_V11_VARIANTS:
         c = osrch.make_variant_config(v)
-        assert c.use_belief and c.solve_1v1_budget == 4000 and c.eval_batch == 32768 and c.budget >= 25600, (v, c)
+        assert c.use_belief and c.solve_1v1_budget == 4000 and c.eval_batch == 32768 and 2048 <= c.budget <= 4096, (v, c)
 
     # 13b. Exact vectorized Depth-2 regularized-Nash solver check (Matching Pennies + dominated game)
     M_mp = np.array([[[1.0, -1.0], [-1.0, 1.0]], [[0.8, 0.8], [-0.5, -0.5]]], dtype=np.float64)

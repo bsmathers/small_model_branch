@@ -2,15 +2,14 @@
 # Standalone full-GPU 100x-200x Search Benchmark: OakNano-1M (+ GPU-parallel search) vs v11 (LoxiasModel, T=0).
 # DOES NOT start, stop, or touch any training process.
 #
-# Suite (`nano_v11`, 8 GPU-parallel high-budget variants + plain_T0 / plain_T1):
-#   1. nano_r5_bayes_100x       : R5 Bayes-LCB Ataraxos scaled 100x (W=32, B=25,600, R=2, D=4)
-#   2. nano_r5_epistemic_100x   : R5 Epistemic-LCB + quiesce_v2 + info_hide scaled 100x (W=32, B=25,600, D=4)
-#   3. nano_r5_bayes_200x       : 200x budget deeper Ataraxos (W=32, B=51,200, R=3 SH, D=5)
-#   4. nano_d2_parallel_nash    : Exhaustive D1 x top-4x4 D2 GPU-parallel matrix tree + exact backward reg-Nash
-#   5. nano_d2_epistemic_tree   : Depth-2 GPU-parallel tree + 1-step quiesce_v2 + Dual-POV Epistemic LCB + reg-Nash
-#   6. nano_d1_parallel_rollout : Exact D1 branching + bandit subtree pruning -> 25.6k parallel D=3 subtree rollouts
-#   7. nano_batched_puct_vl     : 32-wave x 800-leaf GPU-batched simultaneous-move PUCT-MCTS with virtual loss (D=6)
-#   8. nano_gumbel_sh_100x      : 3-round parallel Gumbel Sequential Halving + online opponent best-response (25.6k)
+# Suite (`nano_v11`, 7 GPU-parallel <=65ms/dec variants + plain_T0 / plain_T1):
+#   1. nano_r5_bayes_b2048      : R5 Bayes-LCB Ataraxos at 8x budget (W=32, B=2048, R=2, D=4, ~25-45ms/dec)
+#   2. nano_r5_epistemic_b2048  : R5 Epistemic-LCB + quiesce_v2 + info_hide (W=32, B=2048, D=4, ~35-55ms/dec)
+#   3. nano_gumbel_sh_b2048     : 3-round parallel Gumbel-SH + mild online foe-BR (W=32, B=2048, D=4, ~25-45ms/dec)
+#   4. nano_d2_expectimax       : Fixed non-paranoid Depth-2 parallel tree (foe_beta=0.35 + quiesce + epistemic LCB)
+#   5. nano_d1_parallel_b2048   : Exact D1 branching + bandit reply pruning -> 2048 parallel D=3 sub-rollouts
+#   6. nano_batched_puct_b2048  : 16-wave x 128-leaf GPU-batched simultaneous-move PUCT-MCTS with virtual loss (D=6)
+#   7. nano_r5_bayes_b4096      : 16x budget 3-stage SH Ataraxos (W=32, B=4096, R=3, D=4, ~45-65ms/dec)
 #
 # Usage:
 #   bash selfplay/run_search_nano_v11.sh                          # default: 200 paired games, 32k GPU batch

@@ -595,11 +595,11 @@ def make_variant_config(
             use_belief=True, own_types=1,
         )
 
-    # --- Round 6 (nano_v11): 100x-200x Budget GPU-Parallel Search Suite for OakNano-1M vs v11 ---
-    if name == "nano_r5_bayes_100x":
+    # --- Round 6 (nano_v11): <=65ms/dec GPU-Parallel Search Suite for OakNano-1M vs v11 ---
+    if name == "nano_r5_bayes_b2048":
         return OakSearchConfig(
-            variant="nano_r5_bayes_100x",
-            worlds=_w(32), budget=_b(25600), rounds=2, depth=_d(4),
+            variant="nano_r5_bayes_b2048",
+            worlds=_w(32), budget=_b(2048), rounds=2, depth=_d(4),
             support_thresh=0.010, support_max_k=6, tactical_seed=True,
             sh_stages=2, sh_keep_k2=2,
             own_prior_temp=1.3, bayes_world_weight=True, bayes_v2=True,
@@ -607,10 +607,10 @@ def make_variant_config(
             clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
             use_belief=True, own_types=1,
         )
-    if name == "nano_r5_epistemic_100x":
+    if name == "nano_r5_epistemic_b2048":
         return OakSearchConfig(
-            variant="nano_r5_epistemic_100x",
-            worlds=_w(32), budget=_b(25600), rounds=2, depth=_d(4),
+            variant="nano_r5_epistemic_b2048",
+            worlds=_w(32), budget=_b(2048), rounds=2, depth=_d(4),
             support_thresh=0.010, support_max_k=6, tactical_seed=True,
             sh_stages=2, sh_keep_k2=2,
             own_prior_temp=1.4, bayes_world_weight=True, bayes_v2=True,
@@ -622,81 +622,68 @@ def make_variant_config(
             clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
             use_belief=True, own_types=1,
         )
-    if name == "nano_r5_bayes_200x":
+    if name == "nano_r5_bayes_b4096":
         return OakSearchConfig(
-            variant="nano_r5_bayes_200x",
-            worlds=_w(32), budget=_b(51200), rounds=3, depth=_d(5),
-            support_thresh=0.008, support_max_k=6, tactical_seed=True,
+            variant="nano_r5_bayes_b4096",
+            worlds=_w(32), budget=_b(4096), rounds=3, depth=_d(4),
+            support_thresh=0.010, support_max_k=6, tactical_seed=True,
             sh_stages=3, sh_keep_k2=2,
             own_prior_temp=1.3, bayes_world_weight=True, bayes_v2=True,
             alpha=0.002, beta=0.02, solve_1v1_budget=4000,
             clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
             use_belief=True, own_types=1,
         )
-    if name == "nano_d2_parallel_nash":
+    if name == "nano_gumbel_sh_b2048":
         return OakSearchConfig(
-            variant="nano_d2_parallel_nash",
-            worlds=_w(16), budget=_b(32768), rounds=1, depth=_d(2),
-            support_thresh=0.008, support_max_k=7, tactical_seed=True,
-            foe_support_thresh=0.015, foe_support_max_k=6,
-            crn_rolls=2, d2_k=4, d2_beta=0.03, d2_net_blend=0.15,
+            variant="nano_gumbel_sh_b2048",
+            worlds=_w(32), budget=_b(2048), rounds=3, depth=_d(4),
+            support_thresh=0.010, support_max_k=6, tactical_seed=True,
+            gumbel_rounds=3, gumbel_foe_eta=1.5,
             own_prior_temp=1.3, bayes_world_weight=True, bayes_v2=True,
-            alpha=0.002, beta=0.02, foe_alpha=0.002, foe_beta=0.02,
-            eta=1.0, mmd_iters=400, mmd_tol=1e-4, solve_1v1_budget=4000,
+            quiesce_max=1, quiesce_v2=True,
+            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
             clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
             use_belief=True, own_types=1,
         )
-    if name == "nano_d2_epistemic_tree":
+    if name == "nano_d2_expectimax":
         return OakSearchConfig(
-            variant="nano_d2_epistemic_tree",
-            worlds=_w(16), budget=_b(32768), rounds=1, depth=_d(2),
-            support_thresh=0.008, support_max_k=7, tactical_seed=True,
-            foe_support_thresh=0.015, foe_support_max_k=6,
-            crn_rolls=2, d2_k=4, d2_beta=0.03, d2_net_blend=0.15,
+            variant="nano_d2_expectimax",
+            worlds=_w(16), budget=_b(4096), rounds=1, depth=_d(2),
+            support_thresh=0.010, support_max_k=6, tactical_seed=True,
+            foe_support_thresh=0.020, foe_support_max_k=5,
+            crn_rolls=1, d2_k=3, d2_beta=0.35, d2_net_blend=0.20,
             quiesce_max=1, quiesce_v2=True, epistemic_lcb_c=0.15,
             own_prior_temp=1.3, bayes_world_weight=True, bayes_v2=True,
-            alpha=0.002, beta=0.02, foe_alpha=0.002, foe_beta=0.02,
-            eta=1.0, mmd_iters=400, mmd_tol=1e-4, solve_1v1_budget=4000,
+            alpha=0.002, beta=0.02, foe_alpha=0.0, foe_beta=0.35,
+            eta=1.0, mmd_iters=150, mmd_tol=1e-4, solve_1v1_budget=4000,
             clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
             use_belief=True, own_types=1,
         )
-    if name == "nano_d1_parallel_rollout":
+    if name == "nano_d1_parallel_b2048":
         return OakSearchConfig(
-            variant="nano_d1_parallel_rollout",
-            worlds=_w(16), budget=_b(25600), rounds=1, depth=_d(4),
+            variant="nano_d1_parallel_b2048",
+            worlds=_w(16), budget=_b(2048), rounds=1, depth=_d(4),
             support_thresh=0.010, support_max_k=6, tactical_seed=True,
-            foe_support_thresh=0.015, foe_support_max_k=6, d1_keep_k2=4,
+            foe_support_thresh=0.020, foe_support_max_k=5, d1_keep_k2=4,
             own_prior_temp=1.3, bayes_world_weight=True, bayes_v2=True,
-            epistemic_lcb_c=0.10,
-            alpha=0.002, beta=0.02, foe_alpha=0.002, foe_beta=0.02,
-            eta=1.0, mmd_iters=400, mmd_tol=1e-4, solve_1v1_budget=4000,
+            epistemic_lcb_c=0.15,
+            alpha=0.002, beta=0.02, foe_alpha=0.0, foe_beta=0.35,
+            eta=1.0, mmd_iters=150, mmd_tol=1e-4, solve_1v1_budget=4000,
             clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
             use_belief=True, own_types=1,
         )
-    if name == "nano_batched_puct_vl":
+    if name == "nano_batched_puct_b2048":
         return OakSearchConfig(
-            variant="nano_batched_puct_vl",
-            worlds=_w(16), budget=_b(25600), rounds=32, depth=_d(6),
-            puct_c=1.35, puct_opp_c=1.10, puct_wave=800,
-            puct_antidet_prior_mix=0.25, puct_root_mode="exmmd",
+            variant="nano_batched_puct_b2048",
+            worlds=_w(16), budget=_b(2048), rounds=16, depth=_d(6),
+            puct_c=1.35, puct_opp_c=1.10, puct_wave=128,
+            puct_antidet_prior_mix=0.40, puct_root_mode="spreek",
             puct_use_bayes_w=True, epistemic_lcb_c=0.15,
             support_thresh=0.010, support_max_k=6, tactical_seed=True,
             own_prior_temp=1.3, opp_prior_temp=1.25, opp_uniform_mix=0.03,
             bayes_world_weight=True, bayes_v2=True,
-            alpha=0.002, beta=0.02, foe_alpha=0.002, foe_beta=0.02,
-            eta=1.0, mmd_iters=400, mmd_tol=1e-4, solve_1v1_budget=4000,
-            clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
-            use_belief=True, own_types=1,
-        )
-    if name == "nano_gumbel_sh_100x":
-        return OakSearchConfig(
-            variant="nano_gumbel_sh_100x",
-            worlds=_w(32), budget=_b(25600), rounds=3, depth=_d(4),
-            support_thresh=0.008, support_max_k=6, tactical_seed=True,
-            gumbel_rounds=3, gumbel_foe_eta=4.0,
-            own_prior_temp=1.3, bayes_world_weight=True, bayes_v2=True,
-            quiesce_max=1, quiesce_v2=True,
-            alpha=0.002, beta=0.02, solve_1v1_budget=4000,
+            alpha=0.002, beta=0.02, foe_alpha=0.0, foe_beta=0.35,
+            eta=1.0, mmd_iters=150, mmd_tol=1e-4, solve_1v1_budget=4000,
             clip_k=-1.0, sample_temp=0.0, eval_batch=32768,
             use_belief=True, own_types=1,
         )
@@ -762,14 +749,13 @@ ROUND5_VARIANTS: tuple[str, ...] = (
 )
 
 NANO_V11_VARIANTS: tuple[str, ...] = (
-    "nano_d2_parallel_nash",
-    "nano_d2_epistemic_tree",
-    "nano_d1_parallel_rollout",
-    "nano_gumbel_sh_100x",
-    "nano_r5_bayes_100x",
-    "nano_r5_epistemic_100x",
-    "nano_batched_puct_vl",
-    "nano_r5_bayes_200x",
+    "nano_r5_bayes_b2048",
+    "nano_r5_epistemic_b2048",
+    "nano_gumbel_sh_b2048",
+    "nano_d2_expectimax",
+    "nano_d1_parallel_b2048",
+    "nano_batched_puct_b2048",
+    "nano_r5_bayes_b4096",
 )
 
 ALL_VARIANTS: tuple[str, ...] = (
@@ -1296,6 +1282,22 @@ class StatelessNetRunner:
         legal: torch.Tensor,
         sl_rows: torch.Tensor | slice,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        # Fast GPU-gather path for pinned contiguous CPU buffers (avoids 400+ MB/dec unpinned CPU fancy-indexing!)
+        if isinstance(sl_rows, torch.Tensor) and self.device.type == "cuda" and floats.is_pinned():
+            n = int(sl_rows.numel())
+            r_min = int(sl_rows.min().item())
+            r_max = int(sl_rows.max().item())
+            span = r_max - r_min + 1
+            if span <= max(2 * n + 64, 4096):
+                # Contiguous pinned DMA transfer (~12 GB/s) + GPU index gather (~900 GB/s)!
+                rel_d = (sl_rows - r_min).to(self.device, non_blocking=True)
+                i_d = ids[r_min : r_max + 1].to(self.device, non_blocking=True).index_select(0, rel_d)
+                f_d = floats[r_min : r_max + 1].to(self.device, non_blocking=True).index_select(0, rel_d)
+                l_d = legal[r_min : r_max + 1].to(self.device, non_blocking=True).index_select(0, rel_d)
+                no_leg = l_d.sum(dim=-1) == 0
+                l_d[:, 0] = torch.where(no_leg, torch.ones_like(l_d[:, 0]), l_d[:, 0])
+                return i_d, f_d, l_d, n
+
         i_c = ids[sl_rows]
         f_c = floats[sl_rows]
         l_c = legal[sl_rows]
@@ -2124,12 +2126,12 @@ class BatchedOakSearcher:
         if G == 0:
             return torch.from_numpy(out_act), {"searched": 0, "solved_1v1": 0}
 
-        # Wave-chunk concurrent games so peak tree nodes stay <= cfg.max_rollouts (~65k) even at B=51,200!
-        if cfg.variant in ("nano_d2_parallel_nash", "nano_d2_epistemic_tree"):
+        # Wave-chunk concurrent games so peak tree nodes stay <= cfg.max_rollouts (~65k)
+        if cfg.variant == "nano_d2_expectimax":
             per_g_est = max(1, int(cfg.worlds) * min(18, int(cfg.support_max_k) * int(cfg.foe_support_max_k)) * max(1, int(cfg.crn_rolls)) * (int(cfg.d2_k) ** 2))
-        elif cfg.variant in ("puct_antidet", "puct_nash_pool", "nano_batched_puct_vl"):
+        elif cfg.variant in ("puct_antidet", "puct_nash_pool", "nano_batched_puct_b2048"):
             per_g_est = max(1, int(cfg.puct_wave))
-        elif cfg.variant == "nano_gumbel_sh_100x":
+        elif cfg.variant == "nano_gumbel_sh_b2048":
             per_g_est = max(1, int(cfg.budget) // max(1, int(cfg.gumbel_rounds)))
         elif cfg.sh_stages >= 2:
             per_g_est = max(1, int(cfg.budget) // int(cfg.sh_stages), int(cfg.stage2_budget))
@@ -2197,21 +2199,21 @@ class BatchedOakSearcher:
         if cfg.variant == "support_cfr1p":
             est_M = G * B * 81 * max(1, int(cfg.crn_rolls))
             self._ensure_tree(env, N_roots + min(est_M, self.MAX_ROLLOUT_CHUNK) + 256)
-        elif cfg.variant in ("nano_d2_parallel_nash", "nano_d2_epistemic_tree"):
+        elif cfg.variant == "nano_d2_expectimax":
             est_d1 = G * B * min(81, int(cfg.support_max_k) * int(cfg.foe_support_max_k)) * max(1, int(cfg.crn_rolls))
             est_d2 = min(est_d1 * (int(cfg.d2_k) ** 2), self.MAX_ROLLOUT_CHUNK)
             self._ensure_tree(env, N_roots + est_d1 + est_d2 + 256)
-        elif cfg.variant == "nano_d1_parallel_rollout":
+        elif cfg.variant == "nano_d1_parallel_b2048":
             est_d1 = G * B * min(81, int(cfg.support_max_k) * int(cfg.foe_support_max_k))
             est_r = min(G * max(12, int(cfg.budget)), self.MAX_ROLLOUT_CHUNK)
             self._ensure_tree(env, N_roots + est_d1 + est_r + 256)
-        elif cfg.variant in ("puct_antidet", "puct_nash_pool", "nano_batched_puct_vl"):
+        elif cfg.variant in ("puct_antidet", "puct_nash_pool", "nano_batched_puct_b2048"):
             est_M = G * max(1, int(cfg.puct_wave))
             self._ensure_tree(env, N_roots + min(est_M, self.MAX_ROLLOUT_CHUNK) + 256)
         elif cfg.selective_top_k > 0:
             est_M = max(G * B * 81 * max(1, int(cfg.crn_rolls)), G * max(12, int(cfg.budget)))
             self._ensure_tree(env, N_roots + min(est_M, self.MAX_ROLLOUT_CHUNK) + 256)
-        elif cfg.variant == "nano_gumbel_sh_100x":
+        elif cfg.variant == "nano_gumbel_sh_b2048":
             est_M = G * (max(12, int(cfg.budget) // max(1, int(cfg.gumbel_rounds))) + 16)
             self._ensure_tree(env, N_roots + min(est_M, self.MAX_ROLLOUT_CHUNK) + 256)
         elif cfg.variant in ("vanilla_ataraxos", "vanilla_ataraxos_belief") or cfg.sh_stages >= 2:
@@ -2379,25 +2381,25 @@ class BatchedOakSearcher:
         # 4. Dispatch to variant solver
         if cfg.variant in ("vanilla_ataraxos", "vanilla_ataraxos_belief"):
             p_final = self._run_vanilla(env, root_ids_gw, sides_r, leg1_0, pi1_0, leg2, pi2, base_slot=N_roots)
-        elif cfg.variant in ("nano_d2_parallel_nash", "nano_d2_epistemic_tree"):
+        elif cfg.variant == "nano_d2_expectimax":
             own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy()
             p_final = self._run_d2_parallel_tree(
                 env, root_ids_gw, sides_r, leg1_0, pi1_0, leg2, pi2, own_mv_ids,
                 world_weights=w2_r, base_slot=N_roots,
             )
-        elif cfg.variant == "nano_d1_parallel_rollout":
+        elif cfg.variant == "nano_d1_parallel_b2048":
             own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy()
             p_final = self._run_d1_parallel_rollout(
                 env, root_ids_gw, sides_r, leg1_0, pi1_0, leg2, pi2, own_mv_ids,
                 world_weights=w2_r, base_slot=N_roots,
             )
-        elif cfg.variant == "nano_gumbel_sh_100x":
+        elif cfg.variant == "nano_gumbel_sh_b2048":
             own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy()
             p_final = self._run_gumbel_sh(
                 env, root_ids_gw, sides_r, leg1_0, pi1_0, leg2, pi2, own_mv_ids,
                 world_weights=w2_r, base_slot=N_roots,
             )
-        elif cfg.variant in ("puct_antidet", "puct_nash_pool", "nano_batched_puct_vl"):
+        elif cfg.variant in ("puct_antidet", "puct_nash_pool", "nano_batched_puct_b2048"):
             own_mv_ids = obs_live["ids"][t_rows_r, 12:16].numpy()
             p_final = self._run_puct(
                 env, root_ids_gw, sides_r, leg1_0, pi1_0, leg2, pi2, own_mv_ids,
