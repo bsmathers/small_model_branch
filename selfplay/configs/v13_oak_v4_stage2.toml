@@ -147,7 +147,7 @@ rnad_eta = 0.02
 rnad_every = 100                                 # ~820k games per R-NaD refresh (matches Stage 1 at 2x games_per_iter)
 policy_coef = 1.0
 vf_coef = 1.0
-val_rank_w = 0.5                                 # Pairwise similar-state ranking loss: MSE((p_A - p_B), (y_A - y_B)) on adjacent p.detach() pairs
+val_rank_w = 0.0                                 # Disabled in online PPO (keep offline K=16 sibling ranking in train_search_value.py)
 kl_coef = 0.10
 q_coef = 1.0
 q_td_mix = 0.0

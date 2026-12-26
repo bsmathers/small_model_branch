@@ -1071,7 +1071,7 @@ def test_10_stage2_pool_and_val_unfiltered():
     assert a2.games_per_iter == 8192 and a2.minibatch == 16384
     assert abs(a2.pool_frac - 0.20) < 1e-9 and a2.pool_size == 8 and a2.pool_every == 50
     assert a2.adv_filt_mode == "abs" and a2.val_unfiltered is True
-    assert abs(a2.val_rank_w - 0.5) < 1e-9 and a2.val_cal_every == 100 and a2.eval_every == 100
+    assert a2.val_rank_w == 0.0 and a2.val_cal_every == 100 and a2.eval_every == 100
 
     # 10b. Decoupled val_row_w vs row_w + pairwise val_rank_w: row_w=0 + val_row_w=1 gives ZERO policy grad & NONZERO value+Q grad!
     torch.manual_seed(1010)
