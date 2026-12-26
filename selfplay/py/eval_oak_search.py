@@ -240,6 +240,7 @@ def run_paired_match(
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ckpt", default="/root/work/v13_pure_oak/rl/swa.pt", help="Candidate stateless model checkpoint (v13p / v13_oak_v2 / v11)")
+    ap.add_argument("--use-search-val-head", action="store_true", help="If --ckpt has a separate trained `search_value_head`, swap it onto value_head for search")
     ap.add_argument("--leaf-ckpt", default="auto", help="Optional secondary model for cross-architecture leaf ensemble ('auto', 'none', or path)")
     ap.add_argument("--opponent", default="sp:selfplay/models/soup_second_half.pt", help="Opponent spec (sp:PATH, pv:PATH, or 'self' for same --ckpt)")
     ap.add_argument(
@@ -287,6 +288,13 @@ def main(argv: list[str] | None = None) -> None:
 
     print(f"Loading candidate: {args.ckpt} on {device} (compile={args.compile})...", flush=True)
     cand_model = evalmod.load_selfplay(args.ckpt, device)
+    if args.use_search_val_head:
+        import train_search_value as tsv
+        ck_raw = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+        if tsv.attach_search_value_head(cand_model, ck_raw):
+            print("Attached dedicated `search_value_head` onto candidate model for leaf evaluation.", flush=True)
+        else:
+            print("WARNING: --use-search-val-head set, but no `search_value_head` found in checkpoint.", flush=True)
     runner = osrch.StatelessNetRunner(cand_model, device, batch_size=args.eval_batch, compile_mode=args.compile)
     if runner.use_compile:
         t_wu = time.perf_counter()
