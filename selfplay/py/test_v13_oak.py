@@ -1046,6 +1046,7 @@ def test_10_stage2_pool_and_val_unfiltered():
     import tempfile
     from dataclasses import asdict
     from pathlib import Path
+    import numpy as np
     import torch.nn.functional as F
     from train_v13_oak import (
         CompleteGameCollector,
@@ -1054,6 +1055,7 @@ def test_10_stage2_pool_and_val_unfiltered():
         build_bptt_chunks,
         complete_game_returns_and_advantages,
         complete_game_sarsa_targets,
+        compute_isotonic_wld_calibration,
         flat_rl_step_v13,
         make_envs,
         measure_trunk_grad_split,
@@ -1067,10 +1069,11 @@ def test_10_stage2_pool_and_val_unfiltered():
     assert a2.hist_gru_d == 128 and a2.bptt_len == 16
     assert abs(a2.gae_lambda - 0.80) < 1e-9 and abs(a2.td_lambda - 0.85) < 1e-9
     assert a2.games_per_iter == 8192 and a2.minibatch == 16384
-    assert abs(a2.pool_frac - 0.20) < 1e-9 and a2.pool_size == 8
+    assert abs(a2.pool_frac - 0.20) < 1e-9 and a2.pool_size == 8 and a2.pool_every == 50
     assert a2.adv_filt_mode == "abs" and a2.val_unfiltered is True
+    assert abs(a2.val_rank_w - 0.5) < 1e-9 and a2.val_cal_every == 100 and a2.eval_every == 100
 
-    # 10b. Decoupled val_row_w vs row_w: row_w=0 + val_row_w=1 gives ZERO policy grad & NONZERO value+Q grad!
+    # 10b. Decoupled val_row_w vs row_w + pairwise val_rank_w: row_w=0 + val_row_w=1 gives ZERO policy grad & NONZERO value+Q grad!
     torch.manual_seed(1010)
     ids, floats, legal = _make_realistic_obs(B=8, seed=1010)
     cfg_r = OakRby5Config(d=64, layers=2, heads=4, ff=128, emb=16, pair_bias=True, extra_obs_v2=True, q_head=True, pp_aux=False, belief_head=False, hist_gru_d=32)
@@ -1087,20 +1090,39 @@ def test_10_stage2_pool_and_val_unfiltered():
         None, None, None, None, None,
         amp=False, clip=0.20, kl_coef=0.10, magnet_t=torch.tensor(0.005),
         q_coef=1.0, pp_w=0.0, bel_w=0.0,
-        row_w=w_zero, val_row_w=w_ones,
+        row_w=w_zero, val_row_w=w_ones, val_rank_w=0.5,
     )
     assert gs["p"] == 0.0 and gs["v"] > 0.0 and gs["q"] > 0.0, gs
     assert gs["hist_p"] == 0.0 and gs["hist_v"] > 0.0 and gs["hist_q"] > 0.0, gs
-    # Also verify flat_rl_step_v13 with row_w=0, val_row_w=1 produces finite loss and zero NaN
-    loss_u, _ = flat_rl_step_v13(
+    # Also verify flat_rl_step_v13 with row_w=0, val_row_w=1, val_rank_w=0.5 produces finite vrk > 0 and zero NaN
+    loss_u, m_u = flat_rl_step_v13(
         m, ids, floats, legal, act, slp, adv, tgt_v, q_tgt, w_zero,
         None, None, None, None, None,
         amp=False, clip=0.20, policy_coef=1.0, vf_coef=1.0, kl_coef=0.10,
         magnet_t=torch.tensor(0.005), q_coef=1.0, pp_w=0.0, bel_w=0.0,
-        val_row_w=w_ones,
+        val_row_w=w_ones, val_rank_w=0.5,
     )
-    assert torch.isfinite(loss_u) and loss_u.item() > 0.0
+    assert torch.isfinite(loss_u) and loss_u.item() > 0.0 and float(m_u["vrk"]) > 0.0, m_u
     loss_u.backward()
+
+    # 10b2. Isotonic WLD calibration decomposition: miscalibrated (overconfident) probs should have big cal_KL,
+    # while perfectly calibrated probs should have cal_KL ~ 0 and raw_bce ≈ iso_H!
+    rng_c = np.random.default_rng(1234)
+    n_traj = 2000
+    true_p = rng_c.uniform(0.15, 0.85, size=n_traj)
+    rew_c = np.where(rng_c.random(n_traj) < true_p, 1, -1).astype(np.int8)
+    # Overconfident miscalibrated prediction: push logits by 2.5x!
+    logit_t = np.log(true_p / (1.0 - true_p))
+    p_over = 1.0 / (1.0 + np.exp(-2.5 * logit_t))
+    pr_good = torch.tensor(np.stack([true_p, 1.0 - true_p, np.zeros_like(true_p)], axis=-1), dtype=torch.float32)
+    pr_bad = torch.tensor(np.stack([p_over, 1.0 - p_over, np.zeros_like(p_over)], axis=-1), dtype=torch.float32)
+    st_c = torch.arange(n_traj, dtype=torch.long)
+    ln_c = torch.ones(n_traj, dtype=torch.long)
+    rw_t = torch.from_numpy(rew_c)
+    cal_good = compute_isotonic_wld_calibration(pr_good, st_c, ln_c, rw_t, n_bins=256)
+    cal_bad = compute_isotonic_wld_calibration(pr_bad, st_c, ln_c, rw_t, n_bins=256)
+    assert cal_bad["cal_kl"] > 0.05 and cal_good["cal_kl"] < 0.02, (cal_good, cal_bad)
+    assert abs(cal_bad["iso_bce"] - cal_good["iso_bce"]) < 0.03, (cal_good, cal_bad)  # same ranking skill!
 
     # 10c. _seed_historical_pool loads strictly own-run `ema_*.pt` <= max_iter (ignores other .pt files!)
     with tempfile.TemporaryDirectory() as td:

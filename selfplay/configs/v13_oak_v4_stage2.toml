@@ -144,9 +144,10 @@ magnet_fixed = 0.005
 clip = 0.20
 dual_clip = 3.0
 rnad_eta = 0.02
-rnad_every = 200
+rnad_every = 100                                 # ~820k games per R-NaD refresh (matches Stage 1 at 2x games_per_iter)
 policy_coef = 1.0
 vf_coef = 1.0
+val_rank_w = 0.5                                 # Pairwise similar-state ranking loss: MSE((p_A - p_B), (y_A - y_B)) on adjacent p.detach() pairs
 kl_coef = 0.10
 q_coef = 1.0
 q_td_mix = 0.0
@@ -173,13 +174,14 @@ adv_filt_thresh = 0.01
 # Stage 2 Step 2: Historical own-run self-play opponent pool (ZERO test baselines!)
 pool_frac = 0.20
 pool_size = 8
-pool_every = 100
+pool_every = 50                                  # ~410k games per snapshot -> 8 snaps span ~3.3M games
 pool_switch_every = 2
 
 ema = 0.98
 iterations = 6000
-save_every = 100
+save_every = 50                                  # ~410k games (~1.1h) per checkpoint at 8192g/iter
 log_grad_split_every = 50
+val_cal_every = 100                              # Out-of-sample isotonic WLD entropy & calibration KL every 100 iters
 
 cooldown_from = 0
 cooldown_iters = 400
@@ -188,7 +190,7 @@ stop_after_cooldown = false
 swa_last = 8
 
 [eval]
-every = 200
+every = 100                                      # ~820k games (~2.2h) per eval at 8192g/iter
 games = 2000
 final_games = 4000
 opponents = [

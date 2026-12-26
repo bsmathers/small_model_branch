@@ -547,6 +547,7 @@ def flat_rl_step_v13(
     rnad_eta: float = 0.0,
     ref_safe_logp: torch.Tensor | None = None,
     val_row_w: torch.Tensor | None = None,
+    val_rank_w: float = 0.0,
     h_in: torch.Tensor | None = None,
     seq_len: int = 1,
 ):
@@ -603,7 +604,24 @@ def flat_rl_step_v13(
     kl_mag = ((p * (safe_logp - magnet_safe_logp(legal, magnet_kind))).sum(-1) * wn).mean()
     value_loss = (-(tgt_v.float() * F.log_softmax(val_logits.float(), dim=-1)).sum(-1) * wn_v).mean()
 
-    loss = policy_coef * policy_loss + vf_coef * value_loss + kl_coef * kl_data + magnet_t * kl_mag
+    val_rank_loss = torch.zeros((), device=ids.device)
+    if val_rank_w > 0.0:
+        v_pr = torch.softmax(val_logits.float(), dim=-1)
+        p_win = v_pr[:, 0] + 0.5 * v_pr[:, 2]
+        y_win = tgt_v.float()[:, 0] + 0.5 * tgt_v.float()[:, 2]
+        valid_v = (val_row_w.float() > 0.0) if val_row_w is not None else (row_w.float() > 0.0)
+        # Pair adjacent states sorted strictly by p_win.detach() (zero label leakage; focuses on near-tied states!)
+        sort_key = torch.where(valid_v, p_win.detach(), torch.full_like(p_win, 2.0))
+        order = torch.argsort(sort_key)
+        n_pairs = order.numel() // 2
+        idx_a = order[0 : 2 * n_pairs : 2]
+        idx_b = order[1 : 2 * n_pairs : 2]
+        pair_ok = (valid_v[idx_a] & valid_v[idx_b]).float()
+        dp = p_win[idx_a] - p_win[idx_b]
+        dy = y_win[idx_a] - y_win[idx_b]
+        val_rank_loss = (((dp - dy) ** 2) * pair_ok).sum() / pair_ok.sum().clamp_min(1.0)
+
+    loss = policy_coef * policy_loss + vf_coef * value_loss + val_rank_w * val_rank_loss + kl_coef * kl_data + magnet_t * kl_mag
 
     kl_ref = torch.zeros((), device=ids.device)
     if rnad_eta > 0.0 and ref_safe_logp is not None:
@@ -633,6 +651,7 @@ def flat_rl_step_v13(
         "loss": loss.detach(),
         "pol": policy_loss.detach(),
         "val": value_loss.detach(),
+        "vrk": val_rank_loss.detach(),
         "q": q_loss.detach(),
         "pp": pp_loss.detach(),
         "bel": bel_loss.detach(),
@@ -757,6 +776,7 @@ def measure_trunk_grad_split(
     ref_safe_logp: torch.Tensor | None = None,
     row_w: torch.Tensor | None = None,
     val_row_w: torch.Tensor | None = None,
+    val_rank_w: float = 0.0,
     h_in: torch.Tensor | None = None,
     seq_len: int = 1,
 ) -> dict[str, float]:
@@ -830,6 +850,20 @@ def measure_trunk_grad_split(
         if rnad_eta > 0.0 and ref_safe_logp is not None:
             pol_l = pol_l + rnad_eta * ((p * (safe_logp - ref_safe_logp.float())).sum(-1) * wn).mean()
         val_l = vf_coef * (-(tgt_v.float() * F.log_softmax(val_logits.float(), dim=-1)).sum(-1) * wn_v).mean()
+        if val_rank_w > 0.0:
+            v_pr = torch.softmax(val_logits.float(), dim=-1)
+            p_win = v_pr[:, 0] + 0.5 * v_pr[:, 2]
+            y_win = tgt_v.float()[:, 0] + 0.5 * tgt_v.float()[:, 2]
+            valid_v = (val_row_w.float() > 0.0) if val_row_w is not None else (
+                (row_w.float() > 0.0) if row_w is not None else torch.ones_like(p_win, dtype=torch.bool)
+            )
+            sort_key = torch.where(valid_v, p_win.detach(), torch.full_like(p_win, 2.0))
+            order = torch.argsort(sort_key)
+            n_pairs = order.numel() // 2
+            idx_a = order[0 : 2 * n_pairs : 2]
+            idx_b = order[1 : 2 * n_pairs : 2]
+            pair_ok = (valid_v[idx_a] & valid_v[idx_b]).float()
+            val_l = val_l + val_rank_w * ((((p_win[idx_a] - p_win[idx_b]) - (y_win[idx_a] - y_win[idx_b])) ** 2) * pair_ok).sum() / pair_ok.sum().clamp_min(1.0)
 
         gp_n, gp_v = _grads(pol_l, trunk_params)
         gv_n, gv_v = _grads(val_l, trunk_params)
@@ -2427,6 +2461,90 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
         col.close()
 
 
+def compute_isotonic_wld_calibration(
+    probs_wld: torch.Tensor,
+    starts: torch.Tensor,
+    lengths: torch.Tensor,
+    rewards: torch.Tensor,
+    *,
+    n_bins: int = 2048,
+) -> dict[str, float]:
+    """Out-of-sample Pool-Adjacent-Violators (PAV) isotonic calibration decomposition of WLD (treating D as 0.5).
+
+    Splits strictly by trajectory (first half fit, second half eval) so there is zero overfitting, and decomposes:
+        raw_bce ≈ iso_H (lack of skill + irreducible RNG noise) + cal_KL (pure monotone miscalibration).
+    """
+    M = int(starts.numel())
+    if M < 4:
+        return {"n": 0}
+    pr = probs_wld.float().cpu().numpy()
+    p_hat = np.clip(pr[:, 0] + 0.5 * pr[:, 2], 1e-6, 1.0 - 1e-6).astype(np.float64)
+    st_np = starts.cpu().numpy()
+    ln_np = lengths.cpu().numpy()
+    rw_np = rewards.cpu().numpy().astype(np.float64)
+    y_all = np.empty(len(p_hat), dtype=np.float64)
+    for s, l, r in zip(st_np, ln_np, rw_np):
+        y_all[s : s + l] = 0.5 * (r + 1.0)
+
+    mid_m = M // 2
+    split_pos = int(st_np[mid_m])
+    p_fit, y_fit = p_hat[:split_pos], y_all[:split_pos]
+    p_ev, y_ev = p_hat[split_pos:], y_all[split_pos:]
+    if len(p_fit) < 32 or len(p_ev) < 32:
+        return {"n": 0}
+
+    # Exact PAV on `n_bins` fine uniform bins over [0, 1] (O(n_bins) stack merge, <2ms on CPU!)
+    nb = int(n_bins)
+    bf = np.clip((p_fit * nb).astype(np.int64), 0, nb - 1)
+    cnt = np.bincount(bf, minlength=nb).astype(np.float64)
+    sy = np.bincount(bf, weights=y_fit, minlength=nb).astype(np.float64)
+
+    # Stack of [sum_y, count, lo_bin, hi_bin]
+    stack: list[list[float | int]] = []
+    for b_i in range(nb):
+        if cnt[b_i] <= 0.0:
+            continue
+        stack.append([float(sy[b_i]), float(cnt[b_i]), b_i, b_i])
+        while len(stack) >= 2 and (stack[-2][0] / stack[-2][1]) > (stack[-1][0] / stack[-1][1]):
+            top = stack.pop()
+            stack[-1][0] = float(stack[-1][0]) + float(top[0])
+            stack[-1][1] = float(stack[-1][1]) + float(top[1])
+            stack[-1][3] = int(top[3])
+
+    cal_bin = np.full(nb, np.nan, dtype=np.float64)
+    centers = []
+    vals = []
+    for s_y, c_b, lo, hi in stack:
+        val = float(s_y) / float(c_b)
+        cal_bin[int(lo) : int(hi) + 1] = val
+        centers.append(0.5 * (int(lo) + int(hi)))
+        vals.append(val)
+    # Fill any empty bins cleanly via monotone linear interpolation
+    miss = np.isnan(cal_bin)
+    if np.any(miss):
+        cal_bin[miss] = np.interp(np.flatnonzero(miss), centers, vals)
+
+    be = np.clip((p_ev * nb).astype(np.int64), 0, nb - 1)
+    q_ev = np.clip(cal_bin[be], 1e-6, 1.0 - 1e-6)
+
+    raw_bce = float((-(y_ev * np.log(p_ev) + (1.0 - y_ev) * np.log(1.0 - p_ev))).mean())
+    iso_bce = float((-(y_ev * np.log(q_ev) + (1.0 - y_ev) * np.log(1.0 - q_ev))).mean())
+    iso_H = float((-(q_ev * np.log(q_ev) + (1.0 - q_ev) * np.log(1.0 - q_ev))).mean())
+    cal_kl = float((q_ev * np.log(q_ev / p_ev) + (1.0 - q_ev) * np.log((1.0 - q_ev) / (1.0 - p_ev))).mean())
+    ece_iso = float(np.abs(q_ev - p_ev).mean())
+    skill = float(math.log(2.0) - iso_bce)
+    return {
+        "n": int(len(p_ev)),
+        "raw_bce": raw_bce,
+        "iso_H": iso_H,
+        "iso_bce": iso_bce,
+        "cal_kl": cal_kl,
+        "bce_gap": raw_bce - iso_bce,
+        "ece_iso": ece_iso,
+        "skill": skill,
+    }
+
+
 def _seed_historical_pool(
     out_dir: Path,
     pool_model: torch.nn.Module,
@@ -2691,12 +2809,13 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     rnad_cfg_str = f" rnad(eta={args.rnad_eta:g},every={args.rnad_every})" if args.rnad_eta > 0.0 else ""
     dclip_cfg_str = f" dclip={args.dual_clip:g}" if args.dual_clip > 1.0 else ""
     filt_str = f"{args.adv_filt_mode}(val=100%)" if args.val_unfiltered else args.adv_filt_mode
+    vrk_str = f" vrk={args.val_rank_w:g}" if args.val_rank_w > 0.0 else ""
     log(
         out_dir,
         f"v13 RL: {type(model).__name__} {pb['total']:,} params (d={cfg.d} L={cfg.layers} H={cfg.heads} ff={cfg.ff}{lat_str} "
         f"emb={cfg.emb} pair_bias={cfg.pair_bias} obs_v2={cfg.extra_obs_v2}{hist_str} qh={cfg.q_head} pp_aux={cfg.pp_aux}@{cfg.aux_trunk_scale} "
         f"bel_detach={cfg.belief_head}) | opt={args.optimizer}(wd={args.weight_decay}) sched={sched_str} "
-        f"mb={args.minibatch}/ub={args.microbatch} kl={args.kl_coef} vf={args.vf_coef} q={args.q_coef} "
+        f"mb={args.minibatch}/ub={args.microbatch} kl={args.kl_coef} vf={args.vf_coef}{vrk_str} q={args.q_coef} "
         f"pp_w={args.pp_w} bel_w={args.bel_w} filt={filt_str} pool={args.pool_frac:.2f} "
         f"eg1v1={args.ovo_per_step}@{args.eg_rescore}{plr_cfg_str}{rnad_cfg_str}{dclip_cfg_str} gamma={args.gamma} td={args.td_lambda} gae={args.gae_lambda} ema={args.ema}{div_str} | "
         f"{col_mode} on {device} ({n_threads}t)",
@@ -3000,6 +3119,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                         ref_safe_logp=c_ref_slp[sl_cg].reshape(-1, c_ref_slp.shape[-1]) if c_ref_slp is not None else None,
                         row_w=bptt_chunks["row_w"][sl_cg].reshape(-1),
                         val_row_w=bptt_chunks["val_w"][sl_cg].reshape(-1) if val_unfilt else None,
+                        val_rank_w=args.val_rank_w,
                         h_in=bptt_chunks["h_init"][sl_cg], seq_len=bptt_k,
                     )
                 n_eff_g = n_dec if val_unfilt else n_kept
@@ -3019,6 +3139,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     ref_safe_logp=f_ref_slp[sl_g] if f_ref_slp is not None else None,
                     row_w=perm_w[:min(2048, n_eff_g)],
                     val_row_w=perm_vw[:min(2048, n_eff_g)] if perm_vw is not None else None,
+                    val_rank_w=args.val_rank_w,
                 )
 
             # Startup gradient-pull audit right before the very first optimizer step
@@ -3086,6 +3207,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                             dual_clip=args.dual_clip, rnad_eta=args.rnad_eta,
                             ref_safe_logp=c_ref_slp[sl_c].reshape(-1, c_ref_slp.shape[-1]) if c_ref_slp is not None else None,
                             val_row_w=sl_vw,
+                            val_rank_w=args.val_rank_w,
                             h_in=c_h[sl_c], seq_len=bptt_k,
                         )
                         scale = m_wsum / g_wsum
@@ -3129,6 +3251,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                             dual_clip=args.dual_clip, rnad_eta=args.rnad_eta,
                             ref_safe_logp=f_ref_slp[sl] if f_ref_slp is not None else None,
                             val_row_w=sl_vw,
+                            val_rank_w=args.val_rank_w,
                         )
                         scale = m_len / float(g_len)
                         (loss * scale).backward()
@@ -3228,17 +3351,33 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             mem_gb = (torch.cuda.max_memory_allocated(device) / (1024 ** 3)) if device.type == "cuda" else 0.0
             dt_tot = max(t2 - t0, 1e-3)
             rnad_str = f" kl_ref {avg.get('kl_ref', 0):.4f}" if args.rnad_eta > 0.0 else ""
+            vrk_m_str = f" vrk {avg.get('vrk', 0):.4f}" if args.val_rank_w > 0.0 else ""
             log(
                 out_dir,
                 f"iter {it} dec {n_dec:,} (kept {n_kept:,}, {args.adv_filt_mode}, rms={raw_adv_rms:.3f}->{kept_adv_rms:.2f}) "
                 f"games {cstats['games']:,} ({cstats['games']/dt_tot:.0f} g/s, {n_dec/dt_tot:,.0f} dec/s) | "
-                f"vce {avg.get('val', 0):.4f} qce {avg.get('q', 0):.4f}(r={q_cor:+.2f},sp={q_sp_mean:.3f}) "
+                f"vce {avg.get('val', 0):.4f}{vrk_m_str} qce {avg.get('q', 0):.4f}(r={q_cor:+.2f},sp={q_sp_mean:.3f}) "
                 f"pp {avg.get('pp', 0):.4f} bel {avg.get('bel', 0):.4f} | "
                 f"H {avg.get('H', 0):.3f} Hn {avg.get('Hn', 0):.3f} p99 {100*avg.get('p99', 0):.1f}% "
                 f"clip {avg.get('clip', 0):.3f} KL {kl_step:.4f}/{kl_iter:.4f}{rnad_str} mag {magnet:.4f} gn {grad_norm_sum/max(opt_steps,1):.2f} | "
                 f"lr {lr:.2e} steps {opt_steps} | act {t1-t0:.1f}s tr {t2-t1:.1f}s mem {mem_gb:.1f}GiB"
                 f"{gpu_str}{g_str}{eg_str}{plr_str}{pool_str}{exp3_str}",
             )
+
+            # Out-of-sample isotonically-calibrated WLD entropy & KL miscalibration audit (D treated as 0.5)
+            if args.complete_games and args.val_cal_every > 0 and (it == start_it + 1 or it % args.val_cal_every == 0):
+                cal = compute_isotonic_wld_calibration(
+                    cg_data["probs"], cg_data["start"], cg_data["length"], cg_data["reward"],
+                )
+                if cal.get("n", 0) > 0:
+                    cal_pct = 100.0 * cal["cal_kl"] / max(cal["raw_bce"], 1e-6)
+                    log(
+                        out_dir,
+                        f"val_iso_cal iter {it} (N={cal['n']:,} held-out, D=0.5): "
+                        f"raw_bce {cal['raw_bce']:.4f} | iso_H {cal['iso_H']:.4f} (iso_bce {cal['iso_bce']:.4f}) | "
+                        f"cal_KL {cal['cal_kl']:.5f} ({cal_pct:.2f}% of raw, gap {cal['bce_gap']:+.5f}) | "
+                        f"ece_iso {cal['ece_iso']:.4f} | skill {cal['skill']:.4f}",
+                    )
 
             state = {
                 "iteration": it, "seen": seen, "games": total_games,
@@ -3321,12 +3460,12 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "lr_schedule", "start_step", "schedule_decisions", "lr_coef", "lr_decay", "lr_init", "lr_ceil", "lr_floor", "lr_warmup_iters",
         "desired_kl", "kl_lr_factor", "kl_high_mult", "kl_low_mult",
         "magnet_kind", "magnet_coef", "magnet_decay", "magnet_ceil", "magnet_floor", "magnet_fixed",
-        "clip", "dual_clip", "rnad_eta", "rnad_every", "policy_coef", "vf_coef", "kl_coef", "q_coef", "q_td_mix", "pp_w", "bel_w",
+        "clip", "dual_clip", "rnad_eta", "rnad_every", "policy_coef", "vf_coef", "val_rank_w", "kl_coef", "q_coef", "q_td_mix", "pp_w", "bel_w",
         "gamma", "td_lambda", "gae_lambda", "timeout_loss", "adv_winsor", "adv_target_rms",
         "adv_filt_mode", "val_unfiltered", "q_spread_keep", "q_spread_floor", "q_spread_warmup",
         "ht_top_frac", "ht_low_frac", "adv_filt_rate", "adv_filt_thresh",
         "pool_frac", "pool_size", "pool_every", "pool_switch_every",
-        "ema", "iterations", "save_every", "log_grad_split_every",
+        "ema", "iterations", "save_every", "log_grad_split_every", "val_cal_every",
         "cooldown_from", "cooldown_iters", "cooldown_save_every", "stop_after_cooldown", "swa_last",
     },
     "eval": {"every", "games", "final_games", "opponents"},
@@ -3552,6 +3691,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--rnad-every", type=int, default=200)
     ap.add_argument("--policy-coef", type=float, default=1.0)
     ap.add_argument("--vf-coef", type=float, default=1.0)
+    ap.add_argument("--val-rank-w", type=float, default=0.0)
     ap.add_argument("--kl-coef", type=float, default=0.10)
     ap.add_argument("--q-coef", type=float, default=1.0)
     ap.add_argument("--q-td-mix", type=float, default=0.0)
@@ -3601,6 +3741,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--eval-games", type=int, default=2000)
     ap.add_argument("--eval-opponent", action="append", default=None)
     ap.add_argument("--log-grad-split-every", type=int, default=50)
+    ap.add_argument("--val-cal-every", type=int, default=100)
     ap.add_argument("--compile", choices=["auto", "on", "off"], default="auto")
     ap.add_argument("--device", default="")
     ap.add_argument("--seed", type=int, default=0)
