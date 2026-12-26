@@ -1040,6 +1040,122 @@ def test_9_oak_tiny_1m_models_distill_rl_and_search():
     print("[PASS] test_9 OakNano-1M & OakPerceiver-1M (params, 0.00 leak, S_4xS_5xS_6, Muon, soft-KL distill, RL, eval & search)!")
 
 
+def test_10_stage2_pool_and_val_unfiltered():
+    """Verify Stage 2 upgrades: (1) decoupled val_unfiltered gradients, (2) historical own-run pool in CompleteGameCollector
+    with recurrent hist_gru_d>0 & zero test baselines, and (3) v13_oak_v4_stage2.toml strict parsing."""
+    import tempfile
+    from dataclasses import asdict
+    from pathlib import Path
+    import torch.nn.functional as F
+    from train_v13_oak import (
+        CompleteGameCollector,
+        _safe_policy_probs,
+        _seed_historical_pool,
+        build_bptt_chunks,
+        complete_game_returns_and_advantages,
+        complete_game_sarsa_targets,
+        flat_rl_step_v13,
+        make_envs,
+        measure_trunk_grad_split,
+        parse_args_with_config,
+    )
+
+    # 10a. Strict TOML parsing of v13_oak_v4_stage2.toml
+    s2_cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "v13_oak_v4_stage2.toml"))
+    assert os.path.isfile(s2_cfg), f"missing config: {s2_cfg}"
+    a2 = parse_args_with_config(["/tmp/v13_v4_s2_test", "--config", s2_cfg, "--mode", "rl"])
+    assert a2.hist_gru_d == 128 and a2.bptt_len == 16
+    assert abs(a2.gae_lambda - 0.80) < 1e-9 and abs(a2.td_lambda - 0.85) < 1e-9
+    assert a2.games_per_iter == 8192 and a2.minibatch == 16384
+    assert abs(a2.pool_frac - 0.20) < 1e-9 and a2.pool_size == 8
+    assert a2.adv_filt_mode == "abs" and a2.val_unfiltered is True
+
+    # 10b. Decoupled val_row_w vs row_w: row_w=0 + val_row_w=1 gives ZERO policy grad & NONZERO value+Q grad!
+    torch.manual_seed(1010)
+    ids, floats, legal = _make_realistic_obs(B=8, seed=1010)
+    cfg_r = OakRby5Config(d=64, layers=2, heads=4, ff=128, emb=16, pair_bias=True, extra_obs_v2=True, q_head=True, pp_aux=False, belief_head=False, hist_gru_d=32)
+    m = OakRby5Model(cfg_r).train()
+    act = legal.float().argmax(dim=-1)
+    _, slp, _ = _safe_policy_probs(torch.randn(8, 9), legal > 0)
+    adv = torch.randn(8)
+    tgt_v = F.softmax(torch.randn(8, 3), dim=-1)
+    q_tgt = torch.full((8,), 0.5)
+    w_zero = torch.zeros(8)
+    w_ones = torch.ones(8)
+    gs = measure_trunk_grad_split(
+        m, ids, floats, legal, act, slp, adv, tgt_v, q_tgt,
+        None, None, None, None, None,
+        amp=False, clip=0.20, kl_coef=0.10, magnet_t=torch.tensor(0.005),
+        q_coef=1.0, pp_w=0.0, bel_w=0.0,
+        row_w=w_zero, val_row_w=w_ones,
+    )
+    assert gs["p"] == 0.0 and gs["v"] > 0.0 and gs["q"] > 0.0, gs
+    assert gs["hist_p"] == 0.0 and gs["hist_v"] > 0.0 and gs["hist_q"] > 0.0, gs
+    # Also verify flat_rl_step_v13 with row_w=0, val_row_w=1 produces finite loss and zero NaN
+    loss_u, _ = flat_rl_step_v13(
+        m, ids, floats, legal, act, slp, adv, tgt_v, q_tgt, w_zero,
+        None, None, None, None, None,
+        amp=False, clip=0.20, policy_coef=1.0, vf_coef=1.0, kl_coef=0.10,
+        magnet_t=torch.tensor(0.005), q_coef=1.0, pp_w=0.0, bel_w=0.0,
+        val_row_w=w_ones,
+    )
+    assert torch.isfinite(loss_u) and loss_u.item() > 0.0
+    loss_u.backward()
+
+    # 10c. _seed_historical_pool loads strictly own-run `ema_*.pt` <= max_iter (ignores other .pt files!)
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        for it_n in (100, 200, 300, 500):
+            torch.save({"cfg": asdict(cfg_r), "ema": m.state_dict()}, td_p / f"ema_{it_n}.pt")
+        # Distractor baseline checkpoint must NEVER be picked up!
+        torch.save({"cfg": asdict(cfg_r), "ema": m.state_dict()}, td_p / "v11_swa.pt")
+        torch.save({"cfg": asdict(cfg_r), "ema": m.state_dict()}, td_p / "swa.pt")
+        pool_m = OakRby5Model(cfg_r).eval()
+        snaps = _seed_historical_pool(td_p, pool_m, max_iter=300, max_snaps=2)
+        assert [s[0] for s in snaps] == [200, 300], [s[0] for s in snaps]
+
+    # 10d. Live CompleteGameCollector with recurrent pool_opp (pool_frac=0.50) + PLR + val_unfiltered BPTT chunks!
+    repo = Path(__file__).resolve().parents[2]
+    tables = str(repo / "selfplay/data/tables")
+    teams_dir = str(repo / "selfplay/teams/superpool/gen1ou")
+    if Path(tables).is_dir() and Path(teams_dir).is_dir():
+        envs = make_envs(8, 2, 707, tables, (teams_dir,), lanes=2, max_turns=40)
+        pool_opp = OakRby5Model(cfg_r).eval()
+        col = CompleteGameCollector(
+            envs, torch.device("cpu"), cfg_r, at_cap="draw", max_turns=40,
+            midgame_reset_frac=0.20, midgame_cap=32, seed=707,
+        )
+        try:
+            cg_data, cstats = col.run(
+                m.eval(), amp=False, gen=torch.Generator().manual_seed(707),
+                games_per_iter=8, pool_opp=pool_opp, pool_frac=0.50,
+            )
+            assert cstats["pool_games"] > 0 and cg_data["ids"].shape[0] > 0, cstats
+            # Verify h_opp was actively updated for opponent rows
+            assert any(h.abs().sum().item() > 0.0 for h in col.h_opp), "pool_opp recurrent state never updated!"
+            # Verify build_bptt_chunks with val_unfiltered=True keeps 100% valid rows in val_w while filtering row_w
+            f_tv, f_adv = complete_game_returns_and_advantages(
+                cg_data["probs"], cg_data["start"], cg_data["length"],
+                cg_data["reward"], cg_data["truncated"], td_lambda=0.85, gae_lambda=0.80,
+            )
+            f_qt, _ = complete_game_sarsa_targets(
+                cg_data["q_exp"], cg_data["q_pick"], cg_data["start"],
+                cg_data["length"], cg_data["reward"], cg_data["truncated"],
+            )
+            n_d = int(cg_data["ids"].shape[0])
+            kept_half = torch.arange(0, n_d, 2)
+            chunks = build_bptt_chunks(
+                cg_data, f_adv, f_tv, f_qt, kept_half, torch.ones(kept_half.numel()),
+                seq_len=8, device=torch.device("cpu"), val_unfiltered=True,
+            )
+            assert int(chunks["val_w"].sum().item()) == n_d
+            assert int(chunks["row_w"].sum().item()) == int(kept_half.numel())
+        finally:
+            col.close()
+
+    print("[PASS] test_10 Stage-2 upgrades (val_unfiltered, recurrent historical own-run pool, v13_oak_v4_stage2.toml)!")
+
+
 if __name__ == "__main__":
     test_1_params_and_fast_paths()
     test_2_permutation_equivariance()
@@ -1050,4 +1166,5 @@ if __name__ == "__main__":
     test_7_extra_obs_v2_shrink_perturb_and_eg1v1()
     test_8_recurrent_hist_gru_and_plr_midgame_curriculum()
     test_9_oak_tiny_1m_models_distill_rl_and_search()
+    test_10_stage2_pool_and_val_unfiltered()
     print("\nALL v13 OAK TESTS PASSED!")
