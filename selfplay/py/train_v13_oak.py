@@ -2513,6 +2513,10 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
             lr = args.distill_lr_min + 0.5 * (args.distill_lr - args.distill_lr_min) * (1.0 + math.cos(math.pi * prog))
             if it <= 5:
                 lr *= 0.2 + 0.8 * (it / 5.0)
+            in_opt_warmup = opt_warmup_total > 0 and opt_warmup_done < opt_warmup_total
+            if in_opt_warmup:
+                w_prog = float(opt_warmup_done + 1) / float(opt_warmup_total)
+                lr = lr * (0.05 + 0.95 * w_prog)
             set_opt_lr(opt, lr, args.optimizer)
 
             perm = torch.randperm(n_dec, generator=gen, device=device)
@@ -2810,6 +2814,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     adaptive_lr = max(float(args.lr_floor), min(float(args.lr_ceil), adaptive_lr))
     kl_low_streak = 0
     kl_high_streak = 0
+    opt_warmup_total = 0
+    opt_warmup_done = 0
     latest_path = out_dir / "latest.pt"
     resumed = False
 
@@ -2817,9 +2823,11 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         ck = torch.load(latest_path, map_location="cpu", weights_only=False)
         model.load_state_dict(ck["model"])
         ema.load_state_dict(ck.get("ema", ck["model"]))
+        opt_loaded = False
         if "opt" in ck and not args.fresh_opt:
             try:
                 opt.load_state_dict(ck["opt"])
+                opt_loaded = True
             except Exception as e:
                 log(out_dir, f"WARNING: fresh optimizer on resume ({e})")
         st = ck.get("state", {})
@@ -2830,8 +2838,14 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             adaptive_lr = max(float(args.lr_floor), min(float(args.lr_ceil), float(st["adaptive_lr"])))
         kl_low_streak = int(st.get("kl_low_streak", 0))
         kl_high_streak = int(st.get("kl_high_streak", 0))
+        opt_warmup_total = int(st.get("opt_warmup_total", 0))
+        opt_warmup_done = int(st.get("opt_warmup_done", 0))
+        if not opt_loaded and opt_warmup_total <= 0:
+            opt_warmup_total = 50
+            opt_warmup_done = 0
         resumed = True
-        log(out_dir, f"resumed v13 RL at iter {start_it} ({seen:,} dec, {total_games:,} games, adapt_lr={adaptive_lr:.2e})")
+        warm_note = f", opt_warmup={opt_warmup_done}/{opt_warmup_total}" if opt_warmup_done < opt_warmup_total else ""
+        log(out_dir, f"resumed v13 RL at iter {start_it} ({seen:,} dec, {total_games:,} games, adapt_lr={adaptive_lr:.2e}{warm_note})")
     elif args.init:
         ck = torch.load(args.init, map_location="cpu", weights_only=False)
         sd = ck.get("ema") or ck["model"]
@@ -3227,6 +3241,10 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 magnet_fixed=args.magnet_fixed,
                 cooldown_from=args.cooldown_from, cooldown_iters=args.cooldown_iters,
             )
+            in_opt_warmup = opt_warmup_total > 0 and opt_warmup_done < opt_warmup_total
+            if in_opt_warmup:
+                w_prog = float(opt_warmup_done + 1) / float(opt_warmup_total)
+                lr = lr * (0.05 + 0.95 * w_prog)
             set_opt_lr(opt, lr, args.optimizer)
             magnet_t = torch.tensor(magnet, dtype=torch.float32, device=device)
 
@@ -3514,7 +3532,11 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             cur_dkl = effective_desired_kl(
                 it, args.desired_kl, args.desired_kl_end, args.cooldown_from, args.cooldown_iters,
             )
-            if args.lr_schedule == "adaptive" and (not in_cd or use_kl_cd) and it > args.lr_warmup_iters and opt_steps > 0:
+            if in_opt_warmup and opt_steps > 0:
+                opt_warmup_done += 1
+                kl_low_streak = 0
+                kl_high_streak = 0
+            elif args.lr_schedule == "adaptive" and (not in_cd or use_kl_cd) and it > args.lr_warmup_iters and opt_steps > 0:
                 adaptive_lr, kl_low_streak, kl_high_streak = step_adaptive_lr(
                     adaptive_lr,
                     kl_ctrl,
@@ -3537,6 +3559,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             klt_str = f"(tgt={cur_dkl:.4f})" if (in_cd and use_kl_cd) else ""
             cap_n = int(cstats.get("capped", 0))
             cap_str = f", cap={cap_n}({100.0 * cap_n / max(cstats['games'], 1):.1f}%)" if args.complete_games else ""
+            lr_w_str = f"(w{opt_warmup_done}/{opt_warmup_total})" if in_opt_warmup else ""
             log(
                 out_dir,
                 f"iter {it} dec {n_dec:,} (kept {n_kept:,}, {args.adv_filt_mode}, rms={raw_adv_rms:.3f}->{kept_adv_rms:.2f}) "
@@ -3545,7 +3568,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 f"pp {avg.get('pp', 0):.4f} bel {avg.get('bel', 0):.4f} | "
                 f"H {avg.get('H', 0):.3f} Hn {avg.get('Hn', 0):.3f} p99 {100*avg.get('p99', 0):.1f}% "
                 f"clip {avg.get('clip', 0):.3f} KL {kl_step:.4f}/{kl_iter:.4f}{klt_str}{rnad_str} mag {magnet:.4f} gn {grad_norm_sum/max(opt_steps,1):.2f} | "
-                f"lr {lr:.2e} steps {opt_steps} | act {t1-t0:.1f}s tr {t2-t1:.1f}s(p={t_prep_done-t1:.1f},r={t_ref_done-t_prep_done:.1f},b={t2-t_ref_done:.1f}) mem {mem_gb:.1f}GiB"
+                f"lr {lr:.2e}{lr_w_str} steps {opt_steps} | act {t1-t0:.1f}s tr {t2-t1:.1f}s(p={t_prep_done-t1:.1f},r={t_ref_done-t_prep_done:.1f},b={t2-t_ref_done:.1f}) mem {mem_gb:.1f}GiB"
                 f"{gpu_str}{g_str}{eg_str}{plr_str}{pool_str}{exp3_str}",
             )
 
@@ -3569,6 +3592,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 "iteration": it, "seen": seen, "games": total_games,
                 "sched_step": sched_step, "adaptive_lr": adaptive_lr,
                 "kl_low_streak": kl_low_streak, "kl_high_streak": kl_high_streak,
+                "opt_warmup_total": opt_warmup_total, "opt_warmup_done": opt_warmup_done,
             }
             cd_last = bool(args.stop_after_cooldown and args.cooldown_from > 0 and it >= args.cooldown_from + args.cooldown_iters - 1)
             save_every_cur = args.cooldown_save_every if in_cd else args.save_every
@@ -3604,6 +3628,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             state = {
                 "iteration": last_done_it, "seen": seen, "games": total_games,
                 "adaptive_lr": adaptive_lr, "kl_low_streak": kl_low_streak, "kl_high_streak": kl_high_streak,
+                "opt_warmup_total": opt_warmup_total, "opt_warmup_done": opt_warmup_done,
             }
             payload = {
                 "cfg": asdict(cfg), "model": model.state_dict(), "ema": ema.state_dict(),

@@ -16,7 +16,7 @@ from pathlib import Path
 import torch
 
 
-def rewind_rl_dir(rl_dir: Path, target_iter: int) -> Path:
+def rewind_rl_dir(rl_dir: Path, target_iter: int, *, warmup_iters: int = 50) -> Path:
     src = rl_dir / f"ema_{target_iter}.pt"
     if not src.is_file():
         raise FileNotFoundError(f"Target checkpoint not found: {src}")
@@ -43,6 +43,8 @@ def rewind_rl_dir(rl_dir: Path, target_iter: int) -> Path:
     st["iteration"] = int(target_iter)
     st["kl_low_streak"] = 0
     st["kl_high_streak"] = 0
+    st["opt_warmup_total"] = max(0, int(warmup_iters))
+    st["opt_warmup_done"] = 0
 
     payload = {
         "cfg": ck["cfg"],
@@ -69,8 +71,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Rewind a v13 RL output directory to ema_<iter>.pt")
     ap.add_argument("rl_dir", type=Path, help="Path to RL checkpoint directory (e.g. /root/work/.../rl)")
     ap.add_argument("target_iter", type=int, help="Target EMA iteration to rewind to (e.g. 4200)")
+    ap.add_argument("--warmup-iters", type=int, default=50, help="Linear LR warmup iterations to warm up fresh AdamW moments (default: 50)")
     args = ap.parse_args()
-    rewind_rl_dir(args.rl_dir, args.target_iter)
+    rewind_rl_dir(args.rl_dir, args.target_iter, warmup_iters=args.warmup_iters)
 
 
 if __name__ == "__main__":
