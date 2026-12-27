@@ -105,7 +105,7 @@ eg_rescore = 10000
 ovo_per_step = 32
 
 minibatch = 16384
-microbatch = 8192
+microbatch = 4096
 optimizer = "adamw"
 weight_decay = 1.0e-4
 muon_lr_ratio = 0.5

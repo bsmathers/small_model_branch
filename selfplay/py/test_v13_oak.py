@@ -1070,7 +1070,7 @@ def test_10_stage2_pool_and_val_unfiltered():
     a2 = parse_args_with_config(["/tmp/v13_v4_s2_test", "--config", s2_cfg, "--mode", "rl"])
     assert a2.hist_gru_d == 128 and a2.bptt_len == 8
     assert abs(a2.gae_lambda - 0.50) < 1e-9 and abs(a2.td_lambda - 0.65) < 1e-9
-    assert a2.games_per_iter == 8192 and a2.minibatch == 16384 and a2.microbatch == 8192 and a2.games == 8192
+    assert a2.games_per_iter == 8192 and a2.minibatch == 16384 and a2.microbatch == 4096 and a2.games == 8192
     assert abs(a2.pool_frac - 0.10) < 1e-9 and a2.pool_size == 8 and a2.pool_every == 50
     assert a2.adv_filt_mode == "abs" and a2.val_unfiltered is True
     assert a2.at_cap == "bootstrap"
