@@ -86,7 +86,7 @@ games = 4096
 turns = 32
 complete_games = true
 games_per_iter = 8192
-at_cap = "draw"
+at_cap = "bootstrap"
 
 shrink_alpha = 0.80
 perturb_beta = 0.20

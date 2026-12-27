@@ -1497,6 +1497,7 @@ class CompleteGameBuffer:
         self.done_outcome: list[int] = []
         self.done_capped: list[bool] = []
         self.drop_seq: list[int] = []
+        self.n_capped: int = 0
 
     @property
     def n_done(self) -> int:
@@ -1554,6 +1555,8 @@ class CompleteGameBuffer:
             seq = int(self.game_seq[g].item())
             out = int(outcome_h[lg].item())
             capped = (out == 0) and (prev_turn_h is not None and int(prev_turn_h[lg].item()) + 1 >= self.max_turns)
+            if capped:
+                self.n_capped += 1
             if capped and self.at_cap == "drop":
                 self.drop_seq.append(seq)
             else:
@@ -1572,6 +1575,7 @@ class CompleteGameBuffer:
             self.done_outcome.clear()
             self.done_capped.clear()
             self.drop_seq.clear()
+            self.n_capped = 0
             return {}
 
         cat = {k: torch.cat([c[k] for c in self.chunks], dim=0) for k in self.COLS}
@@ -1609,6 +1613,7 @@ class CompleteGameBuffer:
         self.done_outcome.clear()
         self.done_capped.clear()
         self.drop_seq.clear()
+        self.n_capped = 0
 
         if not bool(is_done.any()):
             return {}
@@ -1951,6 +1956,7 @@ class CompleteGameCollector:
                 torch.cat(team_out_list, dim=0),
             )
 
+        n_capped = int(self.buf.n_capped)
         data = self.buf.take()
         plr_size = sum(a.size for a in self.plr_archives) if self.plr_archives is not None else 0
         plr_mean_s = (
@@ -1959,7 +1965,7 @@ class CompleteGameCollector:
             else 0.0
         )
         stats = {
-            "games": total_ended, "turns": turns_run, "pool_wins": pool_wins, "pool_games": pool_games,
+            "games": total_ended, "capped": n_capped, "turns": turns_run, "pool_wins": pool_wins, "pool_games": pool_games,
             "plr_size": plr_size, "plr_restored": total_restored, "plr_mean_s": plr_mean_s,
         }
         return data, stats
@@ -2481,12 +2487,15 @@ def compute_isotonic_wld_calibration(
     starts: torch.Tensor,
     lengths: torch.Tensor,
     rewards: torch.Tensor,
+    truncated: torch.Tensor | None = None,
     *,
     n_bins: int = 2048,
 ) -> dict[str, float]:
     """Out-of-sample Pool-Adjacent-Violators (PAV) isotonic calibration decomposition of WLD (treating D as 0.5).
 
-    Splits strictly by trajectory (first half fit, second half eval) so there is zero overfitting, and decomposes:
+    Excludes truncated (turn-capped bootstrapped) trajectories when `truncated` is provided so non-terminal
+    bootstrapped games are never scored as fake 0.5 draws. Splits strictly by trajectory (first half fit,
+    second half eval) so there is zero overfitting, and decomposes:
         raw_bce ≈ iso_H (lack of skill + irreducible RNG noise) + cal_KL (pure monotone miscalibration).
     """
     M = int(starts.numel())
@@ -2497,14 +2506,20 @@ def compute_isotonic_wld_calibration(
     st_np = starts.cpu().numpy()
     ln_np = lengths.cpu().numpy()
     rw_np = rewards.cpu().numpy().astype(np.float64)
-    y_all = np.empty(len(p_hat), dtype=np.float64)
-    for s, l, r in zip(st_np, ln_np, rw_np):
-        y_all[s : s + l] = 0.5 * (r + 1.0)
+    if truncated is not None:
+        keep_m = ~truncated.bool().cpu().numpy()
+        st_np = st_np[keep_m]
+        ln_np = ln_np[keep_m]
+        rw_np = rw_np[keep_m]
+        M = int(len(st_np))
+        if M < 4:
+            return {"n": 0}
 
     mid_m = M // 2
-    split_pos = int(st_np[mid_m])
-    p_fit, y_fit = p_hat[:split_pos], y_all[:split_pos]
-    p_ev, y_ev = p_hat[split_pos:], y_all[split_pos:]
+    p_fit = np.concatenate([p_hat[s : s + l] for s, l in zip(st_np[:mid_m], ln_np[:mid_m])])
+    y_fit = np.concatenate([np.full(int(l), 0.5 * (r + 1.0), dtype=np.float64) for l, r in zip(ln_np[:mid_m], rw_np[:mid_m])])
+    p_ev = np.concatenate([p_hat[s : s + l] for s, l in zip(st_np[mid_m:], ln_np[mid_m:])])
+    y_ev = np.concatenate([np.full(int(l), 0.5 * (r + 1.0), dtype=np.float64) for l, r in zip(ln_np[mid_m:], rw_np[mid_m:])])
     if len(p_fit) < 32 or len(p_ev) < 32:
         return {"n": 0}
 
@@ -3375,10 +3390,12 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             rnad_str = f" kl_ref {avg.get('kl_ref', 0):.4f}" if args.rnad_eta > 0.0 else ""
             vrk_m_str = f" vrk {avg.get('vrk', 0):.4f}" if args.val_rank_w > 0.0 else ""
             klt_str = f"(tgt={cur_dkl:.4f})" if (in_cd and use_kl_cd) else ""
+            cap_n = int(cstats.get("capped", 0))
+            cap_str = f", cap={cap_n}({100.0 * cap_n / max(cstats['games'], 1):.1f}%)" if args.complete_games else ""
             log(
                 out_dir,
                 f"iter {it} dec {n_dec:,} (kept {n_kept:,}, {args.adv_filt_mode}, rms={raw_adv_rms:.3f}->{kept_adv_rms:.2f}) "
-                f"games {cstats['games']:,} ({cstats['games']/dt_tot:.0f} g/s, {n_dec/dt_tot:,.0f} dec/s) | "
+                f"games {cstats['games']:,} ({cstats['games']/dt_tot:.0f} g/s, {n_dec/dt_tot:,.0f} dec/s{cap_str}) | "
                 f"vce {avg.get('val', 0):.4f}{vrk_m_str} qce {avg.get('q', 0):.4f}(r={q_cor:+.2f},sp={q_sp_mean:.3f}) "
                 f"pp {avg.get('pp', 0):.4f} bel {avg.get('bel', 0):.4f} | "
                 f"H {avg.get('H', 0):.3f} Hn {avg.get('Hn', 0):.3f} p99 {100*avg.get('p99', 0):.1f}% "
@@ -3391,6 +3408,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             if args.complete_games and args.val_cal_every > 0 and (it == start_it + 1 or it % args.val_cal_every == 0):
                 cal = compute_isotonic_wld_calibration(
                     cg_data["probs"], cg_data["start"], cg_data["length"], cg_data["reward"],
+                    cg_data.get("truncated"),
                 )
                 if cal.get("n", 0) > 0:
                     cal_pct = 100.0 * cal["cal_kl"] / max(cal["raw_bce"], 1e-6)

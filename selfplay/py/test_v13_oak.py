@@ -1073,11 +1073,13 @@ def test_10_stage2_pool_and_val_unfiltered():
     assert a2.games_per_iter == 8192 and a2.minibatch == 16384
     assert abs(a2.pool_frac - 0.10) < 1e-9 and a2.pool_size == 8 and a2.pool_every == 50
     assert a2.adv_filt_mode == "abs" and a2.val_unfiltered is True
+    assert a2.at_cap == "bootstrap"
     assert a2.val_rank_w == 0.0 and a2.val_cal_every == 100 and a2.eval_every == 100
 
     pb_cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "v13_oak_v4_phaseB.toml"))
     assert os.path.isfile(pb_cfg), f"missing config: {pb_cfg}"
     ab = parse_args_with_config(["/tmp/v13_v4_pb_test", "--config", pb_cfg, "--mode", "rl"])
+    assert ab.at_cap == "bootstrap"
     assert abs(ab.desired_kl - 0.0045) < 1e-9 and abs(ab.desired_kl_end - 0.0010) < 1e-9
     assert abs(ab.mutated_frac - 0.05) < 1e-9 and abs(ab.random_frac - 0.05) < 1e-9
     assert ab.cooldown_iters == 200 and ab.cooldown_save_every == 25 and ab.stop_after_cooldown is True
@@ -1142,6 +1144,43 @@ def test_10_stage2_pool_and_val_unfiltered():
     cal_bad = compute_isotonic_wld_calibration(pr_bad, st_c, ln_c, rw_t, n_bins=256)
     assert cal_bad["cal_kl"] > 0.05 and cal_good["cal_kl"] < 0.02, (cal_good, cal_bad)
     assert abs(cal_bad["iso_bce"] - cal_good["iso_bce"]) < 0.03, (cal_good, cal_bad)  # same ranking skill!
+
+    # 10b3. Truncated (capped bootstrapped) trajectories MUST be excluded from isotonic calibration & bootstrapped in CompleteGameBuffer!
+    pr_mix = torch.cat([pr_good, torch.tensor([[0.99, 0.005, 0.005]] * 400, dtype=torch.float32)], dim=0)
+    rw_mix = torch.cat([rw_t, torch.zeros(400, dtype=torch.int8)], dim=0)  # fake 0.5 draws if not excluded!
+    st_mix = torch.arange(n_traj + 400, dtype=torch.long)
+    ln_mix = torch.ones(n_traj + 400, dtype=torch.long)
+    tr_mix = torch.cat([torch.zeros(n_traj, dtype=torch.bool), torch.ones(400, dtype=torch.bool)], dim=0)
+    cal_excl = compute_isotonic_wld_calibration(pr_mix, st_mix, ln_mix, rw_mix, tr_mix, n_bins=256)
+    assert cal_excl["n"] == cal_good["n"] and abs(cal_excl["raw_bce"] - cal_good["raw_bce"]) < 1e-9, (cal_excl, cal_good)
+
+    buf_b = CompleteGameBuffer(n_games=2, at_cap="bootstrap", max_turns=10)
+    m_all = torch.tensor([True, True, True, True], dtype=torch.bool)
+    buf_b.add_step(
+        0, 2, m_all,
+        torch.zeros((4, IDS_DIM), dtype=torch.int16),
+        torch.zeros((4, FLOATS_DIM), dtype=torch.float16),
+        torch.ones((4, 9), dtype=torch.uint8),
+        torch.zeros((4,), dtype=torch.int16),
+        torch.zeros((4, 9), dtype=torch.float32),
+        torch.tensor([[0.8, 0.15, 0.05], [0.15, 0.8, 0.05], [0.2, 0.75, 0.05], [0.75, 0.2, 0.05]], dtype=torch.float16),
+        torch.tensor([0.82, 0.18, 0.22, 0.78], dtype=torch.float32),
+        torch.tensor([0.82, 0.18, 0.22, 0.78], dtype=torch.float32),
+        torch.zeros((4,), dtype=torch.float32),
+    )
+    # Game 0 wins (+1) at turn 5; Game 1 hits turn cap (outcome=0, prev_turn=10) -> MUST be flagged truncated=True!
+    buf_b.end_games(0, torch.tensor([True, True]), torch.tensor([1, 0], dtype=torch.int8), torch.tensor([5, 10], dtype=torch.int16))
+    assert buf_b.n_capped == 1
+    db = buf_b.take()
+    assert buf_b.n_capped == 0
+    assert db["truncated"].tolist() == [False, False, True, True], db["truncated"].tolist()
+    tv_b, adv_b = complete_game_returns_and_advantages(
+        db["probs"], db["start"], db["length"], db["reward"], db["truncated"], td_lambda=0.65, gae_lambda=0.50,
+    )
+    qt_b, _ = complete_game_sarsa_targets(db["q_exp"], db["q_pick"], db["start"], db["length"], db["reward"], db["truncated"])
+    # Game 1 (rows 2, 3) is capped-bootstrapped -> retains its own V(s) & q_exp, zero fake Draw pull & zero terminal adv!
+    assert abs(adv_b[2].item()) < 1e-6 and abs(adv_b[3].item()) < 1e-6, adv_b
+    assert abs(tv_b[2, 2].item() - 0.05) < 1e-3 and abs(qt_b[2].item() - 0.22) < 1e-5, (tv_b[2], qt_b[2])
 
     # 10c. _seed_historical_pool loads strictly own-run `ema_*.pt` <= max_iter (ignores other .pt files!)
     with tempfile.TemporaryDirectory() as td:
