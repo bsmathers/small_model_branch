@@ -43,6 +43,11 @@ class _SwiGLUResidualTransition(nn.Module):
         nn.init.zeros_(self.w_out.weight)
 
     def forward(self, z: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        # Match weight dtype when called outside autocast (e.g. bf16 cls/act_tokens from autocast forward)
+        if not torch.is_autocast_enabled():
+            dt = self.w_gate.weight.dtype
+            z = z.to(dt)
+            cond = cond.to(dt)
         z_n = self.in_norm(z)
         c_n = self.cond_norm(cond)
         inp = torch.cat([z_n, c_n], dim=-1)
@@ -112,10 +117,12 @@ class ActionJepaHead(nn.Module):
         return self.transition(z_exp, act_tokens)
 
     def project(self, z: torch.Tensor) -> torch.Tensor:
+        if not torch.is_autocast_enabled():
+            z = z.to(self.projector[0].weight.dtype)
         return self.projector(z)
 
     def predict_proj(self, z: torch.Tensor) -> torch.Tensor:
-        return self.predictor(self.projector(z))
+        return self.predictor(self.project(z))
 
     def refine_value(
         self,
@@ -180,8 +187,8 @@ def compute_jepa_multistep_loss(
       total_loss, metrics_dict (all GPU scalar tensors, zero host sync)
     """
     K = int(ema_proj_targets.shape[1])
-    z = grad_scale(cls_t, trunk_scale)
-    u0 = grad_scale(act_tok_t, trunk_scale)
+    z = grad_scale(cls_t.float(), trunk_scale)
+    u0 = grad_scale(act_tok_t.float(), trunk_scale)
 
     dyn_sum = cls_t.new_zeros((), dtype=torch.float32)
     veq_sum = cls_t.new_zeros((), dtype=torch.float32)

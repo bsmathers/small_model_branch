@@ -161,6 +161,13 @@ def test_2_multistep_jepa_loss_and_grad_budget():
     assert m.jepa_head.transition.w_out.weight.grad.abs().sum().item() > 0.0
     assert m.jepa_head.val_refine_gate.grad is not None
 
+    # 2b. Verify bf16 cls/act_tokens outside autocast (exact CUDA amp path!) work with zero dtype error
+    l_bf16, _ = compute_jepa_multistep_loss(
+        m.jepa_head, m.value_head, aux_e["cls"].bfloat16(), u_e.bfloat16(),
+        ema_proj.half(), ema_act.half(), tgt_vf, valid_f, trunk_scale=0.15,
+    )
+    assert torch.isfinite(l_bf16)
+
     print(f"[PASS] test_2 K=2 JEPA PPO loss + exact trunk grad budget (ratio={ratio:.4f}, jepa_loss={met['jepa'].item():.4f})")
 
 

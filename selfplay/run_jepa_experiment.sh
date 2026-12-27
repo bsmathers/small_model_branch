@@ -62,7 +62,9 @@ DEPS_DIR="/root/work/deps" PYTHON="$PYTHON" bash selfplay/bootstrap.sh
 
 # 2. Arm B: Offline counterfactual JEPA world model + strictly-public 1-ply arena on Control ema_150.pt
 say "Step 2/4 [Arm B]: Offline Counterfactual JEPA World Model on Control ($CTRL_CKPT)..."
-if [ -f "$CTRL_CKPT" ]; then
+if [ -f "$JEPA_OUT/armB_ctrl_jepa_wm.pt" ]; then
+  echo "Arm B already completed ($JEPA_OUT/armB_ctrl_jepa_wm.pt exists); skipping to Arm A."
+elif [ -f "$CTRL_CKPT" ]; then
   "$PYTHON" selfplay/py/train_jepa_search.py \
     --ckpt "$CTRL_CKPT" \
     --opp "$OPP_CKPT" \
