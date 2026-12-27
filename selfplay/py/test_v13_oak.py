@@ -1063,7 +1063,7 @@ def test_10_stage2_pool_and_val_unfiltered():
     )
 
     # 10a. Strict TOML parsing of v13_oak_v4_stage2.toml & v13_oak_v4_phaseB.toml + adaptive KL-target cooldown math
-    from train_v13_oak import effective_desired_kl, lr_and_magnet_v13
+    from train_v13_oak import effective_desired_kl, lr_and_magnet_v13, step_adaptive_lr
 
     s2_cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "v13_oak_v4_stage2.toml"))
     assert os.path.isfile(s2_cfg), f"missing config: {s2_cfg}"
@@ -1075,6 +1075,29 @@ def test_10_stage2_pool_and_val_unfiltered():
     assert a2.adv_filt_mode == "abs" and a2.val_unfiltered is True
     assert a2.at_cap == "bootstrap"
     assert a2.val_rank_w == 0.0 and a2.val_cal_every == 100 and a2.eval_every == 100
+    assert a2.kl_up_patience == 5 and a2.kl_down_patience == 2 and a2.kl_probe_rows == 32768
+
+    # Verify step_adaptive_lr hysteresis: requires 5 consecutive low KLs to rise, 2 high KLs to drop, immediate on emergency
+    lr_t, ls_t, hs_t = 1e-5, 0, 0
+    for _ in range(4):
+        lr_t, ls_t, hs_t = step_adaptive_lr(lr_t, 0.0020, ls_t, hs_t, desired_kl=0.0045, factor=1.15, high_mult=1.35, low_mult=0.75, up_patience=5, down_patience=2, lr_floor=1e-6, lr_ceil=2e-4)
+        assert abs(lr_t - 1e-5) < 1e-12
+    assert ls_t == 4 and hs_t == 0
+    # Interrupted by one deadband iter -> resets streak
+    lr_t, ls_t, hs_t = step_adaptive_lr(lr_t, 0.0040, ls_t, hs_t, desired_kl=0.0045, factor=1.15, high_mult=1.35, low_mult=0.75, up_patience=5, down_patience=2, lr_floor=1e-6, lr_ceil=2e-4)
+    assert abs(lr_t - 1e-5) < 1e-12 and ls_t == 0 and hs_t == 0
+    # 5 consecutive low iters -> raises once and resets
+    for _ in range(5):
+        lr_t, ls_t, hs_t = step_adaptive_lr(lr_t, 0.0020, ls_t, hs_t, desired_kl=0.0045, factor=1.15, high_mult=1.35, low_mult=0.75, up_patience=5, down_patience=2, lr_floor=1e-6, lr_ceil=2e-4)
+    assert abs(lr_t - 1.15e-5) < 1e-12 and ls_t == 0 and hs_t == 0
+    # 1 moderate high iter -> holds; 2nd consecutive -> drops
+    lr_t, ls_t, hs_t = step_adaptive_lr(lr_t, 0.0070, ls_t, hs_t, desired_kl=0.0045, factor=1.15, high_mult=1.35, low_mult=0.75, up_patience=5, down_patience=2, lr_floor=1e-6, lr_ceil=2e-4)
+    assert abs(lr_t - 1.15e-5) < 1e-12 and hs_t == 1
+    lr_t, ls_t, hs_t = step_adaptive_lr(lr_t, 0.0070, ls_t, hs_t, desired_kl=0.0045, factor=1.15, high_mult=1.35, low_mult=0.75, up_patience=5, down_patience=2, lr_floor=1e-6, lr_ceil=2e-4)
+    assert abs(lr_t - 1e-5) < 1e-12 and hs_t == 0
+    # Huge spike (> 1.5x high threshold = 0.00911) -> immediate drop
+    lr_t, ls_t, hs_t = step_adaptive_lr(lr_t, 0.0120, ls_t, hs_t, desired_kl=0.0045, factor=1.15, high_mult=1.35, low_mult=0.75, up_patience=5, down_patience=2, lr_floor=1e-6, lr_ceil=2e-4)
+    assert abs(lr_t - (1e-5 / 1.15)) < 1e-12 and ls_t == 0 and hs_t == 0
 
     # Verify branchless _sort4_desc matches torch.sort bit-for-bit across random & tied inputs
     from oak_rby5_model import _sort4_desc

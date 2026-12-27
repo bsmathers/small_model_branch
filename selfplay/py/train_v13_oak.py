@@ -101,6 +101,52 @@ def update_adaptive_lr(
     return max(lr_floor, min(lr_ceil, float(lr)))
 
 
+def step_adaptive_lr(
+    lr: float,
+    kl: float,
+    low_streak: int,
+    high_streak: int,
+    *,
+    desired_kl: float = 0.005,
+    factor: float = 1.5,
+    high_mult: float = 2.0,
+    low_mult: float = 0.5,
+    up_patience: int = 5,
+    down_patience: int = 2,
+    emerg_mult: float = 1.5,
+    lr_floor: float = 1e-5,
+    lr_ceil: float = 2e-4,
+) -> tuple[float, int, int]:
+    """Hysteresis-stabilized KL-adaptive LR update.
+
+    Requires `up_patience` consecutive low-KL iterations to raise LR and
+    `down_patience` consecutive high-KL iterations to lower LR, with an
+    immediate safety-valve drop if `kl > desired_kl * high_mult * emerg_mult`.
+    """
+    lr_c = max(lr_floor, min(lr_ceil, float(lr)))
+    if desired_kl <= 0.0 or not math.isfinite(kl):
+        return lr_c, 0, 0
+    up_p = max(1, int(up_patience))
+    dn_p = max(1, int(down_patience))
+    hi_thr = desired_kl * high_mult
+    lo_thr = desired_kl * low_mult
+    emerg_thr = hi_thr * max(1.0, float(emerg_mult))
+
+    if kl > emerg_thr:
+        return max(lr_floor, lr_c / factor), 0, 0
+    if kl > hi_thr:
+        high_streak += 1
+        if high_streak >= dn_p:
+            return max(lr_floor, lr_c / factor), 0, 0
+        return lr_c, 0, high_streak
+    if kl < lo_thr:
+        low_streak += 1
+        if low_streak >= up_p:
+            return min(lr_ceil, lr_c * factor), 0, 0
+        return lr_c, low_streak, 0
+    return lr_c, 0, 0
+
+
 def effective_desired_kl(
     iteration: int,
     desired_kl: float,
@@ -2759,6 +2805,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     total_games = 0
     adaptive_lr = float(args.lr_init) if float(args.lr_init) > 0.0 else float(args.lr_ceil)
     adaptive_lr = max(float(args.lr_floor), min(float(args.lr_ceil), adaptive_lr))
+    kl_low_streak = 0
+    kl_high_streak = 0
     latest_path = out_dir / "latest.pt"
     resumed = False
 
@@ -2777,6 +2825,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         total_games = int(st.get("games", 0))
         if "adaptive_lr" in st and float(st["adaptive_lr"]) > 0.0:
             adaptive_lr = max(float(args.lr_floor), min(float(args.lr_ceil), float(st["adaptive_lr"])))
+        kl_low_streak = int(st.get("kl_low_streak", 0))
+        kl_high_streak = int(st.get("kl_high_streak", 0))
         resumed = True
         log(out_dir, f"resumed v13 RL at iter {start_it} ({seen:,} dec, {total_games:,} games, adapt_lr={adaptive_lr:.2e})")
     elif args.init:
@@ -2907,7 +2957,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     div_str = f" mix(ou={ou_games}/mut={mut_games}/rnd={rnd_games})" if (mut_games > 0 or rnd_games > 0) else ""
     kl_spec = f"{args.desired_kl:g}->{args.desired_kl_end:g}" if args.desired_kl_end > 0.0 else f"{args.desired_kl:g}"
     sched_str = (
-        f"adaptive(kl={kl_spec},x{args.kl_lr_factor:g},lr0={adaptive_lr:.1e})"
+        f"adaptive(kl={kl_spec},x{args.kl_lr_factor:g},up={args.kl_up_patience},dn={args.kl_down_patience},probe={args.kl_probe_rows},lr0={adaptive_lr:.1e})"
         if args.lr_schedule == "adaptive"
         else f"{args.lr_schedule}(s0={args.start_step:g})"
     )
@@ -3369,38 +3419,49 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             grad_norm_sum = float(grad_norm_t.item())
             update_ema(ema, model, args.ema)
             last_done_it = it
-            # Loxias-style post-update end-of-iter KL probe: KL(pi_new || pi_old) on a 4096-row slice
+            # Loxias-style post-update end-of-iter KL probe: KL(pi_new || pi_old) on up to kl_probe_rows rows
             kl_iter = 0.0
             if n_kept > 0 and opt_steps > 0:
+                probe_rows = max(4096, int(args.kl_probe_rows))
                 with torch.no_grad():
                     model.eval()
+                    kl_num_t = torch.zeros((), device=device, dtype=torch.float32)
+                    kl_den_t = torch.zeros((), device=device, dtype=torch.float32)
                     if bptt_chunks is not None:
-                        sl_ck = perm_c[:min(max(1, 4096 // bptt_k), n_chunks)]
-                        ids_k = bptt_chunks["ids"][sl_ck].reshape(-1, bptt_chunks["ids"].shape[-1])
-                        fl_k = bptt_chunks["floats"][sl_ck].reshape(-1, bptt_chunks["floats"].shape[-1])
-                        leg_u8_k = bptt_chunks["legal"][sl_ck].reshape(-1, bptt_chunks["legal"].shape[-1])
-                        slp_k = bptt_chunks["safe_logp"][sl_ck].reshape(-1, bptt_chunks["safe_logp"].shape[-1])
-                        w_k = bptt_chunks["row_w"][sl_ck].reshape(-1)
-                        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                            lg_k, _ = model(
-                                ids_k, fl_k.bfloat16() if amp else fl_k.float(), leg_u8_k,
-                                policy_only=True, h_in=bptt_chunks["h_init"][sl_ck], seq_len=bptt_k,
-                            )
-                        leg_k = leg_u8_k > 0
-                        lp_new = torch.log_softmax(lg_k.float().masked_fill(~leg_k, NEG_LOGIT), dim=-1)
-                        p_new = torch.where(leg_k, lp_new.exp(), torch.zeros_like(lp_new))
-                        kl_rows = torch.where(leg_k, p_new * (lp_new - slp_k.float()), torch.zeros_like(lp_new)).sum(dim=-1)
-                        kl_iter = float(((kl_rows * w_k).sum() / w_k.sum().clamp_min(1e-6)).item())
+                        n_probe_ck = min(max(1, probe_rows // bptt_k), n_chunks)
+                        ck_step = max(1, ub // bptt_k)
+                        for cs in range(0, n_probe_ck, ck_step):
+                            sl_ck = perm_c[cs:min(cs + ck_step, n_probe_ck)]
+                            ids_k = bptt_chunks["ids"][sl_ck].reshape(-1, bptt_chunks["ids"].shape[-1])
+                            fl_k = bptt_chunks["floats"][sl_ck].reshape(-1, bptt_chunks["floats"].shape[-1])
+                            leg_u8_k = bptt_chunks["legal"][sl_ck].reshape(-1, bptt_chunks["legal"].shape[-1])
+                            slp_k = bptt_chunks["safe_logp"][sl_ck].reshape(-1, bptt_chunks["safe_logp"].shape[-1])
+                            w_k = bptt_chunks["row_w"][sl_ck].reshape(-1)
+                            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                                lg_k, _ = model(
+                                    ids_k, fl_k.bfloat16() if amp else fl_k.float(), leg_u8_k,
+                                    policy_only=True, h_in=bptt_chunks["h_init"][sl_ck], seq_len=bptt_k,
+                                )
+                            leg_k = leg_u8_k > 0
+                            lp_new = torch.log_softmax(lg_k.float().masked_fill(~leg_k, NEG_LOGIT), dim=-1)
+                            p_new = torch.where(leg_k, lp_new.exp(), torch.zeros_like(lp_new))
+                            kl_rows = torch.where(leg_k, p_new * (lp_new - slp_k.float()), torch.zeros_like(lp_new)).sum(dim=-1)
+                            kl_num_t = kl_num_t + (kl_rows * w_k).sum()
+                            kl_den_t = kl_den_t + w_k.sum()
                     else:
-                        sl_k = perm[:min(4096, n_kept)]
-                        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                            fl_k = f_fl[sl_k].bfloat16() if amp else f_fl[sl_k].float()
-                            lg_k, _ = model(f_ids[sl_k], fl_k, f_leg[sl_k], policy_only=True)
-                        leg_k = f_leg[sl_k] > 0
-                        lp_new = torch.log_softmax(lg_k.float().masked_fill(~leg_k, NEG_LOGIT), dim=-1)
-                        p_new = torch.where(leg_k, lp_new.exp(), torch.zeros_like(lp_new))
-                        kl_rows = torch.where(leg_k, p_new * (lp_new - f_slp[sl_k].float()), torch.zeros_like(lp_new)).sum(dim=-1)
-                        kl_iter = float(kl_rows.mean().item())
+                        n_probe = min(probe_rows, n_kept)
+                        for rs in range(0, n_probe, ub):
+                            sl_k = perm[rs:min(rs + ub, n_probe)]
+                            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                                fl_k = f_fl[sl_k].bfloat16() if amp else f_fl[sl_k].float()
+                                lg_k, _ = model(f_ids[sl_k], fl_k, f_leg[sl_k], policy_only=True)
+                            leg_k = f_leg[sl_k] > 0
+                            lp_new = torch.log_softmax(lg_k.float().masked_fill(~leg_k, NEG_LOGIT), dim=-1)
+                            p_new = torch.where(leg_k, lp_new.exp(), torch.zeros_like(lp_new))
+                            kl_rows = torch.where(leg_k, p_new * (lp_new - f_slp[sl_k].float()), torch.zeros_like(lp_new)).sum(dim=-1)
+                            kl_num_t = kl_num_t + kl_rows.sum()
+                            kl_den_t = kl_den_t + float(kl_rows.numel())
+                    kl_iter = float((kl_num_t / kl_den_t.clamp_min(1e-6)).item())
             seen += n_dec
             t2 = time.perf_counter()
             t2_w = time.time()
@@ -3451,13 +3512,17 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 it, args.desired_kl, args.desired_kl_end, args.cooldown_from, args.cooldown_iters,
             )
             if args.lr_schedule == "adaptive" and (not in_cd or use_kl_cd) and it > args.lr_warmup_iters and opt_steps > 0:
-                adaptive_lr = update_adaptive_lr(
+                adaptive_lr, kl_low_streak, kl_high_streak = step_adaptive_lr(
                     adaptive_lr,
                     kl_ctrl,
+                    kl_low_streak,
+                    kl_high_streak,
                     desired_kl=cur_dkl,
                     factor=args.kl_lr_factor,
                     high_mult=args.kl_high_mult,
                     low_mult=args.kl_low_mult,
+                    up_patience=args.kl_up_patience,
+                    down_patience=args.kl_down_patience,
                     lr_floor=args.lr_floor,
                     lr_ceil=args.lr_ceil,
                 )
@@ -3500,6 +3565,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             state = {
                 "iteration": it, "seen": seen, "games": total_games,
                 "sched_step": sched_step, "adaptive_lr": adaptive_lr,
+                "kl_low_streak": kl_low_streak, "kl_high_streak": kl_high_streak,
             }
             cd_last = bool(args.stop_after_cooldown and args.cooldown_from > 0 and it >= args.cooldown_from + args.cooldown_iters - 1)
             save_every_cur = args.cooldown_save_every if in_cd else args.save_every
@@ -3532,7 +3598,10 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     finally:
         # Always save latest on exit if we made progress (using exact last completed iteration)
         if last_done_it > start_it:
-            state = {"iteration": last_done_it, "seen": seen, "games": total_games, "adaptive_lr": adaptive_lr}
+            state = {
+                "iteration": last_done_it, "seen": seen, "games": total_games,
+                "adaptive_lr": adaptive_lr, "kl_low_streak": kl_low_streak, "kl_high_streak": kl_high_streak,
+            }
             payload = {
                 "cfg": asdict(cfg), "model": model.state_dict(), "ema": ema.state_dict(),
                 "opt": opt.state_dict(), "state": state,
@@ -3578,6 +3647,7 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "optimizer", "weight_decay", "muon_lr_ratio", "max_grad_norm",
         "lr_schedule", "start_step", "schedule_decisions", "lr_coef", "lr_decay", "lr_init", "lr_ceil", "lr_floor", "lr_warmup_iters",
         "desired_kl", "desired_kl_end", "kl_lr_factor", "kl_high_mult", "kl_low_mult",
+        "kl_up_patience", "kl_down_patience", "kl_probe_rows",
         "magnet_kind", "magnet_coef", "magnet_decay", "magnet_ceil", "magnet_floor", "magnet_fixed",
         "clip", "dual_clip", "rnad_eta", "rnad_every", "policy_coef", "vf_coef", "val_rank_w", "kl_coef", "q_coef", "q_td_mix", "pp_w", "bel_w",
         "gamma", "td_lambda", "gae_lambda", "timeout_loss", "adv_winsor", "adv_target_rms",
@@ -3797,6 +3867,9 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--kl-lr-factor", type=float, default=1.5)
     ap.add_argument("--kl-high-mult", type=float, default=2.0)
     ap.add_argument("--kl-low-mult", type=float, default=0.5)
+    ap.add_argument("--kl-up-patience", type=int, default=5)
+    ap.add_argument("--kl-down-patience", type=int, default=2)
+    ap.add_argument("--kl-probe-rows", type=int, default=32768)
 
     ap.add_argument("--magnet-kind", choices=["attack_switch", "uniform"], default="attack_switch")
     ap.add_argument("--magnet-coef", type=float, default=0.05)
