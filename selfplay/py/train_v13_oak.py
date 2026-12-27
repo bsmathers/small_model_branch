@@ -3596,9 +3596,10 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             }
             cd_last = bool(args.stop_after_cooldown and args.cooldown_from > 0 and it >= args.cooldown_from + args.cooldown_iters - 1)
             save_every_cur = args.cooldown_save_every if in_cd else args.save_every
-            if it % save_every_cur == 0 or it == args.iterations or cd_last:
+            save_ckpt = (it % save_every_cur == 0 or it == args.iterations or cd_last)
+            if save_ckpt:
                 atomic_save({"cfg": asdict(cfg), "model": ema.state_dict(), "state": state}, out_dir / f"ema_{it}.pt")
-            if it % 20 == 0 or it % save_every_cur == 0 or it == args.iterations or cd_last:
+            if it % 20 == 0 or save_ckpt:
                 payload = {
                     "cfg": asdict(cfg),
                     "model": model.state_dict(),
@@ -3611,6 +3612,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 if ref_model is not None:
                     payload["ref_model"] = ref_model.state_dict()
                 atomic_save(payload, latest_path)
+                if save_ckpt:
+                    atomic_save(payload, out_dir / f"latest_{it}.pt")
 
             if eval_opps and args.eval_every > 0 and (it % args.eval_every == 0 or cd_last):
                 run_eval_suite(
