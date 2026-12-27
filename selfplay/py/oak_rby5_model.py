@@ -323,7 +323,6 @@ class OakRby5Model(nn.Module):
         mv_pres: torch.Tensor,
         mv_rev: torch.Tensor,
         mv_meta: torch.Tensor,
-        v2_pp: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Permutation-invariant 4-move set encoder -> (sum_pool [..., 64], gated_pool [..., 64])."""
         dt = mv_pp.dtype
@@ -340,12 +339,9 @@ class OakRby5Model(nn.Module):
             mv_meta,
         ]
         if self.cfg.extra_obs_v2:
-            if v2_pp is not None:
-                raw_pp, mx, ex_pp1 = v2_pp
-            else:
-                mx = F.embedding(mv_ids.clamp(0, self.cfg.n_moves - 1), self._g1_mv_maxpp.unsqueeze(-1)).squeeze(-1).to(dt)
-                raw_pp = mv_pp * mx
-                ex_pp1 = (mv_pres & (mx > 0.0) & (raw_pp >= 0.5) & (raw_pp < 1.5)).to(dt)
+            mx = F.embedding(mv_ids.clamp(0, self.cfg.n_moves - 1), self._g1_mv_maxpp.unsqueeze(-1)).squeeze(-1).to(dt)
+            raw_pp = mv_pp * mx
+            ex_pp1 = (mv_pres & (mx > 0.0) & (raw_pp >= 0.5) & (raw_pp < 1.5)).to(dt)
             parts.extend([(raw_pp / 64.0).unsqueeze(-1), (mx / 64.0).unsqueeze(-1), ex_pp1.unsqueeze(-1)])
         x = torch.cat(parts, dim=-1)
         h = F.silu(self.moveset_proj(x))
@@ -637,10 +633,7 @@ class OakRby5Model(nn.Module):
 
         # ---- 2. Own 6 Pokemon tokens [B, 6, d] ----
         own_st15 = self._status_15(i["own_status"], own_ex_slp[..., 0], own_ex_slp[..., 1])
-        own_ms_sum, own_ms_gate = self._encode_moveset(
-            own_mv_c, own_pp, own_mv_pres_b, own_rev_mv, own_mv_meta,
-            v2_pp=(own_raw_pp, own_mx_pp, own_ex_pp1) if self.cfg.extra_obs_v2 else None,
-        )
+        own_ms_sum, own_ms_gate = self._encode_moveset(own_mv_c, own_pp, own_mv_pres_b, own_rev_mv, own_mv_meta)
         dm_vs_oact = (dm_for_mon * opp_act_norm[:, None, :, None]).sum(dim=2)
         opp_bm = opp_bench_alive_b.to(dt)[:, None, :, None]
         dm_ob = dm_for_mon * opp_bm
@@ -735,10 +728,7 @@ class OakRby5Model(nn.Module):
 
         # ---- 3. Opponent 6 Pokemon tokens [B, 6, d] ----
         opp_st15 = self._status_15(i["opp_status"], opp_extra[..., 4], opp_extra[..., 5])
-        opp_ms_sum, opp_ms_gate = self._encode_moveset(
-            opp_mv_c, opp_pp, opp_mv_pres_b, opp_mv_pres_b.to(dt), opp_mv_meta,
-            v2_pp=(opp_raw_pp, opp_mx_pp, opp_ex_pp1) if self.cfg.extra_obs_v2 else None,
-        )
+        opp_ms_sum, opp_ms_gate = self._encode_moveset(opp_mv_c, opp_pp, opp_mv_pres_b, opp_mv_pres_b.to(dt), opp_mv_meta)
         dm_t = dm_for_mon.transpose(-3, -2)
         own_bm = own_alive_b[:, 1:6].to(dt)[:, None, :, None]
         dm_wb = dm_t[:, :, 1:6, :] * own_bm

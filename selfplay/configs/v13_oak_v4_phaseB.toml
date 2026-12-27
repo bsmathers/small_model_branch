@@ -20,7 +20,7 @@ init = "/root/work/v13_pure_oak/rl/swa.pt"
 
 [runtime]
 background = true
-compile = "autotune"
+compile = "auto"
 seed = 1
 threads = 0
 lanes = 2
@@ -102,7 +102,7 @@ midgame_min_alive = 2
 midgame_max_alive = 10
 
 eg_rescore = 10000
-ovo_per_step = 64
+ovo_per_step = 32
 
 minibatch = 16384
 microbatch = 4096
@@ -138,7 +138,6 @@ clip = 0.20
 dual_clip = 3.0
 rnad_eta = 0.02
 rnad_every = 100
-rnad_frac = 0.25
 policy_coef = 1.0
 vf_coef = 1.0
 val_rank_w = 0.0
@@ -157,8 +156,6 @@ adv_target_rms = 0.0
 
 adv_filt_mode = "abs"
 val_unfiltered = true
-chunk_ht_top = 0.35
-chunk_ht_low = 0.23
 q_spread_keep = 0.50
 q_spread_floor = 0.12
 q_spread_warmup = 15

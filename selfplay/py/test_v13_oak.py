@@ -1073,9 +1073,7 @@ def test_10_stage2_pool_and_val_unfiltered():
     assert a2.games_per_iter == 8192 and a2.minibatch == 16384 and a2.microbatch == 4096 and a2.games == 8192
     assert abs(a2.pool_frac - 0.10) < 1e-9 and a2.pool_size == 8 and a2.pool_every == 50
     assert a2.adv_filt_mode == "abs" and a2.val_unfiltered is True
-    assert a2.at_cap == "bootstrap" and a2.compile == "autotune"
-    assert abs(a2.chunk_ht_top - 0.35) < 1e-9 and abs(a2.chunk_ht_low - 0.23) < 1e-9 and abs(a2.rnad_frac - 0.25) < 1e-9
-    assert a2.ovo_per_step == 64
+    assert a2.at_cap == "bootstrap"
     assert a2.val_rank_w == 0.0 and a2.val_cal_every == 100 and a2.eval_every == 100
 
     # Verify branchless _sort4_desc matches torch.sort bit-for-bit across random & tied inputs
@@ -1297,65 +1295,6 @@ def test_10_stage2_pool_and_val_unfiltered():
             )
             assert int(chunks["val_w"].sum().item()) == n_d
             assert int(chunks["row_w"].sum().item()) == int(kept_half.numel())
-
-            # Verify fused+bucketed acting path & chunk-level Stratified HT unbiasedness!
-            from train_v13_oak import _act_v13_fused_rec
-            col_f = CompleteGameCollector(
-                envs, torch.device("cpu"), cfg_r, act_fused_fn=_act_v13_fused_rec,
-                at_cap="bootstrap", max_turns=40, midgame_reset_frac=0.20, midgame_cap=32, seed=708,
-            )
-            try:
-                cg_f, cstats_f = col_f.run(
-                    m.eval(), amp=False, gen=torch.Generator().manual_seed(708),
-                    games_per_iter=8, pool_opp=pool_opp, pool_frac=0.50,
-                )
-            finally:
-                for w in col_f.workers:
-                    w.close()
-            assert cstats_f["pool_games"] > 0 and cg_f["ids"].shape[0] > 0, cstats_f
-            # Check chunk HT keeps ~50% chunks and preserves unbiased total val_w sum (~n_d)!
-            f_tv_f, f_adv_f = complete_game_returns_and_advantages(
-                cg_f["probs"], cg_f["start"], cg_f["length"], cg_f["reward"], cg_f["truncated"],
-            )
-            f_qt_f, _ = complete_game_sarsa_targets(
-                cg_f["q_exp"], cg_f["q_pick"], cg_f["start"], cg_f["length"], cg_f["reward"], cg_f["truncated"],
-            )
-            n_df = int(cg_f["ids"].shape[0])
-            ch_full = build_bptt_chunks(
-                cg_f, f_adv_f, f_tv_f, f_qt_f, torch.arange(0, n_df, 2), torch.ones(len(range(0, n_df, 2))),
-                seq_len=8, device=torch.device("cpu"), val_unfiltered=True,
-            )
-            ch_ht = build_bptt_chunks(
-                cg_f, f_adv_f, f_tv_f, f_qt_f, torch.arange(0, n_df, 2), torch.ones(len(range(0, n_df, 2))),
-                seq_len=8, device=torch.device("cpu"), val_unfiltered=True,
-                chunk_ht_top=0.35, chunk_ht_low=0.23, gen=torch.Generator().manual_seed(42),
-            )
-            assert int(ch_ht["n_chunks"].item()) < int(ch_full["n_chunks"].item()), (ch_ht["n_chunks"], ch_full["n_chunks"])
-            assert float(ch_ht["val_w"].sum().item()) > 0.5 * n_df
-            # Also verify flat_rl_step_v13 with ref_row_w (unbiased R-NaD subsample) runs cleanly
-            sl_r = torch.arange(min(4, int(ch_ht["n_chunks"].item())))
-            l_ht, m_ht = flat_rl_step_v13(
-                m.train(),
-                ch_ht["ids"][sl_r].reshape(-1, IDS_DIM),
-                ch_ht["floats"][sl_r].reshape(-1, FLOATS_DIM),
-                ch_ht["legal"][sl_r].reshape(-1, 9),
-                ch_ht["action"][sl_r].reshape(-1),
-                ch_ht["safe_logp"][sl_r].reshape(-1, 9),
-                ch_ht["adv"][sl_r].reshape(-1),
-                ch_ht["tgt_v"][sl_r].reshape(-1, 3),
-                ch_ht["q_tgt"][sl_r].reshape(-1),
-                ch_ht["row_w"][sl_r].reshape(-1),
-                None, None, None, None, None,
-                amp=False, clip=0.20, policy_coef=1.0, vf_coef=1.0, kl_coef=0.10,
-                magnet_t=torch.tensor(0.005), q_coef=1.0, pp_w=0.0, bel_w=0.0,
-                rnad_eta=0.02,
-                ref_safe_logp=ch_ht["safe_logp"][sl_r].reshape(-1, 9).half(),
-                ref_row_w=ch_ht["row_w"][sl_r].reshape(-1) * 4.0,
-                val_row_w=ch_ht["val_w"][sl_r].reshape(-1),
-                h_in=ch_ht["h_init"][sl_r], seq_len=8,
-            )
-            assert torch.isfinite(l_ht), m_ht
-            l_ht.backward()
         finally:
             col.close()
 

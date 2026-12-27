@@ -23,7 +23,7 @@ init = "/root/work/v13_pure_oak/rl/swa.pt"
 
 [runtime]
 background = true
-compile = "autotune"
+compile = "auto"
 seed = 1
 threads = 0
 lanes = 2
@@ -104,9 +104,9 @@ midgame_min_turn = 8
 midgame_min_alive = 2
 midgame_max_alive = 10
 
-# Exact 1v1 Zig Nash/expectimax endgame solver (64/step matches ~6k solves/iter at games=8192)
+# Exact 1v1 Zig Nash/expectimax endgame solver
 eg_rescore = 10000
-ovo_per_step = 64
+ovo_per_step = 32
 
 minibatch = 16384                                # Stage 2 Step 1: scaled cleanly with 8192 games_per_iter (4x4096 ub; M=73k saturates 3090 SMs safely)
 microbatch = 4096
@@ -141,7 +141,6 @@ clip = 0.20
 dual_clip = 3.0
 rnad_eta = 0.02
 rnad_every = 100                                 # ~820k games per R-NaD refresh (matches Stage 1 at 2x games_per_iter)
-rnad_frac = 0.25                                 # Unbiased 4x-weighted R-NaD on 25% of kept chunks (~8x faster ref_model!)
 policy_coef = 1.0
 vf_coef = 1.0
 val_rank_w = 0.0                                 # Disabled in online PPO (keep offline K=16 sibling ranking in train_search_value.py)
@@ -159,9 +158,7 @@ adv_winsor = 0.0
 adv_target_rms = 0.0
 
 adv_filt_mode = "abs"
-val_unfiltered = true                            # Stage 2 Step 3: unbiased value & Q loss; abs-filtered policy only!
-chunk_ht_top = 0.35                              # Chunk-level Stratified HT (top 35% w=1 + 23% rest w=1/0.23 -> 50% chunks, 2x faster BPTT, 0 value bias!)
-chunk_ht_low = 0.23
+val_unfiltered = true                            # Stage 2 Step 3: 100% unfiltered value & Q loss; abs-filtered policy only!
 q_spread_keep = 0.50
 q_spread_floor = 0.12
 q_spread_warmup = 15
