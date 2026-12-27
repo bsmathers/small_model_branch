@@ -91,7 +91,7 @@ at_cap = "draw"
 shrink_alpha = 0.80
 perturb_beta = 0.20
 
-bptt_len = 16
+bptt_len = 8
 
 midgame_reset_frac = 0.20
 midgame_cap = 4096
@@ -148,8 +148,8 @@ pp_w = 0.0
 bel_w = 0.0
 
 gamma = 1.0
-td_lambda = 0.85
-gae_lambda = 0.80
+td_lambda = 0.65
+gae_lambda = 0.50
 timeout_loss = false
 adv_winsor = 0.0
 adv_target_rms = 0.0
@@ -164,7 +164,7 @@ ht_low_frac = 0.25
 adv_filt_rate = 0.50
 adv_filt_thresh = 0.01
 
-pool_frac = 0.20
+pool_frac = 0.10
 pool_size = 8
 pool_every = 50
 pool_switch_every = 2

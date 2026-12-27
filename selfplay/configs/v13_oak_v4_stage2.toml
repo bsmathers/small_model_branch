@@ -1,17 +1,12 @@
-# v13_oak_v4_stage2: Stage-2 plateau-breaker continuation for v13_oak_v4_midgame (resumes from latest.pt!).
+# v13_oak_v4_stage2: Clean Stage-2 continuation for v13_oak_v4_midgame (resumes from latest.pt!).
 #
-# Three targeted pure-PPO Stage-2 upgrades (preserving exact OakRby5Model 19.5M + hist_gru_d=128 architecture):
-#   1. Longer credit assignment + lower-variance batch + longer BPTT:
-#        - gae_lambda = 0.80 (up from 0.50 -> ~5-turn credit horizon for multi-turn strategic plans)
-#        - td_lambda  = 0.85 (up from 0.60 -> less bootstrap bias in middlegame value targets)
-#        - games_per_iter = 8192, minibatch = 16384 (2x batch to offset higher long-horizon variance)
-#        - bptt_len = 16 (up from 8 -> longer recurrent public-history memory across switches)
-#   2. Historical self-play opponent pool (STRICTLY own-run ema_*.pt snapshots; ZERO test baselines!):
-#        - pool_frac = 0.20, pool_size = 8, pool_every = 100, pool_switch_every = 2
-#        - Automatically seeds from last 8 own-run ema_*.pt checkpoints in out_dir/rl/ on resume!
-#   3. Unfiltered Value & Q training decoupled from `abs` policy filtering:
-#        - adv_filt_mode = "abs", val_unfiltered = true
-#        - Policy trains on top-50% |A| states; Value & Q train on 100% of unfiltered valid states!
+# Keeps what worked and reverts high-variance policy-gradient noise (`gae=0.80 / bptt=16` doubled trunk policy grad):
+#   - Restored low-variance credit assignment: gae_lambda = 0.50, td_lambda = 0.65, bptt_len = 8
+#   - 2x lower-variance batch: games_per_iter = 8192, minibatch = 16384
+#   - Proven unfiltered critic: adv_filt_mode = "abs", val_unfiltered = true (cut ece_iso 3.40% -> 0.68%)
+#   - Light historical own-run self-play pool: pool_frac = 0.10 (zero test baselines)
+#   - Unlocked active KL-adaptive LR: desired_kl = 0.0045, lr_floor = 1e-6, tight [0.75x, 1.35x] band
+#   - Out-of-sample isotonic WLD KL calibration audit every 100 iters (`val_cal_every = 100`)
 #
 # Launch (resumes cleanly from /root/work/v13_oak_v4_midgame/rl/latest.pt):
 #   bash selfplay/launch_v13_vast.sh stop selfplay/configs/v13_oak_v4_midgame.toml
@@ -98,7 +93,7 @@ at_cap = "draw"
 shrink_alpha = 0.80
 perturb_beta = 0.20
 
-bptt_len = 16                                    # Stage 2 Step 1: 2x longer BPTT memory for hist_gru_d=128
+bptt_len = 8                                     # Clean Stage-1 BPTT horizon (avoids 5x hist_gru grad noise at K=16)
 
 # Prioritized Level Replay (PLR) middlegame curriculum (applied to self-play games only)
 midgame_reset_frac = 0.20
@@ -120,13 +115,13 @@ weight_decay = 1.0e-4
 muon_lr_ratio = 0.5
 max_grad_norm = 0.267
 
-# Active KL-adaptive LR (unlocked below 1e-5 with tight smooth deadband around KL=0.0030)
+# Active KL-adaptive LR (unlocked below 1e-5 with tight smooth deadband around KL=0.0045)
 lr_schedule = "adaptive"
 lr_init = 8.0e-5
 lr_ceil = 2.0e-4
 lr_floor = 1.0e-6
 lr_warmup_iters = 20
-desired_kl = 0.0030
+desired_kl = 0.0045
 kl_lr_factor = 1.15
 kl_high_mult = 1.35
 kl_low_mult = 0.75
@@ -156,8 +151,8 @@ pp_w = 0.0
 bel_w = 0.0
 
 gamma = 1.0
-td_lambda = 0.85                                 # Stage 2 Step 1: deeper value targets (up from 0.60)
-gae_lambda = 0.80                                # Stage 2 Step 1: ~5-turn strategic credit assignment (up from 0.50)
+td_lambda = 0.65                                 # Clean low-variance value horizon (reverted from noisy 0.85)
+gae_lambda = 0.50                                # Exact oak Gen 1 OU credit horizon (reverted from noisy 0.80)
 timeout_loss = false
 adv_winsor = 0.0
 adv_target_rms = 0.0
@@ -172,8 +167,8 @@ ht_low_frac = 0.25
 adv_filt_rate = 0.50
 adv_filt_thresh = 0.01
 
-# Stage 2 Step 2: Historical own-run self-play opponent pool (ZERO test baselines!)
-pool_frac = 0.20
+# Light historical own-run self-play opponent pool (ZERO test baselines!)
+pool_frac = 0.10
 pool_size = 8
 pool_every = 50                                  # ~410k games per snapshot -> 8 snaps span ~3.3M games
 pool_switch_every = 2

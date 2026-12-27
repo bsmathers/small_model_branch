@@ -1068,10 +1068,10 @@ def test_10_stage2_pool_and_val_unfiltered():
     s2_cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "v13_oak_v4_stage2.toml"))
     assert os.path.isfile(s2_cfg), f"missing config: {s2_cfg}"
     a2 = parse_args_with_config(["/tmp/v13_v4_s2_test", "--config", s2_cfg, "--mode", "rl"])
-    assert a2.hist_gru_d == 128 and a2.bptt_len == 16
-    assert abs(a2.gae_lambda - 0.80) < 1e-9 and abs(a2.td_lambda - 0.85) < 1e-9
+    assert a2.hist_gru_d == 128 and a2.bptt_len == 8
+    assert abs(a2.gae_lambda - 0.50) < 1e-9 and abs(a2.td_lambda - 0.65) < 1e-9
     assert a2.games_per_iter == 8192 and a2.minibatch == 16384
-    assert abs(a2.pool_frac - 0.20) < 1e-9 and a2.pool_size == 8 and a2.pool_every == 50
+    assert abs(a2.pool_frac - 0.10) < 1e-9 and a2.pool_size == 8 and a2.pool_every == 50
     assert a2.adv_filt_mode == "abs" and a2.val_unfiltered is True
     assert a2.val_rank_w == 0.0 and a2.val_cal_every == 100 and a2.eval_every == 100
 
