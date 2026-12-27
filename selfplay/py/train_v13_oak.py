@@ -1242,6 +1242,8 @@ class PLRMidgameArchive:
         beta: float = 1.0,
         rho: float = 0.10,
         min_turn: int = 8,
+        max_turn: int = 80,
+        max_draw_prob: float = 0.40,
         min_alive_each: int = 2,
         max_alive_total: int = 10,
         min_fill: int = 64,
@@ -1252,6 +1254,8 @@ class PLRMidgameArchive:
         self.beta = max(float(beta), 1e-3)
         self.rho = min(max(float(rho), 0.0), 1.0)
         self.min_turn = int(min_turn)
+        self.max_turn = max(self.min_turn, int(max_turn))
+        self.max_draw_prob = float(max_draw_prob)
         self.min_alive_each = int(min_alive_each)
         self.max_alive_total = int(max_alive_total)
         self.min_fill = min(self.cap, max(8, int(min_fill)))
@@ -1262,7 +1266,9 @@ class PLRMidgameArchive:
         self.timestamps = np.zeros(self.cap, dtype=np.int64)
         self.h_states = torch.zeros((self.cap, 2, self.hist_d), dtype=torch.float16) if self.hist_d > 0 else None
         self.active_snap = np.full(env.n_games, -1, dtype=np.int32)
+        self.from_plr = np.zeros(env.n_games, dtype=bool)
         self.size = 0
+        self.write_ptr = 0
         self.clock = 0
 
     def sampling_probs(self) -> np.ndarray:
@@ -1299,12 +1305,13 @@ class PLRMidgameArchive:
         forced = raw_obs["forced"].numpy().astype(bool).reshape(G, 2)
         both_dec = valid[:, 0] & (~forced[:, 0]) & valid[:, 1] & (~forced[:, 1])
 
-        # Symmetrized Bernoulli outcome variance S = 4 * p * (1 - p) in [0, 1]
+        # Symmetrized decisive outcome variance S = 4 * P(Win) * P(Loss) in [0, 1].
+        # True 50/50 decisive middlegame -> 1.0; deadlocked P(Draw)=1.0 stall state -> 0.0!
         vp = v_probs_cpu.float().numpy().reshape(G, 2, 3)
-        p1 = vp[:, 0, 0] + 0.5 * vp[:, 0, 2]
-        p2 = vp[:, 1, 0] + 0.5 * vp[:, 1, 2]
-        p_sym = np.clip(0.5 * (p1 + (1.0 - p2)), 0.0, 1.0)
-        b_var = 4.0 * p_sym * (1.0 - p_sym)
+        w_sym = np.clip(0.5 * (vp[:, 0, 0] + vp[:, 1, 1]), 0.0, 1.0)
+        l_sym = np.clip(0.5 * (vp[:, 0, 1] + vp[:, 1, 0]), 0.0, 1.0)
+        d_sym = np.clip(0.5 * (vp[:, 0, 2] + vp[:, 1, 2]), 0.0, 1.0)
+        b_var = 4.0 * w_sym * l_sym
 
         # 1. Exact PLR score refresh on games that were just restored from an archived snapshot
         act_g = np.flatnonzero((self.active_snap >= 0) & both_dec)
@@ -1314,17 +1321,21 @@ class PLRMidgameArchive:
             self.timestamps[sids_r] = self.clock
             self.active_snap[act_g] = -1
 
-        # 2. Identify eligible complex middlegame states (exclude Turn-1 6v6 openings, 1v1/2v1 endgames, and pool_opp games)
+        # 2. Identify eligible complex middlegame states (exclude openings, 1v1 endgames, late stalls, draw-prone,
+        #    pool_opp games, and PLR-restored games to prevent self-cloning feedback loops)
         turn = raw_obs["turn"].numpy()
         own_hp = raw_obs["floats"][:, 0:60:10].numpy().reshape(G, 2, 6)
         alive = (own_hp > 1e-4).sum(axis=-1)  # [G, 2] exact true alive counts for P1 and P2
         elig_mask = (
             both_dec
             & (turn >= self.min_turn)
+            & (turn <= self.max_turn)
+            & (d_sym < self.max_draw_prob)
             & (alive[:, 0] >= self.min_alive_each)
             & (alive[:, 1] >= self.min_alive_each)
             & ((alive[:, 0] + alive[:, 1]) <= self.max_alive_total)
             & (self.active_snap < 0)
+            & (~self.from_plr)
         )
         if min_game > 0:
             elig_mask[:min_game] = False
@@ -1347,9 +1358,10 @@ class PLRMidgameArchive:
                 sid = self.size
                 self.size += 1
             else:
-                # Evict lowest score with gentle staleness aging so archive tracks current policy
-                eff = self.scores - 1e-4 * (self.clock - self.timestamps)
-                sid = int(np.argmin(eff))
+                # FIFO ring-buffer eviction: keeps a fresh sliding window of real middlegames without
+                # argmin extremal ratcheting to S=1.0; sampling_probs() handles rank prioritization!
+                sid = self.write_ptr
+                self.write_ptr = (self.write_ptr + 1) % self.cap
             self.scores[sid] = sc
             self.timestamps[sid] = self.clock
             if self.h_states is not None and h_prev_cpu is not None:
@@ -1371,16 +1383,20 @@ class PLRMidgameArchive:
         min_game: int = 0,
     ) -> int:
         """With probability `reset_frac`, replace freshly restarted self-play games (`g >= min_game`) with PLR snapshots."""
-        if reset_frac <= 0.0 or self.size < self.min_fill or not bool(ended_h.any()):
+        if not bool(ended_h.any()):
             return 0
         ended_np = ended_h.numpy().copy()
+        ended_all = np.flatnonzero(ended_np)
+        # Clear active_snap and from_plr on every ended game before deciding whether to restore
+        self.active_snap[ended_all] = -1
+        self.from_plr[ended_all] = False
+        if reset_frac <= 0.0 or self.size < self.min_fill:
+            return 0
         if min_game > 0:
             ended_np[:min_game] = False
         ended_g = np.flatnonzero(ended_np)
         if ended_g.size == 0:
             return 0
-        # Clear active_snap on any ended game
-        self.active_snap[ended_g] = -1
         take_mask = rng.random(ended_g.size) < reset_frac
         rst_g = ended_g[take_mask].astype(np.int32)
         if rst_g.size == 0:
@@ -1392,6 +1408,7 @@ class PLRMidgameArchive:
         env.snap_restore(torch.from_numpy(rst_g), torch.from_numpy(sids), torch.from_numpy(seeds))
         self.timestamps[sids] = self.clock
         self.active_snap[rst_g] = sids
+        self.from_plr[rst_g] = True
 
         if h_lane is not None and self.h_states is not None:
             g_t = torch.from_numpy(rst_g.astype(np.int64))

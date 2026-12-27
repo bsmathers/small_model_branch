@@ -1182,6 +1182,65 @@ def test_10_stage2_pool_and_val_unfiltered():
     assert abs(adv_b[2].item()) < 1e-6 and abs(adv_b[3].item()) < 1e-6, adv_b
     assert abs(tv_b[2, 2].item() - 0.05) < 1e-3 and abs(qt_b[2].item() - 0.22) < 1e-5, (tv_b[2], qt_b[2])
 
+    # 10b4. PLRMidgameArchive anti-stall-poisoning guards:
+    #   (a) P(Draw)=1.0 deadlock gets score 0.0 & blocked; (b) turn > max_turn blocked;
+    #   (c) PLR-restored games (from_plr=True) can NEVER self-clone back into archive; (d) FIFO ring-buffer eviction!
+    from train_v13_oak import PLRMidgameArchive
+
+    class _DummyPlrEnv:
+        def __init__(self, n_games: int):
+            self.n_games = n_games
+            self.obs = {"first": torch.ones(2 * n_games, dtype=torch.uint8)}
+            self.saved = []
+            self.restored = []
+        def snap_reserve(self, cap: int): pass
+        def snap_save(self, sids, gids): self.saved.append((sids.tolist(), gids.tolist()))
+        def snap_restore(self, gids, sids, seeds): self.restored.append((gids.tolist(), sids.tolist()))
+
+    denv = _DummyPlrEnv(4)
+    arch = PLRMidgameArchive(denv, cap=64, min_turn=8, max_turn=80, max_draw_prob=0.40, min_fill=1, insert_per_step=16)
+    fl_d = torch.zeros((8, FLOATS_DIM), dtype=torch.float32)
+    fl_d[:, 0:40:10] = 1.0  # 4 alive each -> 8 total <= 10
+    raw_d = {
+        "valid": torch.ones(8, dtype=torch.uint8),
+        "forced": torch.zeros(8, dtype=torch.uint8),
+        "turn": torch.tensor([20, 20, 150, 25], dtype=torch.int16),  # g2=turn 150 (>80!)
+        "floats": fl_d,
+    }
+    # g0: true 50/50 decisive (S=1.0); g1: deadlocked Draw (S=0.0, d=0.98 blocked); g2: late turn 150 (blocked); g3: 70/30 (S=0.84)
+    vp_d = torch.tensor([
+        [0.50, 0.50, 0.00], [0.50, 0.50, 0.00],
+        [0.01, 0.01, 0.98], [0.01, 0.01, 0.98],
+        [0.50, 0.50, 0.00], [0.50, 0.50, 0.00],
+        [0.70, 0.30, 0.00], [0.30, 0.70, 0.00],
+    ], dtype=torch.float32)
+    rng_d = np.random.default_rng(7)
+    n_ins = arch.record_candidates(denv, raw_d, vp_d, None, rng_d)
+    assert n_ins == 2 and set(denv.saved[-1][1]) == {0, 3}, (n_ins, denv.saved)
+    assert abs(arch.scores[0] - 1.0) < 1e-6 and abs(arch.scores[1] - 0.84) < 1e-6, arch.scores[:2]
+    # Fill to min_fill=8 so maybe_restore_ended activates
+    while arch.size < arch.min_fill:
+        arch.record_candidates(denv, raw_d, vp_d, None, rng_d)
+    # Restore g0 & g3 from PLR -> from_plr=True MUST block self-cloning on subsequent turns even after active_snap clears!
+    n_rst = arch.maybe_restore_ended(denv, torch.tensor([True, False, False, True]), 1.0, None, rng_d)
+    assert n_rst == 2 and bool(arch.from_plr[0]) and bool(arch.from_plr[3]), (n_rst, arch.from_plr)
+    # Step 1 after restore refreshes active_snap (g0, g3) and inserts 0 new snapshots
+    assert arch.record_candidates(denv, raw_d, vp_d, None, rng_d) == 0
+    # Step 2 after restore: active_snap is -1, yet from_plr MUST STILL block re-archiving!
+    assert arch.record_candidates(denv, raw_d, vp_d, None, rng_d) == 0
+    # Ending g0 clears from_plr[0], allowing fresh natural game g0 to insert again
+    arch.maybe_restore_ended(denv, torch.tensor([True, False, False, False]), 0.0, None, rng_d)
+    assert not bool(arch.from_plr[0]) and arch.record_candidates(denv, raw_d, vp_d, None, rng_d) == 1
+    # FIFO ring-buffer wraparound test: fill all 64 slots, verify next insert overwrites sid=0 even with lower score!
+    while arch.size < arch.cap:
+        arch.record_candidates(denv, raw_d, vp_d, None, rng_d)
+    assert arch.size == 64 and arch.write_ptr == 0
+    vp_lo = vp_d.clone()
+    vp_lo[0] = torch.tensor([0.90, 0.10, 0.00])
+    vp_lo[1] = torch.tensor([0.10, 0.90, 0.00])  # S = 0.36 < 1.0
+    arch.record_candidates(denv, raw_d, vp_lo, None, rng_d)
+    assert arch.write_ptr == 1 and abs(arch.scores[0] - 0.36) < 1e-6, (arch.write_ptr, arch.scores[0])
+
     # 10c. _seed_historical_pool loads strictly own-run `ema_*.pt` <= max_iter (ignores other .pt files!)
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
