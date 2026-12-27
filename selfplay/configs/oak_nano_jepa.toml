@@ -1,0 +1,212 @@
+# OakNano-1M + JEPA (Phase 1 Experiment):
+#   Controlled A/B against `/root/work/oak_nano_1m` (same 1.04M d=128 backbone, same distilled init).
+#
+# Prior-art JEPA + RL additions (SPR + EfficientZero + TD-MPC2 + VICReg variance guard):
+#   - Action-conditioned residual SwiGLU transition P_phi(cls_t, u_a) -> z_hat_{t+1} (strictly S_4xS_5xS_6 equivariant)
+#   - K=2 multi-step latent unroll predicting stop-grad EMA encoder targets with projector+predictor asymmetry
+#   - EfficientZero / TD-MPC2 value-equivalence loss CE(value_head(z_hat_{t+k}), tgt_v_{t+k})
+#   - Zero-init gated 1-ply lookahead value refinement (`jepa_val_refine = true`)
+#   - Strictly gradient-budgeted trunk flow (`jepa_trunk_scale = 0.15`, audited in `g_trunk`)
+#   - Unfiltered value + balanced vf_coef=2.0 + bootstrap cap + stabilized 32k KL-adaptive LR
+#
+# Launch (starts directly from existing oak_nano_1m distilled best.pt; ~15-20 min for 250 iters on RTX 3090):
+#   bash selfplay/launch_v13_vast.sh stage1 selfplay/configs/oak_nano_jepa.toml
+#   tail -f /root/work/oak_nano_jepa/vast.log
+
+[paths]
+out_dir = "/root/work/oak_nano_jepa"
+deps_dir = "/root/work/deps"
+inductor_cache = "/root/work/inductor_cache"
+triton_cache = "/root/work/triton_cache"
+tables = "selfplay/data/tables"
+init = "/root/work/oak_nano_1m/distill/best.pt"
+
+[runtime]
+background = true
+compile = "auto"
+seed = 101
+threads = 0
+lanes = 2
+max_turns = 300
+
+[teams]
+teams_a = "selfplay/teams/superpool/gen1ou"
+teams_b = "selfplay/data/teams/hl_05_26/gen1ou"
+teams_c = "selfplay/teams/strong_teams2/gen1ou"
+shares = "1,1,1"
+team_exp3 = true
+team_exp3_gamma = 0.20
+team_exp3_floor = 0.08
+team_exp3_tau = 200000.0
+
+mutated_teams = "/root/work/diverse_teams/mutated_ou"
+mutated_frac = 0.20
+random_teams = "/root/work/diverse_teams/broad_random"
+random_frac = 0.20
+diverse_auto_generate = true
+diverse_n_mutated = 4000
+diverse_n_random = 4000
+
+[arch]
+arch = "oak_nano"
+d = 128
+layers = 5
+heads = 4
+ff = 256
+emb = 32
+qk_norm = true
+manual_attn = true
+pair_bias = false
+extra_obs_v2 = false
+hist_gru_d = 0
+q_head = false
+pp_aux = false
+belief_head = false
+aux_trunk_scale = 0.0
+jepa_head = true
+jepa_proj_dim = 128
+jepa_val_refine = true
+
+[distill]
+enabled = false
+teacher = "/root/work/v13_oak_v4_midgame/rl/ema_4200.pt"
+iterations = 200
+games = 6144
+turns = 32
+microbatch = 4096
+optimizer = "muon"
+muon_lr_ratio = 1.5
+lr = 1.5e-3
+lr_min = 1.5e-4
+val_weight = 1.5
+teacher_temp = 1.0
+target_temp = 1.0
+soft_temp = 2.0
+soft_kl_w = 0.25
+eval_temp = 0.0
+eval_every = 20
+eval_games = 2000
+stop_score = 0.495
+stop_confirm = 2
+
+[rl]
+games = 4096
+turns = 32
+complete_games = true
+games_per_iter = 4096
+at_cap = "bootstrap"
+
+# Exact warm-start from oak_nano_1m/distill/best.pt (jepa_head keeps fresh init + zero-init residual!)
+shrink_alpha = 1.0
+perturb_beta = 0.0
+bptt_len = 1
+
+# PLR middlegame curriculum + exact 1v1 endgame solver
+midgame_reset_frac = 0.20
+midgame_cap = 4096
+midgame_beta = 1.0
+midgame_rho = 0.10
+midgame_min_turn = 8
+midgame_min_alive = 2
+midgame_max_alive = 10
+eg_rescore = 10000
+ovo_per_step = 32
+
+minibatch = 12288
+microbatch = 4096
+optimizer = "adamw"
+weight_decay = 1.0e-4
+muon_lr_ratio = 0.5
+max_grad_norm = 0.50
+
+# Stabilized KL-adaptive LR (hysteresis + 32k probe, no cooldown)
+lr_schedule = "adaptive"
+lr_init = 1.5e-4
+lr_ceil = 4.0e-4
+lr_floor = 1.0e-5
+lr_warmup_iters = 10
+desired_kl = 0.005
+kl_lr_factor = 1.15
+kl_high_mult = 1.35
+kl_low_mult = 0.75
+kl_up_patience = 5
+kl_down_patience = 2
+kl_probe_rows = 32768
+start_step = 0.0
+schedule_decisions = 5000000.0
+lr_coef = 0.003
+lr_decay = 0.6
+
+magnet_kind = "attack_switch"
+magnet_coef = 0.05
+magnet_decay = 0.3
+magnet_ceil = 0.10
+magnet_floor = 0.005
+magnet_fixed = 0.005
+
+clip = 0.20
+dual_clip = 3.0
+rnad_eta = 0.02
+rnad_every = 100
+policy_coef = 1.0
+vf_coef = 2.0
+kl_coef = 0.10
+q_coef = 0.0
+q_td_mix = 0.0
+pp_w = 0.0
+bel_w = 0.0
+
+# SPR + EfficientZero + TD-MPC2 JEPA auxiliary objective
+jepa_w = 0.50
+jepa_steps = 2
+jepa_val_equiv_w = 0.50
+jepa_var_w = 0.05
+jepa_trunk_scale = 0.15
+jepa_pol_w = 0.0
+
+gamma = 1.0
+td_lambda = 0.65
+gae_lambda = 0.50
+timeout_loss = false
+adv_winsor = 0.0
+adv_target_rms = 0.0
+
+adv_filt_mode = "abs"
+val_unfiltered = true
+q_spread_keep = 0.50
+q_spread_floor = 0.12
+q_spread_warmup = 15
+ht_top_frac = 0.35
+ht_low_frac = 0.25
+adv_filt_rate = 0.50
+adv_filt_thresh = 0.01
+
+pool_frac = 0.0
+pool_size = 8
+pool_every = 50
+pool_switch_every = 2
+
+ema = 0.98
+iterations = 250
+save_every = 50
+log_grad_split_every = 50
+val_cal_every = 50
+
+cooldown_from = 0
+cooldown_iters = 50
+cooldown_save_every = 10
+stop_after_cooldown = false
+swa_last = 5
+
+[eval]
+every = 50
+games = 2000
+final_games = 4000
+opponents = [
+  "nano_ctrl=sp:/root/work/oak_nano_1m/rl/ema_150.pt",
+  "v13p=sp:/root/work/v13_pure_oak/rl/swa.pt",
+  "v11=sp:/root/work/v11/rl/swa.pt",
+  "base=sp:selfplay/models/soup_second_half.pt",
+  "v1=sp:selfplay/models/v1_ema_5500.pt",
+  "w10000=pv:selfplay/models/weights_10000.pt",
+]

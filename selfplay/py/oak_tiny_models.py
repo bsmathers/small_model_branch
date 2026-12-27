@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from gen1_tables import load_gen1_tables
 from loxias_model import RMSNorm
 from model import split_floats, split_ids
+from oak_jepa import ActionJepaHead
 from oak_rby5_model import NEG_LOGIT, OakSwiGLUBlock
 
 
@@ -60,6 +61,10 @@ class OakTinyConfig:
     belief_head: bool = False
     aux_trunk_scale: float = 0.0
     hist_gru_d: int = 0
+    # Opt-in JEPA world-model / 1-ply lookahead head (default False -> zero impact on existing checkpoints)
+    jepa_head: bool = False
+    jepa_proj_dim: int = 128
+    jepa_val_refine: bool = False
 
 
 def _p2_mlp(in_dim: int, d: int) -> nn.Sequential:
@@ -324,6 +329,11 @@ class OakNanoModel(_OakTinyBase):
         self.policy_q = nn.Linear(3 * d, d, bias=False)
         self.key_move = nn.Linear(d, d, bias=False)
         self.key_switch = nn.Linear(d, d, bias=False)
+        self.jepa_head = (
+            ActionJepaHead(d, d, proj_dim=cfg.jepa_proj_dim, rms_eps=cfg.rms_eps, val_refine=cfg.jepa_val_refine)
+            if cfg.jepa_head
+            else None
+        )
 
     def _policy_from_tokens(
         self,
@@ -347,6 +357,9 @@ class OakNanoModel(_OakTinyBase):
     def forward_value(self, ids: torch.Tensor, floats: torch.Tensor, legal_u8: torch.Tensor | None = None, **_kw) -> torch.Tensor:
         if legal_u8 is None:
             legal_u8 = torch.ones((ids.shape[0], 9), dtype=torch.uint8, device=ids.device)
+        if self.jepa_head is not None and self.cfg.jepa_val_refine:
+            _, v = self.forward(ids, floats, legal_u8, hard_mask=False)
+            return v
         x, _ = self._encode_tokens(ids, floats, legal_u8)
         for blk in self.blocks[:-1]:
             x = blk(x)
@@ -383,12 +396,22 @@ class OakNanoModel(_OakTinyBase):
         for blk in self.blocks:
             x = blk(x)
         h = self.final_norm(x)
-        value_logits = self.value_head(h[:, 0]).float()
+        cls = h[:, 0]
+        act_tokens = torch.cat([h[:, 2:6], h[:, 7:12]], dim=1)
+        value_logits = self.value_head(cls).float()
         policy_logits = self._policy_from_tokens(
             h[:, 1], h[:, 2:6], h[:, 6], h[:, 7:12], h[:, 12:18], opp_act_norm, legal_u8, hard_mask=hard_mask
         )
+        v_jepa_all = None
+        if self.jepa_head is not None and self.cfg.jepa_val_refine:
+            value_logits, v_jepa_all = self.jepa_head.refine_value(
+                cls, act_tokens, policy_logits, legal_u8, self.value_head, value_logits,
+            )
         if return_aux:
-            return policy_logits, value_logits, None, {}
+            aux = {"cls": cls, "act_tokens": act_tokens}
+            if v_jepa_all is not None:
+                aux["jepa_v_all"] = v_jepa_all
+            return policy_logits, value_logits, None, aux
         if with_q:
             return policy_logits, value_logits, None
         return (policy_logits, value_logits, None) if return_h else (policy_logits, value_logits)
@@ -421,6 +444,11 @@ class OakPerceiverModel(_OakTinyBase):
         self.policy_q = nn.Linear(4 * dl, d, bias=False)
         self.key_move = nn.Linear(d, d, bias=False)
         self.key_switch = nn.Linear(d, d, bias=False)
+        self.jepa_head = (
+            ActionJepaHead(dl, d, proj_dim=cfg.jepa_proj_dim, rms_eps=cfg.rms_eps, val_refine=cfg.jepa_val_refine)
+            if cfg.jepa_head
+            else None
+        )
 
     def _encode_to_latents(self, ids: torch.Tensor, floats: torch.Tensor, legal_u8: torch.Tensor):
         x, opp_act_norm = self._encode_tokens(ids, floats, legal_u8)
@@ -435,6 +463,9 @@ class OakPerceiverModel(_OakTinyBase):
     def forward_value(self, ids: torch.Tensor, floats: torch.Tensor, legal_u8: torch.Tensor | None = None, **_kw) -> torch.Tensor:
         if legal_u8 is None:
             legal_u8 = torch.ones((ids.shape[0], 9), dtype=torch.uint8, device=ids.device)
+        if self.jepa_head is not None and self.cfg.jepa_val_refine:
+            _, v = self.forward(ids, floats, legal_u8, hard_mask=False)
+            return v
         lat, _ = self._encode_to_latents(ids, floats, legal_u8)
         for blk in self.blocks[:-1]:
             lat = blk(lat)
@@ -473,9 +504,19 @@ class OakPerceiverModel(_OakTinyBase):
         if policy_only:
             return policy_logits, None
 
-        value_logits = self.value_head(hl[:, 0]).float()
+        cls = hl[:, 0]
+        act_tokens = torch.cat([he[:, 2:6], he[:, 7:12]], dim=1)
+        value_logits = self.value_head(cls).float()
+        v_jepa_all = None
+        if self.jepa_head is not None and self.cfg.jepa_val_refine:
+            value_logits, v_jepa_all = self.jepa_head.refine_value(
+                cls, act_tokens, policy_logits, legal_u8, self.value_head, value_logits,
+            )
         if return_aux:
-            return policy_logits, value_logits, None, {}
+            aux = {"cls": cls, "act_tokens": act_tokens}
+            if v_jepa_all is not None:
+                aux["jepa_v_all"] = v_jepa_all
+            return policy_logits, value_logits, None, aux
         if with_q:
             return policy_logits, value_logits, None
         return (policy_logits, value_logits, None) if return_h else (policy_logits, value_logits)

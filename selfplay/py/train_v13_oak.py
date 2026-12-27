@@ -58,6 +58,7 @@ from oak_rby5_model import (  # noqa: E402
     magnet_safe_logp,
     param_breakdown,
 )
+from oak_jepa import compute_jepa_multistep_loss  # noqa: E402
 from oak_tiny_models import OakTinyConfig, build_oak_tiny_model  # noqa: E402
 
 
@@ -645,12 +646,31 @@ def flat_rl_step_v13(
     val_rank_w: float = 0.0,
     h_in: torch.Tensor | None = None,
     seq_len: int = 1,
+    jepa_w: float = 0.0,
+    jepa_val_equiv_w: float = 0.50,
+    jepa_var_w: float = 0.05,
+    jepa_trunk_scale: float = 0.15,
+    jepa_pol_w: float = 0.0,
+    jepa_ema_proj: torch.Tensor | None = None,
+    jepa_ema_act: torch.Tensor | None = None,
+    jepa_tgt_v: torch.Tensor | None = None,
+    jepa_valid: torch.Tensor | None = None,
 ):
-    """Single compiled oak-style PPO + Dual-Clip + R-NaD ref KL + Expected SARSA + capped Dual PP + detached belief step."""
+    """Single compiled oak-style PPO + Dual-Clip + R-NaD ref KL + Expected SARSA + capped Dual PP + detached belief + optional JEPA step."""
     legal = legal_u8 > 0
     use_q = model.cfg.q_head and q_coef > 0.0
-    use_aux = (model.cfg.pp_aux and pp_w > 0.0 and pp_usage_tgt is not None) or (
-        model.cfg.belief_head and bel_w > 0.0 and priv_ids is not None
+    use_jepa = (
+        jepa_w > 0.0
+        and getattr(model, "jepa_head", None) is not None
+        and jepa_ema_proj is not None
+        and jepa_tgt_v is not None
+        and jepa_valid is not None
+    )
+    use_aux = (
+        use_jepa
+        or (jepa_pol_w > 0.0 and getattr(model, "jepa_head", None) is not None)
+        or (model.cfg.pp_aux and pp_w > 0.0 and pp_usage_tgt is not None)
+        or (model.cfg.belief_head and bel_w > 0.0 and priv_ids is not None)
     )
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
         out = model(
@@ -739,6 +759,45 @@ def flat_rl_step_v13(
         bel_loss = belief_loss_from_logits(aux["belief_species"], aux["belief_moves"], bel_sp, bel_mv, bel_slot, row_w=wn)
         loss = loss + bel_w * bel_loss
 
+    jepa_loss = torch.zeros((), device=ids.device)
+    jepa_cos = torch.zeros((), device=ids.device)
+    jepa_veq = torch.zeros((), device=ids.device)
+    if use_jepa and "cls" in aux and "act_tokens" in aux:
+        b_idx = torch.arange(ids.shape[0], device=ids.device)
+        u_taken = aux["act_tokens"][b_idx, action.long()]
+        jepa_loss, jm = compute_jepa_multistep_loss(
+            model.jepa_head,
+            model.value_head,
+            aux["cls"],
+            u_taken,
+            jepa_ema_proj,
+            jepa_ema_act,
+            jepa_tgt_v,
+            jepa_valid,
+            trunk_scale=jepa_trunk_scale,
+            val_equiv_w=jepa_val_equiv_w,
+            var_floor_w=jepa_var_w,
+        )
+        jepa_cos = jm["jepa_cos"]
+        jepa_veq = jm["jepa_veq"]
+        loss = loss + jepa_w * jepa_loss
+
+    if jepa_pol_w > 0.0 and getattr(model, "jepa_head", None) is not None and "cls" in aux and "act_tokens" in aux:
+        # 1-ply JEPA lookahead policy-improvement KL pull (TD-MPC2 / MPO style; detached Q target)
+        with torch.no_grad():
+            if "jepa_v_all" in aux:
+                v_all_j = aux["jepa_v_all"].detach().float()
+            else:
+                z_all_j = model.jepa_head.predict_all_actions(aux["cls"].detach(), aux["act_tokens"].detach())
+                v_all_j = model.value_head(z_all_j).float()
+            pr_j = torch.softmax(v_all_j, dim=-1)
+            q_j = pr_j[..., 0] + 0.5 * pr_j[..., 2]
+            pi_j = torch.softmax((q_j / 0.05).masked_fill(~legal, NEG_LOGIT), dim=-1)
+            pi_j = torch.where(legal, pi_j, torch.zeros_like(pi_j))
+            pi_j = pi_j / pi_j.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+        jepa_pol_kl = (-(pi_j * safe_logp).sum(dim=-1) * wn).mean()
+        loss = loss + jepa_pol_w * jepa_pol_kl
+
     ent = -(p * safe_logp).sum(-1)
     n_leg = legal.sum(dim=-1).float().clamp(min=2.0)
     pmax = p.amax(dim=-1)
@@ -750,6 +809,9 @@ def flat_rl_step_v13(
         "q": q_loss.detach(),
         "pp": pp_loss.detach(),
         "bel": bel_loss.detach(),
+        "jepa": jepa_loss.detach(),
+        "jepa_cos": jepa_cos.detach(),
+        "jepa_veq": jepa_veq.detach(),
         "kl_data": kl_data.detach(),
         "kl_mag": kl_mag.detach(),
         "kl_ref": kl_ref.detach(),
@@ -874,6 +936,14 @@ def measure_trunk_grad_split(
     val_rank_w: float = 0.0,
     h_in: torch.Tensor | None = None,
     seq_len: int = 1,
+    jepa_w: float = 0.0,
+    jepa_val_equiv_w: float = 0.50,
+    jepa_var_w: float = 0.05,
+    jepa_trunk_scale: float = 0.15,
+    jepa_ema_proj: torch.Tensor | None = None,
+    jepa_ema_act: torch.Tensor | None = None,
+    jepa_tgt_v: torch.Tensor | None = None,
+    jepa_valid: torch.Tensor | None = None,
 ) -> dict[str, float]:
     """Compute exact L2 gradient norm pull into trunk (and optional hist_gru) from each head separately,
     plus relative pull shares and cosine similarity cos(g_policy, g_value)."""
@@ -887,8 +957,17 @@ def measure_trunk_grad_split(
     )
     legal = legal_u8 > 0
     use_q = model.cfg.q_head and q_coef > 0.0
-    use_aux = (model.cfg.pp_aux and pp_w > 0.0 and pp_usage_tgt is not None) or (
-        model.cfg.belief_head and bel_w > 0.0 and priv_ids is not None
+    use_jepa = (
+        jepa_w > 0.0
+        and getattr(model, "jepa_head", None) is not None
+        and jepa_ema_proj is not None
+        and jepa_tgt_v is not None
+        and jepa_valid is not None
+    )
+    use_aux = (
+        use_jepa
+        or (model.cfg.pp_aux and pp_w > 0.0 and pp_usage_tgt is not None)
+        or (model.cfg.belief_head and bel_w > 0.0 and priv_ids is not None)
     )
 
     def _grads(loss_scalar: torch.Tensor, params: list[torch.nn.Parameter]) -> tuple[float, list[torch.Tensor | None]]:
@@ -969,7 +1048,7 @@ def measure_trunk_grad_split(
         )
         cos_pv = dot_pv / max(gp_n * gv_n, 1e-12) if (gp_n > 0.0 and gv_n > 0.0) else 0.0
 
-        res = {"p": gp_n, "v": gv_n, "q": 0.0, "pp": 0.0, "bel": 0.0, "cos_pv": cos_pv}
+        res = {"p": gp_n, "v": gv_n, "q": 0.0, "pp": 0.0, "bel": 0.0, "jepa": 0.0, "cos_pv": cos_pv}
         if hist_params:
             res["hist_p"] = _grads(pol_l, hist_params)[0]
             res["hist_v"] = _grads(val_l, hist_params)[0]
@@ -986,11 +1065,21 @@ def measure_trunk_grad_split(
             bel_sp, bel_mv, bel_slot = belief_targets(ids, priv_ids, priv_floats, model.cfg.n_species, model.cfg.n_moves)
             bel_l = bel_w * belief_loss_from_logits(aux["belief_species"], aux["belief_moves"], bel_sp, bel_mv, bel_slot, row_w=wn)
             res["bel"] = _grads(bel_l, trunk_params)[0]
+        if use_jepa and "cls" in aux and "act_tokens" in aux:
+            b_idx = torch.arange(ids.shape[0], device=ids.device)
+            u_taken = aux["act_tokens"][b_idx, action.long()]
+            jl, _ = compute_jepa_multistep_loss(
+                model.jepa_head, model.value_head, aux["cls"], u_taken,
+                jepa_ema_proj, jepa_ema_act, jepa_tgt_v, jepa_valid,
+                trunk_scale=jepa_trunk_scale, val_equiv_w=jepa_val_equiv_w, var_floor_w=jepa_var_w,
+            )
+            res["jepa"] = _grads(jepa_w * jl, trunk_params)[0]
 
-        tot = max(res["p"] + res["v"] + res["q"] + res["pp"] + res["bel"], 1e-12)
+        tot = max(res["p"] + res["v"] + res["q"] + res["pp"] + res["bel"] + res["jepa"], 1e-12)
         res["p_share"] = res["p"] / tot
         res["v_share"] = res["v"] / tot
         res["q_share"] = res["q"] / tot
+        res["jepa_share"] = res["jepa"] / tot
         res["v_over_p"] = res["v"] / max(res["p"], 1e-12)
         return res
     finally:
@@ -998,11 +1087,12 @@ def measure_trunk_grad_split(
 
 
 def _format_grad_split(gs: dict[str, float]) -> str:
+    j_str = f",jepa={gs['jepa']:.2f}[{100*gs.get('jepa_share', 0.0):.0f}%]" if gs.get("jepa", 0.0) > 0.0 else ""
     s = (
         f"trunk(p={gs['p']:.2f}[{100*gs['p_share']:.0f}%],"
         f"v={gs['v']:.2f}[{100*gs['v_share']:.0f}%],"
         f"q={gs['q']:.2f}[{100*gs['q_share']:.0f}%],"
-        f"pp={gs['pp']:.2f},bel={gs['bel']:.2f} | "
+        f"pp={gs['pp']:.2f},bel={gs['bel']:.2f}{j_str} | "
         f"v/p={gs['v_over_p']:.2f},cos_pv={gs['cos_pv']:+.2f})"
     )
     if "hist_p" in gs:
@@ -2768,7 +2858,8 @@ def load_init_weights(
     stats = {"exact": 0, "expanded": 0, "new": 0, "skipped": 0}
     for name, fresh in cur.items():
         if name not in sd:
-            if fresh.is_floating_point():
+            # Keep freshly initialized jepa_head (projector/predictor + zero-init residual transition) intact!
+            if "jepa_head" not in name and fresh.is_floating_point():
                 fresh.mul_(beta)
             stats["new"] += 1
             continue
@@ -3181,6 +3272,14 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             perm_c = None
             n_chunks = 0
             val_unfilt = bool(args.val_unfiltered)
+            use_jepa_iter = bool(
+                args.complete_games
+                and (not use_rec)
+                and args.jepa_w > 0.0
+                and getattr(model, "jepa_head", None) is not None
+                and getattr(ema, "jepa_head", None) is not None
+            )
+            f_tgt_v_full = f_tgt_v if use_jepa_iter else None
             if args.complete_games and use_rec:
                 bptt_chunks = build_bptt_chunks(
                     cg_data, f_adv, f_tgt_v, f_q_tgt, kept_idx, row_w,
@@ -3277,6 +3376,60 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                             re = min(f_ids.shape[0], rs + ub_r_rows)
                             rfn = ref_pol_fn if (re - rs) == ub_r_rows else _ref_pol_slp_flat
                             f_ref_slp[rs:re] = rfn(ref_model, f_ids[rs:re], f_fl[rs:re], f_leg[rs:re], amp)
+
+            # Precompute stop-gradient EMA JEPA targets (SPR / BYOL / EfficientZero) once per iter when enabled
+            jepa_ema_proj_all = None
+            jepa_ema_act_all = None
+            jepa_next_idx = None
+            jepa_valid_all = None
+            jepa_orig_idx = None
+            if use_jepa_iter:
+                j_k = max(1, int(args.jepa_steps))
+                st_j = cg_data["start"].to(device=device, dtype=torch.long)
+                ln_j = cg_data["length"].to(device=device, dtype=torch.long)
+                end_j = torch.repeat_interleave(st_j + ln_j, ln_j)           # [n_dec]
+                ar_j = torch.arange(n_dec, device=device, dtype=torch.long)
+                nxt_cols, val_cols = [], []
+                for step_k in range(1, j_k + 1):
+                    vk = (ar_j + step_k) < end_j
+                    nxt_cols.append(torch.where(vk, ar_j + step_k, ar_j))
+                    val_cols.append(vk)
+                jepa_next_idx = torch.stack(nxt_cols, dim=1)                 # [n_dec, K]
+                jepa_valid_all = torch.stack(val_cols, dim=1)                # [n_dec, K]
+                jepa_orig_idx = None if val_unfilt else kept_idx
+                p_dim = int(ema.jepa_head.proj_dim)
+                d_act_j = int(ema.jepa_head.d_act)
+                jepa_ema_proj_all = torch.empty((n_dec, p_dim), dtype=torch.float16, device=device)
+                jepa_ema_act_all = torch.empty((n_dec, d_act_j), dtype=torch.float16, device=device) if j_k > 1 else None
+                ema.eval()
+                with torch.no_grad():
+                    for rs in range(0, n_dec, ub_r_rows):
+                        re = min(n_dec, rs + ub_r_rows)
+                        if val_unfilt:
+                            ids_j, fl_j, leg_j, act_j = f_ids[rs:re], f_fl[rs:re], f_leg[rs:re], f_act[rs:re]
+                        else:
+                            ids_j = cg_data["ids"][rs:re].to(device, non_blocking=True)
+                            fl_j = cg_data["floats"][rs:re].to(device, non_blocking=True)
+                            leg_j = cg_data["legal"][rs:re].to(device, non_blocking=True)
+                            act_j = cg_data["action"][rs:re].to(device, non_blocking=True)
+                        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                            _, _, _, aux_e = ema(ids_j, fl_j.bfloat16() if amp else fl_j.float(), leg_j, return_aux=True, hard_mask=False)
+                            proj_e = ema.jepa_head.project(aux_e["cls"])
+                        jepa_ema_proj_all[rs:re] = proj_e.half()
+                        if jepa_ema_act_all is not None:
+                            bi_j = torch.arange(re - rs, device=device)
+                            jepa_ema_act_all[rs:re] = aux_e["act_tokens"][bi_j, act_j.long()].half()
+
+            def _gather_jepa_batch(sl_idx: torch.Tensor):
+                if jepa_ema_proj_all is None:
+                    return None, None, None, None
+                orig = sl_idx if jepa_orig_idx is None else jepa_orig_idx[sl_idx]
+                ni = jepa_next_idx[orig]                                     # [B, K]
+                ep = jepa_ema_proj_all[ni]                                   # [B, K, P]
+                ea = jepa_ema_act_all[ni[:, :-1]] if jepa_ema_act_all is not None else None
+                tv = f_tgt_v_full[ni]                                        # [B, K, 3]
+                vl = jepa_valid_all[orig]                                    # [B, K]
+                return ep, ea, tv, vl
             t_ref_done = time.perf_counter()
 
             def _run_grad_audit() -> dict[str, float]:
@@ -3305,6 +3458,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     )
                 n_eff_g = n_dec if val_unfilt else n_kept
                 sl_g = perm[:min(2048, n_eff_g)]
+                jep_g, jea_g, jtv_g, jvl_g = _gather_jepa_batch(sl_g)
                 return measure_trunk_grad_split(
                     model, f_ids[sl_g], f_fl[sl_g], f_leg[sl_g], f_act[sl_g], f_slp[sl_g],
                     f_adv[sl_g], f_tgt_v[sl_g], f_q_tgt[sl_g],
@@ -3321,6 +3475,9 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     row_w=perm_w[:min(2048, n_eff_g)],
                     val_row_w=perm_vw[:min(2048, n_eff_g)] if perm_vw is not None else None,
                     val_rank_w=args.val_rank_w,
+                    jepa_w=args.jepa_w, jepa_val_equiv_w=args.jepa_val_equiv_w,
+                    jepa_var_w=args.jepa_var_w, jepa_trunk_scale=args.jepa_trunk_scale,
+                    jepa_ema_proj=jep_g, jepa_ema_act=jea_g, jepa_tgt_v=jtv_g, jepa_valid=jvl_g,
                 )
 
             # Startup gradient-pull audit right before the very first optimizer step
@@ -3409,6 +3566,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                         sl_w = grp_w[k:k + ub]
                         sl_vw = grp_vw[k:k + ub] if grp_vw is not None else None
                         m_len = int(sl.numel())
+                        jep_b, jea_b, jtv_b, jvl_b = _gather_jepa_batch(sl)
                         fn = step_fn if m_len == ub else flat_rl_step_v13
                         loss, m = fn(
                             model, f_ids[sl], f_fl[sl], f_leg[sl], f_act[sl], f_slp[sl],
@@ -3426,6 +3584,10 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                             ref_safe_logp=f_ref_slp[sl] if f_ref_slp is not None else None,
                             val_row_w=sl_vw,
                             val_rank_w=args.val_rank_w,
+                            jepa_w=args.jepa_w, jepa_val_equiv_w=args.jepa_val_equiv_w,
+                            jepa_var_w=args.jepa_var_w, jepa_trunk_scale=args.jepa_trunk_scale,
+                            jepa_pol_w=args.jepa_pol_w,
+                            jepa_ema_proj=jep_b, jepa_ema_act=jea_b, jepa_tgt_v=jtv_b, jepa_valid=jvl_b,
                         )
                         scale = m_len / float(g_len)
                         (loss * scale).backward()
@@ -3498,6 +3660,11 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             bptt_chunks = None
             c_ref_slp = None
             f_ref_slp = None
+            jepa_ema_proj_all = None
+            jepa_ema_act_all = None
+            jepa_next_idx = None
+            jepa_valid_all = None
+            f_tgt_v_full = None
 
             # Optional recent pool snapshot update
             pool_str = ""
@@ -3556,6 +3723,11 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             dt_tot = max(t2 - t0, 1e-3)
             rnad_str = f" kl_ref {avg.get('kl_ref', 0):.4f}" if args.rnad_eta > 0.0 else ""
             vrk_m_str = f" vrk {avg.get('vrk', 0):.4f}" if args.val_rank_w > 0.0 else ""
+            jepa_m_str = (
+                f" jepa {avg.get('jepa', 0):.4f}(cos={avg.get('jepa_cos', 0):.3f},veq={avg.get('jepa_veq', 0):.4f})"
+                if use_jepa_iter
+                else ""
+            )
             klt_str = f"(tgt={cur_dkl:.4f})" if (in_cd and use_kl_cd) else ""
             cap_n = int(cstats.get("capped", 0))
             cap_str = f", cap={cap_n}({100.0 * cap_n / max(cstats['games'], 1):.1f}%)" if args.complete_games else ""
@@ -3565,7 +3737,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 f"iter {it} dec {n_dec:,} (kept {n_kept:,}, {args.adv_filt_mode}, rms={raw_adv_rms:.3f}->{kept_adv_rms:.2f}) "
                 f"games {cstats['games']:,} ({cstats['games']/dt_tot:.0f} g/s, {n_dec/dt_tot:,.0f} dec/s{cap_str}) | "
                 f"vce {avg.get('val', 0):.4f}{vrk_m_str} qce {avg.get('q', 0):.4f}(r={q_cor:+.2f},sp={q_sp_mean:.3f}) "
-                f"pp {avg.get('pp', 0):.4f} bel {avg.get('bel', 0):.4f} | "
+                f"pp {avg.get('pp', 0):.4f} bel {avg.get('bel', 0):.4f}{jepa_m_str} | "
                 f"H {avg.get('H', 0):.3f} Hn {avg.get('Hn', 0):.3f} p99 {100*avg.get('p99', 0):.1f}% "
                 f"clip {avg.get('clip', 0):.3f} KL {kl_step:.4f}/{kl_iter:.4f}{klt_str}{rnad_str} mag {magnet:.4f} gn {grad_norm_sum/max(opt_steps,1):.2f} | "
                 f"lr {lr:.2e}{lr_w_str} steps {opt_steps} | act {t1-t0:.1f}s tr {t2-t1:.1f}s(p={t_prep_done-t1:.1f},r={t_ref_done-t_prep_done:.1f},b={t2-t_ref_done:.1f}) mem {mem_gb:.1f}GiB"
@@ -3663,6 +3835,7 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "d_lat", "lat_layers", "lat_heads", "lat_ff",
         "qk_norm", "manual_attn", "pair_bias", "extra_obs_v2", "hist_gru_d",
         "q_head", "pp_aux", "belief_head", "aux_trunk_scale",
+        "jepa_head", "jepa_proj_dim", "jepa_val_refine",
     },
     "distill": {
         "enabled", "teacher", "iterations", "games", "turns", "microbatch",
@@ -3681,6 +3854,7 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "kl_up_patience", "kl_down_patience", "kl_probe_rows",
         "magnet_kind", "magnet_coef", "magnet_decay", "magnet_ceil", "magnet_floor", "magnet_fixed",
         "clip", "dual_clip", "rnad_eta", "rnad_every", "policy_coef", "vf_coef", "val_rank_w", "kl_coef", "q_coef", "q_td_mix", "pp_w", "bel_w",
+        "jepa_w", "jepa_steps", "jepa_val_equiv_w", "jepa_var_w", "jepa_trunk_scale", "jepa_pol_w",
         "gamma", "td_lambda", "gae_lambda", "timeout_loss", "adv_winsor", "adv_target_rms",
         "adv_filt_mode", "val_unfiltered", "q_spread_keep", "q_spread_floor", "q_spread_warmup",
         "ht_top_frac", "ht_low_frac", "adv_filt_rate", "adv_filt_thresh",
@@ -3741,7 +3915,7 @@ def load_v13_config(path: str | Path, mode: str) -> tuple[dict, dict]:
         if k in tm:
             d[k] = tm[k]
 
-    for k in ("arch", "d", "layers", "heads", "ff", "emb", "d_lat", "lat_layers", "lat_heads", "lat_ff", "aux_trunk_scale", "extra_obs_v2", "hist_gru_d"):
+    for k in ("arch", "d", "layers", "heads", "ff", "emb", "d_lat", "lat_layers", "lat_heads", "lat_ff", "aux_trunk_scale", "extra_obs_v2", "hist_gru_d", "jepa_head", "jepa_proj_dim", "jepa_val_refine"):
         if k in ar:
             d[k] = ar[k]
     for flag, dest in (
@@ -3825,6 +3999,9 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--no-pp-aux", action="store_true")
     ap.add_argument("--no-belief-head", action="store_true")
     ap.add_argument("--aux-trunk-scale", type=float, default=0.10)
+    ap.add_argument("--jepa-head", action="store_true", default=False)
+    ap.add_argument("--jepa-proj-dim", type=int, default=128)
+    ap.add_argument("--jepa-val-refine", action="store_true", default=False)
     ap.add_argument("--hist-gru-d", type=int, default=0)
 
     # Data & environments
@@ -3921,6 +4098,12 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--q-td-mix", type=float, default=0.0)
     ap.add_argument("--pp-w", type=float, default=0.08)
     ap.add_argument("--bel-w", type=float, default=0.08)
+    ap.add_argument("--jepa-w", type=float, default=0.0)
+    ap.add_argument("--jepa-steps", type=int, default=2)
+    ap.add_argument("--jepa-val-equiv-w", type=float, default=0.50)
+    ap.add_argument("--jepa-var-w", type=float, default=0.05)
+    ap.add_argument("--jepa-trunk-scale", type=float, default=0.15)
+    ap.add_argument("--jepa-pol-w", type=float, default=0.0)
 
     ap.add_argument("--gamma", type=float, default=0.9998)
     ap.add_argument("--td-lambda", type=float, default=0.60)
@@ -4015,6 +4198,9 @@ def main() -> None:
             emb=args.emb,
             qk_norm=not args.no_qk_norm,
             manual_attn=not args.no_manual_attn,
+            jepa_head=bool(args.jepa_head),
+            jepa_proj_dim=int(args.jepa_proj_dim),
+            jepa_val_refine=bool(args.jepa_val_refine),
         )
     else:
         cfg = OakRby5Config(

@@ -1015,7 +1015,7 @@ class OakRby5Model(nn.Module):
                 return (policy_logits, value_logits, q_out, h_new) if return_h else (policy_logits, value_logits, q_out)
             return (policy_logits, value_logits, h_new) if return_h else (policy_logits, value_logits)
 
-        aux = {}
+        aux = {"cls": cls, "act_tokens": torch.cat([our_moves, our_bench], dim=1)}
         if self.pp_usage_head is not None:
             s_aux = float(self.cfg.aux_trunk_scale)
             aux["pp_usage"] = self.pp_usage_head(grad_scale(our_moves, s_aux)).float()  # [B, 4, 2]
