@@ -1,0 +1,194 @@
+# v13_oak_v4_phaseB: Phase-B Adaptive KL-Target Cooldown + 90% Gen 1 OU Specialization + Auto-SWA
+#
+# Replaces static 1-sqrt(p) LR decay with geometric KL-target annealing (`desired_kl: 0.0045 -> 0.0010`)
+# driven by our live KL-adaptive LR controller (`kl_lr_factor=1.15`, deadband `[0.7x, 1.4x]`, `lr_floor=5e-7`),
+# while specializing the team mix from 60% -> 90% real Gen 1 OU (`mutated=0.05, random=0.05`) and saving
+# 8 dense EMA checkpoints (every 25 iters over 200 iters) -> automatic SWA (`swa.pt`).
+#
+# Launch (automatically stops running job, reads current iter from latest.pt, runs 200-iter adaptive KL
+# cooldown, and builds /root/work/v13_oak_v4_midgame/rl/swa.pt):
+#   bash selfplay/launch_v13_vast.sh cooldown 200 selfplay/configs/v13_oak_v4_phaseB.toml
+#   tail -f /root/work/v13_oak_v4_midgame/vast.log
+
+[paths]
+out_dir = "/root/work/v13_oak_v4_midgame"
+deps_dir = "/root/work/deps"
+inductor_cache = "/root/work/inductor_cache"
+triton_cache = "/root/work/triton_cache"
+tables = "selfplay/data/tables"
+init = "/root/work/v13_pure_oak/rl/swa.pt"
+
+[runtime]
+background = true
+compile = "auto"
+seed = 1
+threads = 0
+lanes = 2
+max_turns = 300
+
+[teams]
+teams_a = "selfplay/teams/superpool/gen1ou"
+teams_b = "selfplay/data/teams/hl_05_26/gen1ou"
+teams_c = "selfplay/teams/strong_teams2/gen1ou"
+shares = "1,1,1"
+team_exp3 = true
+team_exp3_gamma = 0.20
+team_exp3_floor = 0.08
+team_exp3_tau = 200000.0
+
+# Phase B OU specialization: 90% real Gen 1 OU, 5% mutated + 5% random anti-overfit regularization
+mutated_teams = "/root/work/diverse_teams/mutated_ou"
+mutated_frac = 0.05
+random_teams = "/root/work/diverse_teams/broad_random"
+random_frac = 0.05
+diverse_auto_generate = true
+diverse_n_mutated = 4000
+diverse_n_random = 4000
+
+[arch]
+d = 512
+layers = 6
+heads = 8
+ff = 1024
+emb = 64
+qk_norm = true
+manual_attn = true
+pair_bias = true
+extra_obs_v2 = true
+hist_gru_d = 128
+q_head = true
+pp_aux = false
+belief_head = false
+aux_trunk_scale = 0.10
+
+[distill]
+enabled = false
+teacher = "selfplay/models/soup_second_half.pt"
+iterations = 80
+games = 6144
+turns = 32
+microbatch = 4096
+optimizer = "muon"
+muon_lr_ratio = 1.5
+lr = 3.0e-4
+lr_min = 3.0e-5
+val_weight = 1.0
+teacher_temp = 1.0
+target_temp = 1.0
+eval_temp = 0.0
+eval_every = 20
+eval_games = 2000
+stop_score = 0.485
+stop_confirm = 1
+
+[rl]
+games = 4096
+turns = 32
+complete_games = true
+games_per_iter = 8192
+at_cap = "draw"
+
+shrink_alpha = 0.80
+perturb_beta = 0.20
+
+bptt_len = 16
+
+midgame_reset_frac = 0.20
+midgame_cap = 4096
+midgame_beta = 1.0
+midgame_rho = 0.10
+midgame_min_turn = 8
+midgame_min_alive = 2
+midgame_max_alive = 10
+
+eg_rescore = 10000
+ovo_per_step = 32
+
+minibatch = 16384
+microbatch = 4096
+optimizer = "adamw"
+weight_decay = 1.0e-4
+muon_lr_ratio = 0.5
+max_grad_norm = 0.267
+
+# Phase B Adaptive KL-Target Cooldown: LR adapts automatically to hold KL on 0.0045 -> 0.0010 trajectory
+lr_schedule = "adaptive"
+lr_init = 1.0e-5
+lr_ceil = 2.0e-4
+lr_floor = 5.0e-7
+lr_warmup_iters = 20
+desired_kl = 0.0045
+desired_kl_end = 0.0010
+kl_lr_factor = 1.15
+kl_high_mult = 1.4
+kl_low_mult = 0.7
+start_step = 0.0
+schedule_decisions = 5000000.0
+lr_coef = 0.003
+lr_decay = 0.6
+
+magnet_kind = "attack_switch"
+magnet_coef = 0.05
+magnet_decay = 0.3
+magnet_ceil = 0.10
+magnet_floor = 0.005
+magnet_fixed = 0.005
+
+clip = 0.20
+dual_clip = 3.0
+rnad_eta = 0.02
+rnad_every = 100
+policy_coef = 1.0
+vf_coef = 1.0
+val_rank_w = 0.0
+kl_coef = 0.10
+q_coef = 1.0
+q_td_mix = 0.0
+pp_w = 0.0
+bel_w = 0.0
+
+gamma = 1.0
+td_lambda = 0.85
+gae_lambda = 0.80
+timeout_loss = false
+adv_winsor = 0.0
+adv_target_rms = 0.0
+
+adv_filt_mode = "abs"
+val_unfiltered = true
+q_spread_keep = 0.50
+q_spread_floor = 0.12
+q_spread_warmup = 15
+ht_top_frac = 0.35
+ht_low_frac = 0.25
+adv_filt_rate = 0.50
+adv_filt_thresh = 0.01
+
+pool_frac = 0.20
+pool_size = 8
+pool_every = 50
+pool_switch_every = 2
+
+ema = 0.98
+iterations = 8000
+save_every = 50
+log_grad_split_every = 50
+val_cal_every = 50
+
+cooldown_from = 0
+cooldown_iters = 200
+cooldown_save_every = 25
+stop_after_cooldown = true
+swa_last = 8
+
+[eval]
+every = 50
+games = 2000
+final_games = 4000
+opponents = [
+  "v13p=sp:/root/work/v13_pure_oak/rl/swa.pt",
+  "v11=sp:/root/work/v11/rl/swa.pt",
+  "base=sp:selfplay/models/soup_second_half.pt",
+  "v1=sp:selfplay/models/v1_ema_5500.pt",
+  "w10000=pv:selfplay/models/weights_10000.pt",
+]

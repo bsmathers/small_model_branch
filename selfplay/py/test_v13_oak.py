@@ -1062,7 +1062,9 @@ def test_10_stage2_pool_and_val_unfiltered():
         parse_args_with_config,
     )
 
-    # 10a. Strict TOML parsing of v13_oak_v4_stage2.toml
+    # 10a. Strict TOML parsing of v13_oak_v4_stage2.toml & v13_oak_v4_phaseB.toml + adaptive KL-target cooldown math
+    from train_v13_oak import effective_desired_kl, lr_and_magnet_v13
+
     s2_cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "v13_oak_v4_stage2.toml"))
     assert os.path.isfile(s2_cfg), f"missing config: {s2_cfg}"
     a2 = parse_args_with_config(["/tmp/v13_v4_s2_test", "--config", s2_cfg, "--mode", "rl"])
@@ -1072,6 +1074,23 @@ def test_10_stage2_pool_and_val_unfiltered():
     assert abs(a2.pool_frac - 0.20) < 1e-9 and a2.pool_size == 8 and a2.pool_every == 50
     assert a2.adv_filt_mode == "abs" and a2.val_unfiltered is True
     assert a2.val_rank_w == 0.0 and a2.val_cal_every == 100 and a2.eval_every == 100
+
+    pb_cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "v13_oak_v4_phaseB.toml"))
+    assert os.path.isfile(pb_cfg), f"missing config: {pb_cfg}"
+    ab = parse_args_with_config(["/tmp/v13_v4_pb_test", "--config", pb_cfg, "--mode", "rl"])
+    assert abs(ab.desired_kl - 0.0045) < 1e-9 and abs(ab.desired_kl_end - 0.0010) < 1e-9
+    assert abs(ab.mutated_frac - 0.05) < 1e-9 and abs(ab.random_frac - 0.05) < 1e-9
+    assert ab.cooldown_iters == 200 and ab.cooldown_save_every == 25 and ab.stop_after_cooldown is True
+    # Verify geometric KL target annealing & that lr_and_magnet_v13 preserves adaptive_lr when desired_kl_end > 0
+    k_start = effective_desired_kl(4001, 0.0045, 0.0010, 4001, 200)
+    k_mid = effective_desired_kl(4100, 0.0045, 0.0010, 4001, 200)
+    k_end = effective_desired_kl(4200, 0.0045, 0.0010, 4001, 200)
+    assert abs(k_start - 0.0045) < 1e-9 and abs(k_end - 0.0010) < 1e-9 and 0.0020 < k_mid < 0.0023, (k_start, k_mid, k_end)
+    lr_cd, _, _, in_cd = lr_and_magnet_v13(
+        0.0, 4100, schedule="adaptive", lr_floor=5e-7, lr_ceil=2e-4, adaptive_lr=4.2e-6,
+        desired_kl_end=0.0010, cooldown_from=4001, cooldown_iters=200,
+    )
+    assert in_cd and abs(lr_cd - 4.2e-6) < 1e-12, (lr_cd, in_cd)
 
     # 10b. Decoupled val_row_w vs row_w + pairwise val_rank_w: row_w=0 + val_row_w=1 gives ZERO policy grad & NONZERO value+Q grad!
     torch.manual_seed(1010)

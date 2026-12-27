@@ -101,6 +101,20 @@ def update_adaptive_lr(
     return max(lr_floor, min(lr_ceil, float(lr)))
 
 
+def effective_desired_kl(
+    iteration: int,
+    desired_kl: float,
+    desired_kl_end: float,
+    cooldown_from: int,
+    cooldown_iters: int,
+) -> float:
+    """Geometric KL-target annealing during adaptive KL cooldown (`desired_kl -> desired_kl_end`)."""
+    if desired_kl_end > 0.0 and cooldown_from > 0 and iteration >= cooldown_from:
+        prog = min(1.0, max(0.0, (iteration - cooldown_from) / max(cooldown_iters - 1, 1)))
+        return float(desired_kl) * ((float(desired_kl_end) / max(float(desired_kl), 1e-9)) ** prog)
+    return float(desired_kl)
+
+
 def lr_and_magnet_v13(
     seen: float,
     iteration: int,
@@ -114,6 +128,7 @@ def lr_and_magnet_v13(
     lr_floor: float = 5e-6,
     lr_warmup_iters: int = 0,
     adaptive_lr: float | None = None,
+    desired_kl_end: float = 0.0,
     magnet_coef: float = 0.05,
     magnet_decay: float = 0.3,
     magnet_ceil: float = 0.10,
@@ -132,7 +147,7 @@ def lr_and_magnet_v13(
     in_cooldown = cooldown_from > 0 and iteration >= cooldown_from
     if schedule == "adaptive":
         base_lr = float(adaptive_lr) if (adaptive_lr is not None and adaptive_lr > 0.0) else float(lr_ceil)
-        if in_cooldown:
+        if in_cooldown and desired_kl_end <= 0.0:
             prog = min(1.0, max(0.0, (iteration - cooldown_from + 1) / max(cooldown_iters, 1)))
             lr = lr_floor + (base_lr - lr_floor) * max(0.0, 1.0 - math.sqrt(prog))
         else:
@@ -2794,8 +2809,9 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     col_mode = f"complete({args.games_per_iter}g,cap={args.at_cap})" if args.complete_games else f"{args.games}x{args.turns}"
     pb = param_breakdown(model)
     div_str = f" mix(ou={ou_games}/mut={mut_games}/rnd={rnd_games})" if (mut_games > 0 or rnd_games > 0) else ""
+    kl_spec = f"{args.desired_kl:g}->{args.desired_kl_end:g}" if args.desired_kl_end > 0.0 else f"{args.desired_kl:g}"
     sched_str = (
-        f"adaptive(kl={args.desired_kl:g},x{args.kl_lr_factor:g},lr0={adaptive_lr:.1e})"
+        f"adaptive(kl={kl_spec},x{args.kl_lr_factor:g},lr0={adaptive_lr:.1e})"
         if args.lr_schedule == "adaptive"
         else f"{args.lr_schedule}(s0={args.start_step:g})"
     )
@@ -3055,6 +3071,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 lr_ceil=args.lr_ceil, lr_floor=args.lr_floor,
                 lr_warmup_iters=args.lr_warmup_iters,
                 adaptive_lr=adaptive_lr,
+                desired_kl_end=args.desired_kl_end,
                 magnet_coef=args.magnet_coef, magnet_decay=args.magnet_decay,
                 magnet_ceil=args.magnet_ceil, magnet_floor=args.magnet_floor,
                 magnet_fixed=args.magnet_fixed,
@@ -3333,14 +3350,19 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
 
             avg = {k: v / max(opt_steps, 1) for k, v in sums.items()}
 
-            # Loxias-style KL-adaptive LR update: kl_ctrl = max(kl_iter, 0.5 * kl_step) (post-warmup, outside cooldown)
+            # Loxias-style KL-adaptive LR update: kl_ctrl = max(kl_iter, 0.5 * kl_step)
+            # When desired_kl_end > 0, cooldown keeps the KL controller active while annealing desired_kl -> desired_kl_end!
             kl_step = avg.get("kl_data", 0.0)
             kl_ctrl = max(kl_iter, 0.5 * kl_step)
-            if args.lr_schedule == "adaptive" and not in_cd and it > args.lr_warmup_iters and opt_steps > 0:
+            use_kl_cd = args.lr_schedule == "adaptive" and args.desired_kl_end > 0.0
+            cur_dkl = effective_desired_kl(
+                it, args.desired_kl, args.desired_kl_end, args.cooldown_from, args.cooldown_iters,
+            )
+            if args.lr_schedule == "adaptive" and (not in_cd or use_kl_cd) and it > args.lr_warmup_iters and opt_steps > 0:
                 adaptive_lr = update_adaptive_lr(
                     adaptive_lr,
                     kl_ctrl,
-                    desired_kl=args.desired_kl,
+                    desired_kl=cur_dkl,
                     factor=args.kl_lr_factor,
                     high_mult=args.kl_high_mult,
                     low_mult=args.kl_low_mult,
@@ -3352,6 +3374,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             dt_tot = max(t2 - t0, 1e-3)
             rnad_str = f" kl_ref {avg.get('kl_ref', 0):.4f}" if args.rnad_eta > 0.0 else ""
             vrk_m_str = f" vrk {avg.get('vrk', 0):.4f}" if args.val_rank_w > 0.0 else ""
+            klt_str = f"(tgt={cur_dkl:.4f})" if (in_cd and use_kl_cd) else ""
             log(
                 out_dir,
                 f"iter {it} dec {n_dec:,} (kept {n_kept:,}, {args.adv_filt_mode}, rms={raw_adv_rms:.3f}->{kept_adv_rms:.2f}) "
@@ -3359,7 +3382,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 f"vce {avg.get('val', 0):.4f}{vrk_m_str} qce {avg.get('q', 0):.4f}(r={q_cor:+.2f},sp={q_sp_mean:.3f}) "
                 f"pp {avg.get('pp', 0):.4f} bel {avg.get('bel', 0):.4f} | "
                 f"H {avg.get('H', 0):.3f} Hn {avg.get('Hn', 0):.3f} p99 {100*avg.get('p99', 0):.1f}% "
-                f"clip {avg.get('clip', 0):.3f} KL {kl_step:.4f}/{kl_iter:.4f}{rnad_str} mag {magnet:.4f} gn {grad_norm_sum/max(opt_steps,1):.2f} | "
+                f"clip {avg.get('clip', 0):.3f} KL {kl_step:.4f}/{kl_iter:.4f}{klt_str}{rnad_str} mag {magnet:.4f} gn {grad_norm_sum/max(opt_steps,1):.2f} | "
                 f"lr {lr:.2e} steps {opt_steps} | act {t1-t0:.1f}s tr {t2-t1:.1f}s mem {mem_gb:.1f}GiB"
                 f"{gpu_str}{g_str}{eg_str}{plr_str}{pool_str}{exp3_str}",
             )
@@ -3383,10 +3406,11 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 "iteration": it, "seen": seen, "games": total_games,
                 "sched_step": sched_step, "adaptive_lr": adaptive_lr,
             }
+            cd_last = bool(args.stop_after_cooldown and args.cooldown_from > 0 and it >= args.cooldown_from + args.cooldown_iters - 1)
             save_every_cur = args.cooldown_save_every if in_cd else args.save_every
-            if it % save_every_cur == 0 or it == args.iterations:
+            if it % save_every_cur == 0 or it == args.iterations or cd_last:
                 atomic_save({"cfg": asdict(cfg), "model": ema.state_dict(), "state": state}, out_dir / f"ema_{it}.pt")
-            if it % 20 == 0 or it % save_every_cur == 0 or it == args.iterations:
+            if it % 20 == 0 or it % save_every_cur == 0 or it == args.iterations or cd_last:
                 payload = {
                     "cfg": asdict(cfg),
                     "model": model.state_dict(),
@@ -3400,14 +3424,14 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     payload["ref_model"] = ref_model.state_dict()
                 atomic_save(payload, latest_path)
 
-            if eval_opps and args.eval_every > 0 and it % args.eval_every == 0:
+            if eval_opps and args.eval_every > 0 and (it % args.eval_every == 0 or cd_last):
                 run_eval_suite(
                     ema, eval_opps, iteration=it, games=args.eval_games,
                     tables=args.tables, teams=teams, shares=shares, threads=n_threads,
                     device=device, amp=amp, eval_jsonl=eval_jsonl, out_dir=out_dir,
                 )
 
-            if args.stop_after_cooldown and args.cooldown_from > 0 and it >= args.cooldown_from + args.cooldown_iters - 1:
+            if cd_last:
                 log(out_dir, f"cooldown complete at iter {it}; stopping cleanly.")
                 break
     finally:
@@ -3458,7 +3482,7 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "midgame_min_turn", "midgame_min_alive", "midgame_max_alive",
         "optimizer", "weight_decay", "muon_lr_ratio", "max_grad_norm",
         "lr_schedule", "start_step", "schedule_decisions", "lr_coef", "lr_decay", "lr_init", "lr_ceil", "lr_floor", "lr_warmup_iters",
-        "desired_kl", "kl_lr_factor", "kl_high_mult", "kl_low_mult",
+        "desired_kl", "desired_kl_end", "kl_lr_factor", "kl_high_mult", "kl_low_mult",
         "magnet_kind", "magnet_coef", "magnet_decay", "magnet_ceil", "magnet_floor", "magnet_fixed",
         "clip", "dual_clip", "rnad_eta", "rnad_every", "policy_coef", "vf_coef", "val_rank_w", "kl_coef", "q_coef", "q_td_mix", "pp_w", "bel_w",
         "gamma", "td_lambda", "gae_lambda", "timeout_loss", "adv_winsor", "adv_target_rms",
@@ -3674,6 +3698,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--lr-floor", type=float, default=5e-6)
     ap.add_argument("--lr-warmup-iters", type=int, default=15)
     ap.add_argument("--desired-kl", type=float, default=0.005)
+    ap.add_argument("--desired-kl-end", type=float, default=0.0)
     ap.add_argument("--kl-lr-factor", type=float, default=1.5)
     ap.add_argument("--kl-high-mult", type=float, default=2.0)
     ap.add_argument("--kl-low-mult", type=float, default=0.5)
