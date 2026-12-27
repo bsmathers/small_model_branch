@@ -1,14 +1,6 @@
-"""Pure-BF16 RTX 3090 systems profiler for OakRby5Model (100% identical math, BF16+FP32-accum ONLY).
+"""Fast (~20s), clean-output strict-BF16 RTX 3090 benchmark (100% identical math, ZERO autotune spam).
 
-Measures exact ms/batch, projected 860k-row iter time, and peak VRAM across:
-  1. Component breakdown: pure-physics features vs token MLPs+GRU vs 6x OakSwiGLUBlock vs full fwd vs policy_only
-  2. Pure-BF16 compile/kernel options:
-       - bf16 default (current baseline)
-       - bf16 max-autotune-no-cudagraphs
-       - bf16 SDPA (manual_attn=False) default & max-autotune
-       - bf16 B=8192 default & max-autotune
-
-Usage on Vast (takes ~60s, does NOT touch any checkpoints):
+Usage on Vast:
   python selfplay/py/bench_v13_gpu.py --ckpt /root/work/v13_oak_v4_midgame/rl/ema_4000.pt
 """
 from __future__ import annotations
@@ -61,17 +53,10 @@ def make_inputs(B: int, seq_len: int, hist_d: int, device: torch.device, seed: i
     val_w = torch.ones(B, dtype=torch.float32)
     h_in = torch.randn(B // seq_len, hist_d, generator=g, dtype=torch.float16) if hist_d > 0 else None
     return {
-        "ids": ids.to(device),
-        "floats": floats.to(device),
-        "legal": legal.to(device),
-        "action": action.to(device),
-        "slp": slp.to(device),
-        "ref_slp": slp.half().to(device),
-        "adv": adv.to(device),
-        "tgt_v": tgt_v.to(device),
-        "q_tgt": q_tgt.to(device),
-        "row_w": row_w.to(device),
-        "val_w": val_w.to(device),
+        "ids": ids.to(device), "floats": floats.to(device), "legal": legal.to(device),
+        "action": action.to(device), "slp": slp.to(device), "ref_slp": slp.half().to(device),
+        "adv": adv.to(device), "tgt_v": tgt_v.to(device), "q_tgt": q_tgt.to(device),
+        "row_w": row_w.to(device), "val_w": val_w.to(device),
         "h_in": h_in.to(device) if h_in is not None else None,
     }
 
@@ -81,7 +66,7 @@ def _sync(device: torch.device):
         torch.cuda.synchronize(device)
 
 
-def bench_fn(fn, device: torch.device, warmup: int = 3, iters: int = 12) -> tuple[float, float]:
+def bench_fn(fn, device: torch.device, warmup: int = 3, iters: int = 10) -> tuple[float, float]:
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     for _ in range(warmup):
@@ -127,7 +112,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    ap.add_argument("--iters", type=int, default=12)
+    ap.add_argument("--iters", type=int, default=10)
     ap.add_argument("--quick", action="store_true")
     args = ap.parse_args()
 
@@ -154,68 +139,61 @@ def main():
     B = 128 if args.quick else 4096
     seq_len = 8
     N_ITER = 860_000
-    inp = make_inputs(B, seq_len, cfg.hist_gru_d, device)
     iters = 2 if args.quick else args.iters
-    warmup = 1 if args.quick else 4
+    warmup = 1 if args.quick else 3
+    inp = make_inputs(B, seq_len, cfg.hist_gru_d, device)
 
-    print(f"\n=== 1. STRICT BF16 COMPONENT BREAKDOWN (compiled, B={B}) ===")
+    # 1. Single-block micro-breakdown: where are the 9.7ms/block going?!
+    print(f"\n=== 1. SINGLE OakSwiGLUBlock BREAKDOWN (B={B}, N=18, d=512, ff=1024, BF16) ===")
     model.eval()
     with torch.no_grad():
-        def _enc():
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+            x0, bias0, _, _ = model._encode_tokens(
+                inp["ids"], inp["floats"].bfloat16() if amp else inp["floats"].float(),
+                inp["legal"], h_in=inp["h_in"], seq_len=seq_len,
+            )
+        blk = model.blocks[0]
+
+        def _blk_qkv_proj():
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                return model._encode_tokens(
-                    inp["ids"], inp["floats"].bfloat16() if amp else inp["floats"].float(),
-                    inp["legal"], h_in=inp["h_in"], seq_len=seq_len,
-                )
-        x0, bias0, _, _ = _enc()
+                return blk.qkv(blk.norm1(x0))
 
-        def _blks():
+        def _blk_ffn():
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                x = x0
-                for blk in model.blocks:
-                    x = blk(x, bias0)
-                return x
+                u, g = blk.w12(blk.norm2(x0)).chunk(2, dim=-1)
+                return x0 + blk.w3(F.silu(u) * g)
 
-        def _full_fwd():
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                return model(
-                    inp["ids"], inp["floats"].bfloat16() if amp else inp["floats"].float(),
-                    inp["legal"], with_q=True, hard_mask=False, h_in=inp["h_in"], seq_len=seq_len,
-                )
+        def _blk_full(man: bool):
+            blk.manual_attn = man
+            def _f():
+                with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                    return blk(x0, bias0)
+            return _f
 
-        def _pol_fwd():
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                return model(
-                    inp["ids"], inp["floats"].bfloat16() if amp else inp["floats"].float(),
-                    inp["legal"], policy_only=True, hard_mask=False, h_in=inp["h_in"], seq_len=seq_len,
-                )
+        for name, fn in [
+            ("norm1 + qkv GEMM", torch.compile(_blk_qkv_proj) if amp else _blk_qkv_proj),
+            ("norm2 + SwiGLU FFN", torch.compile(_blk_ffn) if amp else _blk_ffn),
+            ("full block (manual)", torch.compile(_blk_full(True)) if amp else _blk_full(True)),
+            ("full block (SDPA)", torch.compile(_blk_full(False)) if amp else _blk_full(False)),
+        ]:
+            ms, _ = bench_fn(fn, device, warmup=warmup, iters=iters)
+            print(f"  {name:24s}: {ms:6.2f} ms/blk | x6 = {6*ms:5.2f} ms/batch | proj 860k = {6*ms/1000*(N_ITER/B):5.2f} s")
 
-        enc_c = torch.compile(_enc) if amp else _enc
-        blks_c = torch.compile(_blks) if amp else _blks
-        fwd_c = torch.compile(_full_fwd) if amp else _full_fwd
-        pol_c = torch.compile(_pol_fwd) if amp else _pol_fwd
-
-        for name, fn in [("_encode_tokens", enc_c), ("6x OakSwiGLUBlock", blks_c), ("full_fwd (act)", fwd_c), ("policy_only (ref)", pol_c)]:
-            ms, mem = bench_fn(fn, device, warmup=warmup, iters=iters)
-            proj = (ms / 1000.0) * (N_ITER / B)
-            print(f"  {name:22s}: {ms:6.2f} ms/batch | proj 860k = {proj:5.2f} s | mem {mem:4.1f} GiB")
-
-    print(f"\n=== 2. STRICT BF16 KERNEL / COMPILE / BATCH SWEEP (100% IDENTICAL MATH) ===")
+    # 2. Full model BF16 sweep (NO slow autotune!)
+    print(f"\n=== 2. FULL MODEL STRICT BF16 SWEEP (100% IDENTICAL MATH) ===")
     configs = [
-        ("bf16 default B=4096", "default", True, B),
-        ("bf16 autotune B=4096", "max-autotune-no-cudagraphs", True, B),
-        ("bf16 sdpa default B=4096", "default", False, B),
-        ("bf16 sdpa autotune B=4096", "max-autotune-no-cudagraphs", False, B),
+        ("bf16 manual B=4096 (cur)", True, B),
+        ("bf16 SDPA   B=4096", False, B),
     ]
     if not args.quick and amp:
         configs.extend([
-            ("bf16 default B=8192", "default", True, 8192),
-            ("bf16 autotune B=8192", "max-autotune-no-cudagraphs", True, 8192),
+            ("bf16 manual B=8192", True, 8192),
+            ("bf16 SDPA   B=8192", False, 8192),
         ])
 
-    for label, mode, man_attn, b_cur in configs:
-        for blk in model.blocks:
-            blk.manual_attn = man_attn
+    for label, man_attn, b_cur in configs:
+        for b_i in model.blocks:
+            b_i.manual_attn = man_attn
         inp_c = inp if b_cur == B else make_inputs(b_cur, seq_len, cfg.hist_gru_d, device)
 
         def _fwd(m=model, ic=inp_c):
@@ -228,33 +206,30 @@ def main():
         def _step(m, ids, floats, legal, action, slp, ref_slp, adv, tgt_v, q_tgt, row_w, val_w, h_in):
             return run_step_bf16(m, ids, floats, legal, action, slp, ref_slp, adv, tgt_v, q_tgt, row_w, val_w, h_in, seq_len)
 
-        try:
-            fwd_fn = torch.compile(_fwd, mode=mode) if amp else _fwd
-            step_fn = torch.compile(_step, mode=mode) if amp else _step
+        fwd_fn = torch.compile(_fwd) if amp else _fwd
+        step_fn = torch.compile(_step) if amp else _step
 
-            model.eval()
-            fwd_ms, _ = bench_fn(fwd_fn, device, warmup=warmup, iters=iters)
+        model.eval()
+        fwd_ms, _ = bench_fn(fwd_fn, device, warmup=warmup, iters=iters)
 
-            model.train()
-            def _bwd_call():
-                model.zero_grad(set_to_none=True)
-                loss = step_fn(
-                    model, inp_c["ids"], inp_c["floats"], inp_c["legal"], inp_c["action"],
-                    inp_c["slp"], inp_c["ref_slp"], inp_c["adv"], inp_c["tgt_v"], inp_c["q_tgt"],
-                    inp_c["row_w"], inp_c["val_w"], inp_c["h_in"],
-                )
-                loss.backward()
-
-            bwd_ms, mem_gb = bench_fn(_bwd_call, device, warmup=warmup, iters=iters)
-            proj_fwd = (fwd_ms / 1000.0) * (N_ITER / b_cur)
-            proj_bwd = (bwd_ms / 1000.0) * (N_ITER / b_cur)
-            proj_tot = 2.0 * proj_fwd + proj_bwd
-            print(
-                f"  {label:28s}: fwd={fwd_ms:6.2f}ms ({proj_fwd:4.1f}s) | bwd={bwd_ms:6.2f}ms ({proj_bwd:4.1f}s) "
-                f"| 2fwd+bwd={proj_tot:5.1f}s | mem={mem_gb:4.1f}G"
+        model.train()
+        def _bwd_call():
+            model.zero_grad(set_to_none=True)
+            loss = step_fn(
+                model, inp_c["ids"], inp_c["floats"], inp_c["legal"], inp_c["action"],
+                inp_c["slp"], inp_c["ref_slp"], inp_c["adv"], inp_c["tgt_v"], inp_c["q_tgt"],
+                inp_c["row_w"], inp_c["val_w"], inp_c["h_in"],
             )
-        except Exception as e:
-            print(f"  {label:28s}: FAILED ({type(e).__name__}: {e})")
+            loss.backward()
+
+        bwd_ms, mem_gb = bench_fn(_bwd_call, device, warmup=warmup, iters=iters)
+        proj_fwd = (fwd_ms / 1000.0) * (N_ITER / b_cur)
+        proj_bwd = (bwd_ms / 1000.0) * (N_ITER / b_cur)
+        proj_tot = 2.0 * proj_fwd + proj_bwd
+        print(
+            f"  {label:24s}: fwd={fwd_ms:6.2f}ms ({proj_fwd:4.1f}s) | bwd={bwd_ms:6.2f}ms ({proj_bwd:4.1f}s) "
+            f"| 2fwd+bwd={proj_tot:5.1f}s | mem={mem_gb:4.1f}G"
+        )
 
 
 if __name__ == "__main__":
