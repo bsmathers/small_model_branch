@@ -123,44 +123,44 @@ def collect_counterfactual_jepa_dataset(
     cand_w = obt._ModelEvalWrapper(model, device)
     opp_w = obt._ModelEvalWrapper(opp_model, device)
 
-    env_games = min(512, max(128, pairs // 4))
-    env = pkrl.VecEnv(
-        games=env_games,
-        threads=threads,
-        tables=tables,
-        teams=list(teams),
-        shares=list(shares),
-        seed=seed,
-        max_turns=300,
-    )
-
+    env_games = min(256, max(64, pairs // 4))
     chunks: list[dict[str, torch.Tensor]] = []
     collected = 0
     round_idx = 0
     t0 = time.perf_counter()
 
-    try:
-        while collected < pairs:
-            need_p = min(512, pairs - collected)
-            obs = env.reset(seed + round_idx * 1009)
-            env.snap_reserve(need_p + 16)
-
+    while collected < pairs:
+        need_p = min(256, pairs - collected)
+        pool_g = max(64, min(env_games, need_p))
+        env = pkrl.Env(
+            pool_g,
+            min(threads, 32),
+            seed + 1009 * (round_idx + 1),
+            tables,
+            list(teams),
+            shares=list(shares),
+            max_turns=300,
+        )
+        env.set_skip_events(True)
+        env.snap_reserve(need_p + 16)
+        try:
+            obs = env.reset()
             saved_sides: list[int] = []
-            per_game = np.zeros(env_games, dtype=np.int32)
-            done = torch.zeros(env_games, dtype=torch.bool)
-            cand_side = (np.arange(env_games) + round_idx) & 1
+            per_game = np.zeros(pool_g, dtype=np.int32)
+            done = torch.zeros(pool_g, dtype=torch.bool)
+            cand_side = (np.arange(pool_g) + round_idx) & 1
 
             for turn in range(1, 140):
                 if len(saved_sides) >= need_p or bool(done.all()):
                     break
                 valid = obs["valid"].bool()
                 forced = obs["forced"].bool()
-                act = torch.zeros(2 * env_games, dtype=torch.uint8)
+                act = torch.zeros(2 * pool_g, dtype=torch.uint8)
 
                 for is_cand in (True, False):
                     want_s = torch.from_numpy(cand_side if is_cand else (1 - cand_side))
-                    row_s = torch.arange(2 * env_games) & 1
-                    g_ids = torch.arange(2 * env_games) >> 1
+                    row_s = torch.arange(2 * pool_g) & 1
+                    g_ids = torch.arange(2 * pool_g) >> 1
                     mask = valid & (~done[g_ids]) & (row_s == want_s[g_ids])
                     idx = torch.nonzero(mask, as_tuple=False).squeeze(1)
                     if idx.numel() == 0:
@@ -262,67 +262,103 @@ def collect_counterfactual_jepa_dataset(
                 torch.from_numpy(a2_l),
                 torch.from_numpy(seeds_2p.astype(np.int64)),
             )
-            obs_l = {k: obs_l_raw[k].clone() for k in ("ids", "floats", "legal", "valid", "ended", "outcome")}
+            obs_l = {k: obs_l_raw[k].clone() for k in ("ids", "floats", "legal", "valid", "ended")}
 
-            # Run K_mc full-game CRN MC continuations from all 2P leaves!
-            y_leaf, var_leaf = obt._run_mc_continuations(
-                env,
-                leaf_slots,
-                sides_2p,
-                obs_l["ended"].numpy().astype(bool),
-                obs_l["outcome"].numpy().astype(np.int8),
-                cand_w,
-                opp_w,
-                mc_k=mc_k,
-                base_slot=base_mc,
-                rng=rng,
+            # Keep pairs where BOTH sibling leaves are alive & valid
+            ended_l = obs_l["ended"].numpy().astype(bool)
+            my_r_a = 2 * np.arange(P) + sides_p
+            my_r_b = 2 * (np.arange(P) + P) + sides_p
+            both_ok = (~ended_l[:P]) & (~ended_l[P:])
+            both_ok &= obs_l["valid"][my_r_a].numpy().astype(bool) & obs_l["valid"][my_r_b].numpy().astype(bool)
+            ok_idx = np.flatnonzero(both_ok)
+            if len(ok_idx) == 0:
+                round_idx += 1
+                continue
+
+            K_ok = len(ok_idx)
+            ra_t = torch.from_numpy(my_r_a[ok_idx])
+            rb_t = torch.from_numpy(my_r_b[ok_idx])
+            oa_t = torch.from_numpy(2 * ok_idx + (1 - sides_p[ok_idx]))
+            ob_t = torch.from_numpy(2 * (ok_idx + P) + (1 - sides_p[ok_idx]))
+
+            lg_la, _ = cand_w.policy(obs_l["ids"][ra_t], obs_l["floats"][ra_t], obs_l["legal"][ra_t])
+            lg_lb, _ = cand_w.policy(obs_l["ids"][rb_t], obs_l["floats"][rb_t], obs_l["legal"][rb_t])
+            lg_oa, _ = opp_w.policy(obs_l["ids"][oa_t], obs_l["floats"][oa_t], obs_l["legal"][oa_t])
+            lg_ob, _ = opp_w.policy(obs_l["ids"][ob_t], obs_l["floats"][ob_t], obs_l["legal"][ob_t])
+
+            rep_a = np.repeat(np.arange(K_ok), mc_k)
+            leg_la_rep = obs_l["legal"][ra_t].numpy().astype(bool)[rep_a]
+            leg_lb_rep = obs_l["legal"][rb_t].numpy().astype(bool)[rep_a]
+            leg_oa_rep = obs_l["legal"][oa_t].numpy().astype(bool)[rep_a]
+            leg_ob_rep = obs_l["legal"][ob_t].numpy().astype(bool)[rep_a]
+            leg_oa_rep[leg_oa_rep.sum(-1) == 0, 0] = True
+            leg_ob_rep[leg_ob_rep.sum(-1) == 0, 0] = True
+
+            am_a = obt._sample_from_logits_np(lg_la[rep_a], leg_la_rep, rng, temp=1.0)
+            am_b = obt._sample_from_logits_np(lg_lb[rep_a], leg_lb_rep, rng, temp=1.0)
+            ao_a = obt._sample_from_logits_np(lg_oa[rep_a], leg_oa_rep, rng, temp=1.0)
+            ao_b = obt._sample_from_logits_np(lg_ob[rep_a], leg_ob_rep, rng, temp=1.0)
+
+            par_mc = np.concatenate([leaf_slots[ok_idx][rep_a], leaf_slots[ok_idx + P][rep_a]])
+            sid_mc = np.concatenate([sides_p[ok_idx][rep_a], sides_p[ok_idx][rep_a]])
+            am_mc = np.concatenate([am_a, am_b])
+            ao_mc = np.concatenate([ao_a, ao_b])
+
+            mc_vals = obt._rollout_cells_flexible(
+                env, cand_w, opp_w, par_mc, sid_mc, am_mc, ao_mc,
+                depth=120, base_slot=base_mc, rng=rng, opp_temp=1.0, cand_temp=1.0,
             )
+            mc_p = 0.5 * (mc_vals + 1.0)
+            ya_mat = mc_p[: K_ok * mc_k].reshape(K_ok, mc_k)
+            yb_mat = mc_p[K_ok * mc_k :].reshape(K_ok, mc_k)
+            ya_mean = ya_mat.mean(axis=-1).astype(np.float32)
+            yb_mean = yb_mat.mean(axis=-1).astype(np.float32)
+            var_mean = (0.5 * (ya_mat.var(axis=-1, ddof=1) + yb_mat.var(axis=-1, ddof=1))).astype(np.float32)
 
             # Encode root (mine + foe) and 1-ply leaf latents on GPU via frozen backbone
-            my_ids_0 = root_obs["ids"][s_rows].to(device)
-            my_fl_0 = root_obs["floats"][s_rows].to(device)
-            my_leg_0 = root_obs["legal"][s_rows].to(device)
-            z0, u_mine_all, _, v0 = encode_root_latents(model, my_ids_0, my_fl_0, my_leg_0, amp=amp)
+            ok_t = torch.from_numpy(ok_idx)
+            my_ids_0 = root_obs["ids"][s_rows[ok_t]].to(device)
+            my_fl_0 = root_obs["floats"][s_rows[ok_t]].to(device)
+            my_leg_0 = root_obs["legal"][s_rows[ok_t]].to(device)
+            z0, u_mine_all, _, _ = encode_root_latents(model, my_ids_0, my_fl_0, my_leg_0, amp=amp)
 
-            foe_ids_0 = root_obs["ids"][foe_r].to(device)
-            foe_fl_0 = root_obs["floats"][foe_r].to(device)
-            foe_leg_0 = root_obs["legal"][foe_r].to(device).clone()
+            foe_ids_0 = root_obs["ids"][foe_r[ok_t]].to(device)
+            foe_fl_0 = root_obs["floats"][foe_r[ok_t]].to(device)
+            foe_leg_0 = root_obs["legal"][foe_r[ok_t]].to(device).clone()
             foe_leg_0[:, 0] = torch.where(foe_leg_0.sum(-1) == 0, torch.ones_like(foe_leg_0[:, 0]), foe_leg_0[:, 0])
             _, u_opp_all, _, _ = encode_root_latents(model, foe_ids_0, foe_fl_0, foe_leg_0, amp=amp)
 
-            l_rows = torch.from_numpy(2 * np.arange(2 * P, dtype=np.int64) + sides_2p)
-            l_ids = obs_l["ids"][l_rows].to(device)
-            l_fl = obs_l["floats"][l_rows].to(device)
-            l_leg = obs_l["legal"][l_rows].to(device).clone()
+            l_ids = torch.cat([obs_l["ids"][ra_t], obs_l["ids"][rb_t]], dim=0).to(device)
+            l_fl = torch.cat([obs_l["floats"][ra_t], obs_l["floats"][rb_t]], dim=0).to(device)
+            l_leg = torch.cat([obs_l["legal"][ra_t], obs_l["legal"][rb_t]], dim=0).to(device).clone()
             l_leg[:, 0] = torch.where(l_leg.sum(-1) == 0, torch.ones_like(l_leg[:, 0]), l_leg[:, 0])
             z1_2p, _, _, v1_2p = encode_root_latents(model, l_ids, l_fl, l_leg, amp=amp)
 
-            ar_p = torch.arange(P, device=device)
-            sa_t = torch.from_numpy(sib_a.astype(np.int64)).to(device)
-            sb_t = torch.from_numpy(sib_b.astype(np.int64)).to(device)
-            af_t = torch.from_numpy(a_foe.astype(np.int64)).to(device)
+            ar_k = torch.arange(K_ok, device=device)
+            sa_t = torch.from_numpy(sib_a[ok_idx].astype(np.int64)).to(device)
+            sb_t = torch.from_numpy(sib_b[ok_idx].astype(np.int64)).to(device)
+            af_t = torch.from_numpy(a_foe[ok_idx].astype(np.int64)).to(device)
 
-            end_2p = obs_l["ended"].bool()
             chunks.append({
                 "z0": z0.cpu(),
-                "u_mine_a": u_mine_all[ar_p, sa_t].cpu(),
-                "u_mine_b": u_mine_all[ar_p, sb_t].cpu(),
-                "u_opp": u_opp_all[ar_p, af_t].cpu(),
-                "z1_a": z1_2p[:P].cpu(),
-                "z1_b": z1_2p[P:].cpu(),
-                "base_v1_a": _wld_to_win(v1_2p[:P]).cpu(),
-                "base_v1_b": _wld_to_win(v1_2p[P:]).cpu(),
-                "alive_a": (~end_2p[:P]).cpu(),
-                "alive_b": (~end_2p[P:]).cpu(),
-                "y_a": torch.from_numpy(y_leaf[:P].astype(np.float32)),
-                "y_b": torch.from_numpy(y_leaf[P:].astype(np.float32)),
-                "var_y": torch.from_numpy(var_leaf.astype(np.float32)),
+                "u_mine_a": u_mine_all[ar_k, sa_t].cpu(),
+                "u_mine_b": u_mine_all[ar_k, sb_t].cpu(),
+                "u_opp": u_opp_all[ar_k, af_t].cpu(),
+                "z1_a": z1_2p[:K_ok].cpu(),
+                "z1_b": z1_2p[K_ok:].cpu(),
+                "base_v1_a": _wld_to_win(v1_2p[:K_ok]).cpu(),
+                "base_v1_b": _wld_to_win(v1_2p[K_ok:]).cpu(),
+                "alive_a": torch.ones(K_ok, dtype=torch.bool),
+                "alive_b": torch.ones(K_ok, dtype=torch.bool),
+                "y_a": torch.from_numpy(ya_mean),
+                "y_b": torch.from_numpy(yb_mean),
+                "var_y": torch.from_numpy(var_mean),
             })
-            collected += P
+            collected += K_ok
             round_idx += 1
             print(f"  collected {collected}/{pairs} matched-world sibling pairs ({time.perf_counter() - t0:.1f}s)...", flush=True)
-    finally:
-        env.close()
+        finally:
+            env.close()
 
     return {k: torch.cat([c[k] for c in chunks], dim=0)[:pairs] for k in chunks[0]}
 
@@ -348,7 +384,7 @@ def train_jepa_world_models(
     d_act = int(data["u_mine_a"].shape[-1])
 
     perm = torch.randperm(N)
-    n_val = max(64, int(round(0.15 * N)))
+    n_val = min(max(1, N // 3), max(16, int(round(0.15 * N))))
     val_idx = perm[:n_val]
     tr_idx = perm[n_val:]
 
@@ -541,18 +577,19 @@ def eval_jepa_1p_arena(
         half = max(2, games // 2)
         wins = losses = ties = 0
         t0 = time.perf_counter()
-        env = pkrl.VecEnv(
-            games=half,
-            threads=threads,
-            tables=tables,
-            teams=list(teams),
-            shares=list(shares),
-            seed=seed,
-            max_turns=300,
-        )
-        try:
-            for side in (0, 1):
-                obs = env.reset(seed)
+        for side in (0, 1):
+            env = pkrl.Env(
+                half,
+                min(threads, 32),
+                seed,
+                tables,
+                list(teams),
+                shares=list(shares),
+                max_turns=300,
+            )
+            env.set_skip_events(True)
+            try:
+                obs = env.reset()
                 done = torch.zeros(half, dtype=torch.bool)
                 outcomes = torch.zeros(half, dtype=torch.int8)
                 for _ in range(305):
@@ -599,8 +636,8 @@ def eval_jepa_1p_arena(
                 wins += int((outcomes == 1).sum().item())
                 losses += int((outcomes == -1).sum().item())
                 ties += int((outcomes == 0).sum().item())
-        finally:
-            env.close()
+            finally:
+                env.close()
         tot = wins + losses + ties
         wr = (wins + 0.5 * ties) / max(tot, 1)
         se = math.sqrt(max(wr * (1.0 - wr), 1e-6) / max(tot, 1))
@@ -640,9 +677,9 @@ def main() -> None:
     shares = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
 
     print(f"Loading backbone {args.ckpt} and opponent {args.opp} on {device}...", flush=True)
-    backbone = ev.load_sp_model(args.ckpt, device).eval().requires_grad_(False)
+    backbone = ev.load_selfplay(args.ckpt, device).eval().requires_grad_(False)
     opp_path = args.opp if Path(args.opp).is_file() else args.ckpt
-    opp_model = ev.load_sp_model(opp_path, device).eval().requires_grad_(False)
+    opp_model = ev.load_selfplay(opp_path, device).eval().requires_grad_(False)
 
     data = collect_counterfactual_jepa_dataset(
         backbone, opp_model, device,
