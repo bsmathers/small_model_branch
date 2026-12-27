@@ -30,7 +30,7 @@ class _SwiGLUResidualTransition(nn.Module):
     value predictions on step 0 when fine-tuning from a distilled checkpoint.
     """
 
-    def __init__(self, d_latent: int, d_cond: int, hidden_mult: float = 2.0, rms_eps: float = 1e-6):
+    def __init__(self, d_latent: int, d_cond: int, hidden_mult: float = 2.0, rms_eps: float = 1e-6, init_std: float = 0.0):
         super().__init__()
         d_in = int(d_latent) + int(d_cond)
         d_hid = max(64, int(round(d_latent * hidden_mult)))
@@ -40,10 +40,13 @@ class _SwiGLUResidualTransition(nn.Module):
         self.w_val = nn.Linear(d_in, d_hid, bias=False)
         self.w_out = nn.Linear(d_hid, d_latent, bias=False)
         self.out_norm = RMSNorm(d_latent, eps=rms_eps)
-        nn.init.zeros_(self.w_out.weight)
+        if init_std > 0.0:
+            nn.init.normal_(self.w_out.weight, mean=0.0, std=float(init_std))
+        else:
+            nn.init.zeros_(self.w_out.weight)
 
-    def forward(self, z: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-        # Match weight dtype when called outside autocast (e.g. bf16 cls/act_tokens from autocast forward)
+    def predict_delta(self, z: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        """Predict raw latent turn delta `delta_z` (no identity skip — eliminates z_next ≈ z_t shortcut)."""
         if not torch.is_autocast_enabled():
             dt = self.w_gate.weight.dtype
             z = z.to(dt)
@@ -51,8 +54,13 @@ class _SwiGLUResidualTransition(nn.Module):
         z_n = self.in_norm(z)
         c_n = self.cond_norm(cond)
         inp = torch.cat([z_n, c_n], dim=-1)
-        delta = self.w_out(F.silu(self.w_gate(inp)) * self.w_val(inp))
-        return self.out_norm(z + delta)
+        return self.w_out(F.silu(self.w_gate(inp)) * self.w_val(inp))
+
+    def forward(self, z: torch.Tensor, cond: torch.Tensor, *, return_delta: bool = False):
+        delta = self.predict_delta(z, cond)
+        z_in = z.to(delta.dtype) if not torch.is_autocast_enabled() else z
+        z_next = self.out_norm(z_in + delta)
+        return (z_next, delta) if return_delta else z_next
 
 
 class ActionJepaHead(nn.Module):
@@ -108,13 +116,13 @@ class ActionJepaHead(nn.Module):
         else:
             self.register_parameter("val_refine_gate", None)
 
-    def predict_next(self, z: torch.Tensor, u_act: torch.Tensor) -> torch.Tensor:
-        return self.transition(z, u_act)
+    def predict_next(self, z: torch.Tensor, u_act: torch.Tensor, *, return_delta: bool = False):
+        return self.transition(z, u_act, return_delta=return_delta)
 
-    def predict_all_actions(self, z: torch.Tensor, act_tokens: torch.Tensor) -> torch.Tensor:
+    def predict_all_actions(self, z: torch.Tensor, act_tokens: torch.Tensor, *, return_delta: bool = False):
         """Predict next latent for all 9 actions in parallel: z [B, d], act_tokens [B, 9, d_act] -> [B, 9, d]."""
         z_exp = z.unsqueeze(1).expand(-1, act_tokens.shape[1], -1)
-        return self.transition(z_exp, act_tokens)
+        return self.transition(z_exp, act_tokens, return_delta=return_delta)
 
     def project(self, z: torch.Tensor) -> torch.Tensor:
         if not torch.is_autocast_enabled():
@@ -168,23 +176,15 @@ def compute_jepa_multistep_loss(
     val_equiv_w: float = 0.50,
     var_floor_w: float = 0.05,
     step_decay: float = 0.50,
+    delta_mode: bool = False,
+    ema_delta_raw: torch.Tensor | None = None,
+    delta_l1_w: float = 0.25,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Compute K-step SPR/EfficientZero/TD-MPC2 JEPA loss over contiguous trajectory steps.
+    """Compute K-step SPR/EfficientZero/TD-MPC2 JEPA (or Delta-JEPA) loss over contiguous trajectory steps.
 
-    Args:
-      cls_t            : [B, d] online encoder [CLS] at step t
-      act_tok_t        : [B, d_act] online taken-action token at step t (strictly equivariant)
-      ema_proj_targets : [B, K, P] stop-grad EMA projected targets for t+1 .. t+K
-      ema_act_future   : [B, K-1, d_act] stop-grad EMA taken-action tokens for t+1 .. t+K-1 (None when K==1)
-      tgt_v_future     : [B, K, 3] W/L/D TD(lambda) value targets for t+1 .. t+K
-      valid_future     : [B, K] bool mask (True iff t+k belongs to the same episode)
-      trunk_scale      : gradient scale flowing back into encoder trunk (prevents v11-style aux choking)
-      val_equiv_w      : weight on EfficientZero/TD-MPC2 value-equivalence CE(V(z_hat_{t+k}), tgt_v_{t+k})
-      var_floor_w      : weight on VICReg std floor preventing dimensional collapse
-      step_decay       : geometric discount per unroll step k (default 0.5^(k-1))
-
-    Returns:
-      total_loss, metrics_dict (all GPU scalar tensors, zero host sync)
+    When `delta_mode=True`, `ema_proj_targets[:, k]` holds `ema_proj(z_{t+k+1} - z_{t+k})` (the projected
+    turn difference) and the cosine/L1 matching loss is applied strictly to the predicted turn delta `delta_hat`
+    (zero identity skip -> eliminates the trivial `z_next ≈ z_t` cos=0.976 shortcut!).
     """
     K = int(ema_proj_targets.shape[1])
     z = grad_scale(cls_t.float(), trunk_scale)
@@ -198,18 +198,22 @@ def compute_jepa_multistep_loss(
 
     for k in range(K):
         u_k = u0 if k == 0 else ema_act_future[:, k - 1].to(z.dtype)
-        z = jepa_head.predict_next(z, u_k)
+        z, delta_k = jepa_head.predict_next(z, u_k, return_delta=True)
 
         m_k = valid_future[:, k].float()                              # [B]
         m_den = m_k.sum().clamp_min(1.0)
         has_k = (m_k.sum() > 0.5).float()
         wk = (step_decay ** k) * has_k
 
-        # 1. SPR / BYOL normalized cosine latent dynamics loss
-        p_online = jepa_head.predict_proj(z).float()                  # [B, P]
+        # 1. SPR / BYOL normalized cosine dynamics loss (on turn delta when delta_mode=True, else next state)
+        match_z = delta_k if delta_mode else z
+        p_online = jepa_head.predict_proj(match_z).float()            # [B, P]
         p_tgt = ema_proj_targets[:, k].float()                        # [B, P] (already stop-grad)
         cos_k = F.cosine_similarity(p_online, p_tgt, dim=-1, eps=1e-6)
         dyn_k = ((1.0 - cos_k) * m_k).sum() / m_den
+        if delta_mode and ema_delta_raw is not None and delta_l1_w > 0.0:
+            l1_rows = F.smooth_l1_loss(delta_k.float(), ema_delta_raw[:, k].float(), reduction="none").mean(dim=-1)
+            dyn_k = dyn_k + delta_l1_w * ((l1_rows * m_k).sum() / m_den)
         cos_mean_k = (cos_k * m_k).sum() / m_den
 
         # 2. EfficientZero / TD-MPC2 value-equivalence loss (apply value_head directly to z_hat)
@@ -217,10 +221,9 @@ def compute_jepa_multistep_loss(
         ce_k = -(tgt_v_future[:, k].float() * F.log_softmax(v_hat_k, dim=-1)).sum(dim=-1)
         veq_k = (ce_k * m_k).sum() / m_den
 
-        # 3. VICReg / LeJEPA variance floor on online projection (only at k=0 to avoid distorting multi-step)
+        # 3. VICReg / LeJEPA variance floor on online projection (only at k=0)
         if k == 0 and var_floor_w > 0.0:
-            p_raw = jepa_head.project(z).float()
-            # Weighted variance over valid rows (falls back safely if B<2)
+            p_raw = jepa_head.project(match_z).float()
             mu = (p_raw * m_k[:, None]).sum(dim=0, keepdim=True) / m_den
             var = (((p_raw - mu) ** 2) * m_k[:, None]).sum(dim=0) / m_den
             std = torch.sqrt(var + 1e-4)
@@ -350,6 +353,137 @@ class JointActionJepaWorldModel(nn.Module):
         return win_mat, v_logits
 
 
+class DeltaJepaWorldModel(nn.Module):
+    """Delta-JEPA 1-ply world model predicting exact turn latent difference `delta_z = z_{t+1} - z_t`
+    and turn value-logit swing `delta_v = V(s_{t+1}) - V(s_t)` conditioned on active matchup + action(s).
+
+    Works in BOTH:
+      - 1-player strictly-public mode (`use_opp_act=False`): cond = `[active_ctx, u_mine]`
+      - 2-player joint-action mode (`use_opp_act=True`)    : cond = `[active_ctx, u_mine, u_opp]`
+
+    Why this fixes standard JEPA's identity shortcut:
+      1. Predicts `delta_hat` directly (no identity skip in cosine/L1 loss -> predicting 0 gives cos=0, loss=1.0).
+      2. Conditions directly on `[our_active, opp_active]` tokens (`active_ctx`) so the delta MLP sees the clash.
+      3. Predicts a residual value-logit swing `dv_logits = dv_head(cat([delta_hat, u_mine, ...]))` added onto
+         root `v0_logits.detach()`, so static team-strength bias cancels out identically across sibling moves!
+    """
+
+    def __init__(
+        self,
+        d_latent: int,
+        d_act: int | None = None,
+        *,
+        d_ctx: int = 0,
+        use_opp_act: bool = True,
+        proj_dim: int = 128,
+        hidden_mult: float = 2.0,
+        rms_eps: float = 1e-6,
+    ):
+        super().__init__()
+        self.d_latent = int(d_latent)
+        self.d_act = int(d_latent if d_act is None else d_act)
+        self.d_ctx = int(d_ctx)
+        self.use_opp_act = bool(use_opp_act)
+        self.proj_dim = int(proj_dim)
+
+        d_cond = self.d_ctx + self.d_act * (2 if self.use_opp_act else 1)
+        self.transition = _SwiGLUResidualTransition(
+            self.d_latent, d_cond, hidden_mult=hidden_mult, rms_eps=rms_eps, init_std=0.02,
+        )
+        # Residual value-logit swing head on predicted turn delta + latent context (zero-init -> exact v0 at init!)
+        d_dv_in = 2 * self.d_latent + self.d_act * (2 if self.use_opp_act else 1)
+        d_dv_h = max(64, self.d_latent)
+        self.dv_norm = RMSNorm(d_dv_in, eps=rms_eps)
+        self.dv_fc1 = nn.Linear(d_dv_in, d_dv_h)
+        self.dv_fc2 = nn.Linear(d_dv_h, 3)
+        nn.init.zeros_(self.dv_fc2.weight)
+        nn.init.zeros_(self.dv_fc2.bias)
+
+        # Delta-space projector + predictor (matches delta_hat against sg(z_{t+1} - z_t))
+        self.projector = nn.Sequential(
+            nn.Linear(self.d_latent, self.proj_dim, bias=False),
+            nn.LayerNorm(self.proj_dim),
+            nn.SiLU(),
+            nn.Linear(self.proj_dim, self.proj_dim, bias=False),
+        )
+        d_pred = max(32, self.proj_dim // 2)
+        self.predictor = nn.Sequential(
+            nn.Linear(self.proj_dim, d_pred, bias=False),
+            nn.LayerNorm(d_pred),
+            nn.SiLU(),
+            nn.Linear(d_pred, self.proj_dim, bias=False),
+        )
+
+    def predict(
+        self,
+        z0: torch.Tensor,
+        v0_logits: torch.Tensor,
+        u_mine: torch.Tensor,
+        *,
+        active_ctx: torch.Tensor | None = None,
+        u_opp: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Predict `(delta_z_hat, v_next_logits, dv_logits)` for paired inputs."""
+        parts = []
+        if self.d_ctx > 0:
+            if active_ctx is None:
+                active_ctx = z0.new_zeros(*z0.shape[:-1], self.d_ctx)
+            parts.append(active_ctx)
+        parts.append(u_mine)
+        if self.use_opp_act:
+            if u_opp is None:
+                u_opp = u_mine.new_zeros(u_mine.shape)
+            parts.append(u_opp)
+        cond = torch.cat(parts, dim=-1)
+        delta_hat = self.transition.predict_delta(z0, cond)
+
+        dv_parts = [delta_hat.float(), z0.float(), u_mine.float()]
+        if self.use_opp_act:
+            dv_parts.append(u_opp.float())
+        dv_in = self.dv_norm(torch.cat(dv_parts, dim=-1))
+        dv_logits = self.dv_fc2(F.silu(self.dv_fc1(dv_in)))
+        v_next_logits = v0_logits.detach().float() + dv_logits
+        return delta_hat, v_next_logits, dv_logits
+
+    def predict_all_1p(
+        self,
+        z0: torch.Tensor,
+        v0_logits: torch.Tensor,
+        u_mine_all: torch.Tensor,
+        *,
+        active_ctx: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Strictly-public 1-ply lookahead over all 9 actions -> `(win_scores [B, 9], v_logits [B, 9, 3])`."""
+        B, A, _ = u_mine_all.shape
+        z_e = z0.unsqueeze(1).expand(B, A, -1)
+        v_e = v0_logits.unsqueeze(1).expand(B, A, -1)
+        ctx_e = active_ctx.unsqueeze(1).expand(B, A, -1) if active_ctx is not None else None
+        _, v_logits, _ = self.predict(z_e, v_e, u_mine_all, active_ctx=ctx_e)
+        pr = torch.softmax(v_logits, dim=-1)
+        return pr[..., 0] + 0.5 * pr[..., 2], v_logits
+
+    def predict_payoff_matrix(
+        self,
+        z0: torch.Tensor,
+        v0_logits: torch.Tensor,
+        u_mine_all: torch.Tensor,
+        u_opp_all: torch.Tensor,
+        *,
+        active_ctx: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Evaluate the full AxO joint-action payoff matrix in one batched GPU pass."""
+        B, A, _ = u_mine_all.shape
+        O = u_opp_all.shape[1]
+        z_e = z0[:, None, None, :].expand(B, A, O, -1)
+        v_e = v0_logits[:, None, None, :].expand(B, A, O, -1)
+        um_e = u_mine_all[:, :, None, :].expand(B, A, O, -1)
+        uo_e = u_opp_all[:, None, :, :].expand(B, A, O, -1)
+        ctx_e = active_ctx[:, None, None, :].expand(B, A, O, -1) if active_ctx is not None else None
+        _, v_logits, _ = self.predict(z_e, v_e, um_e, active_ctx=ctx_e, u_opp=uo_e)
+        pr = torch.softmax(v_logits, dim=-1)
+        return pr[..., 0] + 0.5 * pr[..., 2], v_logits
+
+
 @torch.no_grad()
 def encode_root_latents(
     model: nn.Module,
@@ -358,15 +492,23 @@ def encode_root_latents(
     legal_u8: torch.Tensor,
     *,
     amp: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_ctx: bool = False,
+):
     """Extract `(cls [B, d], act_tokens [B, 9, d_act], policy_logits [B, 9], value_logits [B, 3])`
-    from `OakNanoModel`, `OakPerceiverModel`, or `OakRby5Model` in one forward pass."""
+    (plus `active_ctx [B, 2*d]` if `return_ctx=True`) in one forward pass."""
     with torch.autocast(ids.device.type, dtype=torch.bfloat16, enabled=amp):
         fl = floats.bfloat16() if amp else floats.float()
         out = model(ids, fl, legal_u8, return_aux=True, hard_mask=False)
     logits, val_logits, _, aux = out
     cls = aux["cls"].float()
     act_tokens = aux["act_tokens"].float()
+    if return_ctx:
+        ctx = aux.get("active_ctx")
+        if ctx is None:
+            ctx = torch.zeros((cls.shape[0], 2 * cls.shape[-1]), dtype=torch.float32, device=cls.device)
+        else:
+            ctx = ctx.float()
+        return cls, act_tokens, logits.float(), val_logits.float(), ctx
     return cls, act_tokens, logits.float(), val_logits.float()
 
 

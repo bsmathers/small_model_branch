@@ -398,6 +398,8 @@ class OakNanoModel(_OakTinyBase):
         h = self.final_norm(x)
         cls = h[:, 0]
         act_tokens = torch.cat([h[:, 2:6], h[:, 7:12]], dim=1)
+        opp_active = (h[:, 12:18] * opp_act_norm.to(h.dtype).unsqueeze(-1)).sum(dim=1)
+        active_ctx = torch.cat([h[:, 6], opp_active], dim=-1)
         value_logits = self.value_head(cls).float()
         policy_logits = self._policy_from_tokens(
             h[:, 1], h[:, 2:6], h[:, 6], h[:, 7:12], h[:, 12:18], opp_act_norm, legal_u8, hard_mask=hard_mask
@@ -408,7 +410,7 @@ class OakNanoModel(_OakTinyBase):
                 cls, act_tokens, policy_logits, legal_u8, self.value_head, value_logits,
             )
         if return_aux:
-            aux = {"cls": cls, "act_tokens": act_tokens}
+            aux = {"cls": cls, "act_tokens": act_tokens, "active_ctx": active_ctx}
             if v_jepa_all is not None:
                 aux["jepa_v_all"] = v_jepa_all
             return policy_logits, value_logits, None, aux
@@ -506,6 +508,7 @@ class OakPerceiverModel(_OakTinyBase):
 
         cls = hl[:, 0]
         act_tokens = torch.cat([he[:, 2:6], he[:, 7:12]], dim=1)
+        active_ctx = torch.cat([hl[:, 2], hl[:, 3]], dim=-1)
         value_logits = self.value_head(cls).float()
         v_jepa_all = None
         if self.jepa_head is not None and self.cfg.jepa_val_refine:
@@ -513,7 +516,7 @@ class OakPerceiverModel(_OakTinyBase):
                 cls, act_tokens, policy_logits, legal_u8, self.value_head, value_logits,
             )
         if return_aux:
-            aux = {"cls": cls, "act_tokens": act_tokens}
+            aux = {"cls": cls, "act_tokens": act_tokens, "active_ctx": active_ctx}
             if v_jepa_all is not None:
                 aux["jepa_v_all"] = v_jepa_all
             return policy_logits, value_logits, None, aux

@@ -53,6 +53,7 @@ import pkrl  # noqa: E402
 from cpus import available_cpus  # noqa: E402
 from oak_jepa import (  # noqa: E402
     ActionJepaHead,
+    DeltaJepaWorldModel,
     JointActionJepaWorldModel,
     encode_root_latents,
     solve_regularized_nash_1ply,
@@ -320,7 +321,9 @@ def collect_counterfactual_jepa_dataset(
             my_ids_0 = root_obs["ids"][s_rows[ok_t]].to(device)
             my_fl_0 = root_obs["floats"][s_rows[ok_t]].to(device)
             my_leg_0 = root_obs["legal"][s_rows[ok_t]].to(device)
-            z0, u_mine_all, _, _ = encode_root_latents(model, my_ids_0, my_fl_0, my_leg_0, amp=amp)
+            z0, u_mine_all, _, v0_logits, active_ctx = encode_root_latents(
+                model, my_ids_0, my_fl_0, my_leg_0, amp=amp, return_ctx=True,
+            )
 
             foe_ids_0 = root_obs["ids"][foe_r[ok_t]].to(device)
             foe_fl_0 = root_obs["floats"][foe_r[ok_t]].to(device)
@@ -341,6 +344,8 @@ def collect_counterfactual_jepa_dataset(
 
             chunks.append({
                 "z0": z0.cpu(),
+                "active_ctx": active_ctx.cpu(),
+                "v0_logits": v0_logits.cpu(),
                 "u_mine_a": u_mine_all[ar_k, sa_t].cpu(),
                 "u_mine_b": u_mine_all[ar_k, sb_t].cpu(),
                 "u_opp": u_opp_all[ar_k, af_t].cpu(),
@@ -548,11 +553,185 @@ def train_jepa_world_models(
     return wm_2p, jepa_1p, vhead_1p, report
 
 
+def train_delta_jepa_world_models(
+    data: dict[str, torch.Tensor],
+    device: torch.device,
+    *,
+    epochs: int = 40,
+    batch_size: int = 256,
+    lr: float = 1.5e-3,
+    jepa_w: float = 0.50,
+    gap_w: float = 3.0,
+    var_w: float = 0.05,
+    delta_l1_w: float = 0.25,
+    mc_rollouts: int = 16,
+    seed: int = 42,
+) -> tuple[DeltaJepaWorldModel, DeltaJepaWorldModel, dict]:
+    """Train 1p (public) & 2p (joint-action) Delta-JEPA world models on turn differences `delta_z = z1 - z0`."""
+    if "v0_logits" not in data:
+        raise ValueError("Dataset is missing 'v0_logits'; re-collect without --load-dataset or pass --no-delta.")
+    torch.manual_seed(seed)
+    N = int(data["z0"].shape[0])
+    d_lat = int(data["z0"].shape[-1])
+    d_act = int(data["u_mine_a"].shape[-1])
+    d_ctx = int(data["active_ctx"].shape[-1]) if "active_ctx" in data else 0
+
+    perm = torch.randperm(N)
+    n_val = min(max(1, N // 3), max(16, int(round(0.15 * N))))
+    val_idx = perm[:n_val]
+    tr_idx = perm[n_val:]
+
+    base_val = _sibling_metrics(
+        data["base_v1_a"][val_idx].numpy(),
+        data["base_v1_b"][val_idx].numpy(),
+        data["y_a"][val_idx].numpy(),
+        data["y_b"][val_idx].numpy(),
+        data["var_y"][val_idx].numpy(),
+        mc_rollouts,
+    )
+
+    wm_2p = DeltaJepaWorldModel(d_lat, d_act, d_ctx=d_ctx, use_opp_act=True, proj_dim=d_lat).to(device)
+    wm_2p_ema = copy.deepcopy(wm_2p).eval().requires_grad_(False)
+    opt_2p = torch.optim.AdamW(wm_2p.parameters(), lr=lr, weight_decay=1e-3)
+    sched_2p = torch.optim.lr_scheduler.CosineAnnealingLR(opt_2p, T_max=max(1, epochs), eta_min=lr * 0.05)
+
+    wm_1p = DeltaJepaWorldModel(d_lat, d_act, d_ctx=d_ctx, use_opp_act=False, proj_dim=d_lat).to(device)
+    wm_1p_ema = copy.deepcopy(wm_1p).eval().requires_grad_(False)
+    opt_1p = torch.optim.AdamW(wm_1p.parameters(), lr=lr, weight_decay=1e-3)
+    sched_1p = torch.optim.lr_scheduler.CosineAnnealingLR(opt_1p, T_max=max(1, epochs), eta_min=lr * 0.05)
+
+    def _var_floor(p_raw: torch.Tensor) -> torch.Tensor:
+        if p_raw.shape[0] < 4:
+            return p_raw.new_zeros(())
+        std = torch.sqrt(p_raw.float().var(dim=0, unbiased=False) + 1e-4)
+        return F.relu(1.0 - std).mean()
+
+    dev_d = {k: v.to(device) for k, v in data.items()}
+    best_2p_sd = best_1p_sd = None
+    best_2p_loss = best_1p_loss = float("inf")
+    best_m2: dict[str, float] = {}
+    best_m1: dict[str, float] = {}
+
+    def _step_wm(
+        wm: DeltaJepaWorldModel,
+        wm_ema: DeltaJepaWorldModel,
+        opt: torch.optim.Optimizer,
+        b: torch.Tensor,
+        use_opp: bool,
+    ) -> None:
+        z0 = dev_d["z0"][b]
+        v0 = dev_d["v0_logits"][b]
+        ctx = dev_d["active_ctx"][b] if d_ctx > 0 else None
+        uma, umb = dev_d["u_mine_a"][b], dev_d["u_mine_b"][b]
+        uo = dev_d["u_opp"][b] if use_opp else None
+        da_true = dev_d["z1_a"][b] - z0
+        db_true = dev_d["z1_b"][b] - z0
+        aa, ab = dev_d["alive_a"][b].float(), dev_d["alive_b"][b].float()
+        ya, yb = dev_d["y_a"][b], dev_d["y_b"][b]
+
+        opt.zero_grad(set_to_none=True)
+        da_hat, va, _ = wm.predict(z0, v0, uma, active_ctx=ctx, u_opp=uo)
+        db_hat, vb, _ = wm.predict(z0, v0, umb, active_ctx=ctx, u_opp=uo)
+        pa, pb = _wld_to_win(va), _wld_to_win(vb)
+
+        with torch.no_grad():
+            ta = wm_ema.projector(da_true).float()
+            tb = wm_ema.projector(db_true).float()
+        qa = wm.predictor(wm.projector(da_hat)).float()
+        qb = wm.predictor(wm.projector(db_hat)).float()
+        den = (aa.sum() + ab.sum()).clamp_min(1.0)
+        dyn_cos = (
+            ((1.0 - F.cosine_similarity(qa, ta, dim=-1, eps=1e-6)) * aa).sum()
+            + ((1.0 - F.cosine_similarity(qb, tb, dim=-1, eps=1e-6)) * ab).sum()
+        ) / den
+        dyn_l1 = (
+            (F.smooth_l1_loss(da_hat.float(), da_true.float(), reduction="none").mean(dim=-1) * aa).sum()
+            + (F.smooth_l1_loss(db_hat.float(), db_true.float(), reduction="none").mean(dim=-1) * ab).sum()
+        ) / den
+        var_l = _var_floor(wm.projector(torch.cat([da_hat, db_hat], dim=0)))
+        bce = 0.5 * (_bce_prob(pa, ya).mean() + _bce_prob(pb, yb).mean())
+        gap = (((pa - pb) - (ya - yb)) ** 2).mean()
+        loss = bce + gap_w * gap + jepa_w * (dyn_cos + delta_l1_w * dyn_l1 + var_w * var_l)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(wm.parameters(), 1.0)
+        opt.step()
+        with torch.no_grad():
+            for pe, p in zip(wm_ema.parameters(), wm.parameters()):
+                pe.mul_(0.98).add_(p, alpha=0.02)
+
+    @torch.no_grad()
+    def _eval_wm(wm: DeltaJepaWorldModel, wm_ema: DeltaJepaWorldModel, use_opp: bool) -> dict[str, float]:
+        z0 = dev_d["z0"][val_idx]
+        v0 = dev_d["v0_logits"][val_idx]
+        ctx = dev_d["active_ctx"][val_idx] if d_ctx > 0 else None
+        uma, umb = dev_d["u_mine_a"][val_idx], dev_d["u_mine_b"][val_idx]
+        uo = dev_d["u_opp"][val_idx] if use_opp else None
+        da_true = dev_d["z1_a"][val_idx] - z0
+        db_true = dev_d["z1_b"][val_idx] - z0
+        aa, ab = dev_d["alive_a"][val_idx].float(), dev_d["alive_b"][val_idx].float()
+        ya_np, yb_np = data["y_a"][val_idx].numpy(), data["y_b"][val_idx].numpy()
+        vy_np = data["var_y"][val_idx].numpy()
+
+        da_hat, va, _ = wm.predict(z0, v0, uma, active_ctx=ctx, u_opp=uo)
+        db_hat, vb, _ = wm.predict(z0, v0, umb, active_ctx=ctx, u_opp=uo)
+        pa, pb = _wld_to_win(va).cpu().numpy(), _wld_to_win(vb).cpu().numpy()
+        m = _sibling_metrics(pa, pb, ya_np, yb_np, vy_np, mc_rollouts)
+        den = max(float((aa.sum() + ab.sum()).item()), 1.0)
+        d_cos = float((
+            (F.cosine_similarity(wm.predictor(wm.projector(da_hat)).float(), wm_ema.projector(da_true).float(), dim=-1, eps=1e-6) * aa).sum()
+            + (F.cosine_similarity(wm.predictor(wm.projector(db_hat)).float(), wm_ema.projector(db_true).float(), dim=-1, eps=1e-6) * ab).sum()
+        ).item() / den)
+        d_raw_cos = float((
+            (F.cosine_similarity(da_hat.float(), da_true.float(), dim=-1, eps=1e-6) * aa).sum()
+            + (F.cosine_similarity(db_hat.float(), db_true.float(), dim=-1, eps=1e-6) * ab).sum()
+        ).item() / den)
+        m["lat_cos"] = d_cos
+        m["raw_dcos"] = d_raw_cos
+        return m
+
+    for _ep in range(1, epochs + 1):
+        wm_2p.train()
+        wm_1p.train()
+        order = tr_idx[torch.randperm(tr_idx.numel())]
+        for s in range(0, order.numel(), batch_size):
+            b = order[s:s + batch_size]
+            if b.numel() < 8:
+                continue
+            _step_wm(wm_2p, wm_2p_ema, opt_2p, b, use_opp=True)
+            _step_wm(wm_1p, wm_1p_ema, opt_1p, b, use_opp=False)
+        sched_2p.step()
+        sched_1p.step()
+
+        wm_2p.eval()
+        wm_1p.eval()
+        m2 = _eval_wm(wm_2p, wm_2p_ema, use_opp=True)
+        sc2 = m2["leaf_bce"] + gap_w * (m2["gap_mae"] ** 2)
+        if sc2 < best_2p_loss:
+            best_2p_loss = sc2
+            best_2p_sd = copy.deepcopy(wm_2p.state_dict())
+            best_m2 = m2
+
+        m1 = _eval_wm(wm_1p, wm_1p_ema, use_opp=False)
+        sc1 = m1["leaf_bce"] + gap_w * (m1["gap_mae"] ** 2)
+        if sc1 < best_1p_loss:
+            best_1p_loss = sc1
+            best_1p_sd = copy.deepcopy(wm_1p.state_dict())
+            best_m1 = m1
+
+    if best_2p_sd is not None:
+        wm_2p.load_state_dict(best_2p_sd)
+    if best_1p_sd is not None:
+        wm_1p.load_state_dict(best_1p_sd)
+
+    report = {"baseline_real_leaf_V": base_val, "delta_jepa_1p_public": best_m1, "delta_jepa_2p_joint": best_m2}
+    return wm_2p, wm_1p, report
+
+
 @torch.no_grad()
 def eval_jepa_1p_arena(
     backbone: nn.Module,
-    jepa_1p: ActionJepaHead,
-    vhead_1p: nn.Linear,
+    jepa_1p: ActionJepaHead | DeltaJepaWorldModel,
+    vhead_1p: nn.Linear | None,
     opp_model: nn.Module,
     device: torch.device,
     *,
@@ -566,9 +745,11 @@ def eval_jepa_1p_arena(
 ) -> dict[str, dict]:
     """Paired head-to-head arena: Plain T=0 backbone vs strictly-public 0.05ms JEPA-1ply lookahead."""
     amp = device.type == "cuda"
+    is_delta = isinstance(jepa_1p, DeltaJepaWorldModel)
     backbone.eval()
     jepa_1p.eval()
-    vhead_1p.eval()
+    if vhead_1p is not None:
+        vhead_1p.eval()
     opp_model.eval()
     opp_w = obt._ModelEvalWrapper(opp_model, device)
 
@@ -607,13 +788,24 @@ def eval_jepa_1p_arena(
                         ids_c = obs["ids"][ic].to(device)
                         fl_c = obs["floats"][ic].to(device)
                         leg_c = obs["legal"][ic].to(device)
-                        z_c, u_all, pol_lg, _ = encode_root_latents(backbone, ids_c, fl_c, leg_c, amp=amp)
+                        if is_delta:
+                            z_c, u_all, pol_lg, v0_lg, ctx_c = encode_root_latents(
+                                backbone, ids_c, fl_c, leg_c, amp=amp, return_ctx=True,
+                            )
+                        else:
+                            z_c, u_all, pol_lg, v0_lg = encode_root_latents(
+                                backbone, ids_c, fl_c, leg_c, amp=amp,
+                            )
+                            ctx_c = None
                         lb = leg_c > 0
                         if mode == "plain_T0":
                             scores = pol_lg.masked_fill(~lb, -1e9)
                         else:
-                            z_next_all = jepa_1p.predict_all_actions(z_c, u_all)       # [B, 9, d]
-                            q_jepa = _wld_to_win(vhead_1p(z_next_all))                 # [B, 9]
+                            if is_delta:
+                                q_jepa, _ = jepa_1p.predict_all_1p(z_c, v0_lg, u_all, active_ctx=ctx_c)
+                            else:
+                                z_next_all = jepa_1p.predict_all_actions(z_c, u_all)       # [B, 9, d]
+                                q_jepa = _wld_to_win(vhead_1p(z_next_all))                 # [B, 9]
                             lp_prior = torch.log_softmax(pol_lg.masked_fill(~lb, -1e4), dim=-1)
                             scores = (q_jepa + beta_prior * lp_prior).masked_fill(~lb, -1e9)
                         act[ic] = scores.argmax(dim=-1).to(torch.uint8).cpu()
@@ -662,6 +854,10 @@ def main() -> None:
     ap.add_argument("--gap-w", type=float, default=3.0)
     ap.add_argument("--eval-games", type=int, default=1000, help="Paired arena games (0 to skip)")
     ap.add_argument("--beta-prior", type=float, default=0.05, help="Prior regularization beta for JEPA-1ply lookahead")
+    ap.add_argument("--delta", action="store_true", default=True, help="Train Delta-JEPA on turn differences (default: True)")
+    ap.add_argument("--no-delta", action="store_false", dest="delta", help="Train Standard JEPA on next-state latents")
+    ap.add_argument("--save-dataset", default="", help="Optional path to save collected CRN counterfactual dataset (.pt)")
+    ap.add_argument("--load-dataset", default="", help="Optional path to load cached CRN counterfactual dataset (.pt)")
     ap.add_argument("--tables", default="selfplay/data/tables")
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--seed", type=int, default=202604)
@@ -681,29 +877,53 @@ def main() -> None:
     opp_path = args.opp if Path(args.opp).is_file() else args.ckpt
     opp_model = ev.load_selfplay(opp_path, device).eval().requires_grad_(False)
 
-    data = collect_counterfactual_jepa_dataset(
-        backbone, opp_model, device,
-        pairs=args.pairs, mc_rollouts=args.mc_rollouts,
-        teams=teams, shares=shares, tables=args.tables, threads=threads, seed=args.seed,
-    )
-    wm_2p, jepa_1p, vhead_1p, report = train_jepa_world_models(
-        data, backbone, device,
-        epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
-        jepa_w=args.jepa_w, gap_w=args.gap_w, mc_rollouts=args.mc_rollouts, seed=args.seed,
-    )
+    if args.load_dataset and Path(args.load_dataset).is_file():
+        print(f"Loading cached counterfactual dataset from {args.load_dataset}...", flush=True)
+        data = torch.load(args.load_dataset, map_location="cpu", weights_only=True)
+        if args.pairs > 0 and data["z0"].shape[0] > args.pairs:
+            data = {k: v[:args.pairs] for k, v in data.items()}
+    else:
+        data = collect_counterfactual_jepa_dataset(
+            backbone, opp_model, device,
+            pairs=args.pairs, mc_rollouts=args.mc_rollouts,
+            teams=teams, shares=shares, tables=args.tables, threads=threads, seed=args.seed,
+        )
+        if args.save_dataset:
+            ds_p = Path(args.save_dataset)
+            ds_p.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(data, ds_p)
+            print(f"Saved counterfactual dataset ({data['z0'].shape[0]} pairs) -> {ds_p}", flush=True)
 
-    print("\n" + "=" * 96)
-    print("HELD-OUT COUNTERFACTUAL SIBLING-GAP & LATENT WORLD MODEL REPORT")
-    print("=" * 96)
-    print(f"{'Model':24s} | {'Leaf BCE':>8s} | {'NC-MSE':>8s} | {'Gap MAE':>8s} | {'r(dV,dY)':>8s} | {'SignAcc':>8s} | {'LatCos':>7s}")
-    print("-" * 96)
+    if args.delta:
+        wm_2p, jepa_1p, report = train_delta_jepa_world_models(
+            data, device,
+            epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
+            jepa_w=args.jepa_w, gap_w=args.gap_w, mc_rollouts=args.mc_rollouts, seed=args.seed,
+        )
+        vhead_1p = None
+        cos_hdr = "DeltaCos"
+    else:
+        wm_2p, jepa_1p, vhead_1p, report = train_jepa_world_models(
+            data, backbone, device,
+            epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
+            jepa_w=args.jepa_w, gap_w=args.gap_w, mc_rollouts=args.mc_rollouts, seed=args.seed,
+        )
+        cos_hdr = "LatCos"
+
+    print("\n" + "=" * 106)
+    mode_lbl = "DELTA-JEPA (TURN DIFFERENCE)" if args.delta else "STANDARD JEPA (NEXT STATE)"
+    print(f"HELD-OUT COUNTERFACTUAL SIBLING-GAP & LATENT WORLD MODEL REPORT [{mode_lbl}]")
+    print("=" * 106)
+    print(f"{'Model':24s} | {'Leaf BCE':>8s} | {'NC-MSE':>8s} | {'Gap MAE':>8s} | {'r(dV,dY)':>8s} | {'SignAcc':>8s} | {cos_hdr:>8s} | {'RawDCos':>7s}")
+    print("-" * 106)
     for name, m in report.items():
-        cos_s = f"{m['lat_cos']:.4f}" if "lat_cos" in m else "   —   "
+        cos_s = f"{m['lat_cos']:.4f}" if "lat_cos" in m else "   —    "
+        raw_s = f"{m['raw_dcos']:.4f}" if "raw_dcos" in m else "   —   "
         print(
             f"{name:24s} | {m['leaf_bce']:8.4f} | {m['nc_mse']:8.5f} | {m['gap_mae']:8.4f} | "
-            f"{m['gap_corr']:+8.3f} | {100.0*m['sign_acc']:7.1f}% | {cos_s:>7s}"
+            f"{m['gap_corr']:+8.3f} | {100.0*m['sign_acc']:7.1f}% | {cos_s:>8s} | {raw_s:>7s}"
         )
-    print("=" * 96)
+    print("=" * 106)
 
     arena = {}
     if args.eval_games > 0:
@@ -721,16 +941,20 @@ def main() -> None:
 
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({
+    payload = {
         "backbone_ckpt": str(args.ckpt),
+        "delta": bool(args.delta),
         "d_latent": int(wm_2p.d_latent),
         "d_act": int(wm_2p.d_act),
+        "d_ctx": int(getattr(wm_2p, "d_ctx", 0)),
         "wm_2p": wm_2p.state_dict(),
         "jepa_1p": jepa_1p.state_dict(),
-        "vhead_1p": vhead_1p.state_dict(),
         "report": report,
         "arena": arena,
-    }, out_p)
+    }
+    if vhead_1p is not None:
+        payload["vhead_1p"] = vhead_1p.state_dict()
+    torch.save(payload, out_p)
     print(f"Saved JEPA world models -> {out_p}")
 
 

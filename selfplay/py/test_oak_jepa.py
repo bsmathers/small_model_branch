@@ -18,6 +18,7 @@ if str(REPO) not in sys.path:
 
 from oak_jepa import (  # noqa: E402
     ActionJepaHead,
+    DeltaJepaWorldModel,
     JointActionJepaWorldModel,
     compute_jepa_multistep_loss,
     encode_root_latents,
@@ -211,8 +212,113 @@ def test_3_joint_action_world_model_and_nash_solver():
     print("[PASS] test_3 JointActionJepaWorldModel 9x9 payoff matrix + ExMMD Nash solver + oak_nano_jepa.toml")
 
 
+def test_4_delta_jepa_world_model_and_multistep():
+    """Verify DeltaJepaWorldModel (init parity, S_4 equivariance, 1p/2p), delta_mode=True loss, and oak_nano_delta_jepa.toml."""
+    torch.manual_seed(44)
+    B, K = 12, 2
+    ids, floats, legal = _make_realistic_obs(B=B, seed=44)
+    cfg = OakTinyConfig(arch="oak_nano", d=64, layers=2, heads=4, ff=128, jepa_head=True, jepa_proj_dim=64, jepa_val_refine=True)
+    m = build_oak_tiny_model(cfg).eval()
+
+    # 1. encode_root_latents(return_ctx=True) + S_4 move equivariance of active_ctx & DeltaJepaWorldModel
+    z0, u_all, lg0, v0, ctx0 = encode_root_latents(m, ids, floats, legal, amp=False, return_ctx=True)
+    assert ctx0.shape == (B, 128) and v0.shape == (B, 3)
+
+    wm1 = DeltaJepaWorldModel(64, 64, d_ctx=128, use_opp_act=False, proj_dim=64).eval()
+    wm2 = DeltaJepaWorldModel(64, 64, d_ctx=128, use_opp_act=True, proj_dim=64).eval()
+    # Zero-init dv_fc2 guarantees step-0 v_next == v0 bit-for-bit!
+    d1, v1_next, dv1 = wm1.predict(z0, v0, u_all[:, 0], active_ctx=ctx0)
+    assert dv1.abs().max().item() == 0.0 and (v1_next - v0).abs().max().item() == 0.0
+    assert d1.abs().sum().item() > 0.0, "DeltaJepaWorldModel transition should have small non-zero init"
+
+    # Activate dv_fc2 and verify strict S_4 move equivariance of predict_all_1p & predict_payoff_matrix
+    with torch.no_grad():
+        wm1.dv_fc2.weight.normal_(0.0, 0.05)
+        wm2.dv_fc2.weight.normal_(0.0, 0.05)
+    w1_a, vl1_a = wm1.predict_all_1p(z0, v0, u_all, active_ctx=ctx0)
+    w2_a, vl2_a = wm2.predict_payoff_matrix(z0, v0, u_all, u_all, active_ctx=ctx0)
+    assert w1_a.shape == (B, 9) and vl1_a.shape == (B, 9, 3)
+    assert w2_a.shape == (B, 9, 9) and vl2_a.shape == (B, 9, 9, 3)
+
+    perm_mv = [3, 1, 0, 2]
+    ids_m, fl_m, leg_m = _permute_moves(ids, floats, legal, perm_mv)
+    z0_m, u_all_m, _, v0_m, ctx0_m = encode_root_latents(m, ids_m, fl_m, leg_m, amp=False, return_ctx=True)
+    assert (ctx0 - ctx0_m).abs().max().item() < 1e-4, "active_ctx must be S_4 move-invariant"
+    w1_b, _ = wm1.predict_all_1p(z0_m, v0_m, u_all_m, active_ctx=ctx0_m)
+    assert (w1_a[:, perm_mv] - w1_b[:, :4]).abs().max().item() < 1e-4, "DeltaJepaWorldModel must be S_4 equivariant"
+
+    # 2. Online Delta-JEPA multistep loss: exact zero-delta gives cos=0 -> dyn_loss >= 1.0 (no identity shortcut!)
+    m_tr = build_oak_tiny_model(cfg).train()
+    act = legal.float().argmax(dim=-1)
+    _, slp, _ = _safe_policy_probs(torch.randn(B, 9), legal > 0)
+    adv = torch.randn(B)
+    tgt_v = F.softmax(torch.randn(B, 3), dim=-1)
+    q_tgt = torch.full((B,), 0.5)
+    row_w = torch.ones(B)
+    with torch.no_grad():
+        _, _, _, aux_e = m_tr(ids, floats, legal, return_aux=True, hard_mask=False)
+        cls_e = aux_e["cls"]
+        u_e = aux_e["act_tokens"][torch.arange(B), act.long()]
+        d_raw = torch.stack([cls_e.roll(-1, dims=0) - cls_e, cls_e.roll(-2, dims=0) - cls_e.roll(-1, dims=0)], dim=1)
+        d_proj = m_tr.jepa_head.project(d_raw)
+    ema_act = u_e.roll(-1, dims=0).unsqueeze(1)
+    tgt_vf = torch.stack([tgt_v.roll(-1, dims=0), tgt_v.roll(-2, dims=0)], dim=1)
+    valid_f = torch.ones((B, K), dtype=torch.bool)
+    valid_f[-1, :] = False
+    valid_f[-2, 1] = False
+
+    # With w_out == 0 (zero-delta predictor), Delta-JEPA dyn_loss MUST be >= 1.0 (cannot cheat with identity!)
+    _, jm_zero = compute_jepa_multistep_loss(
+        m_tr.jepa_head, m_tr.value_head, cls_e, u_e, d_proj, ema_act, tgt_vf, valid_f,
+        trunk_scale=0.15, delta_mode=True, ema_delta_raw=d_raw,
+    )
+    assert jm_zero["jepa_cos"].item() < 1e-3 and jm_zero["jepa_dyn"].item() >= 1.0, jm_zero
+
+    # Initialize w_out with std=0.02 (exact run_rl fresh-init path) and check finite grads + exact trunk_scale ratio
+    with torch.no_grad():
+        torch.nn.init.normal_(m_tr.jepa_head.transition.w_out.weight, 0.0, 0.02)
+    gs15 = measure_trunk_grad_split(
+        m_tr, ids, floats, legal, act, slp, adv, tgt_v, q_tgt, None, None, None, None, None,
+        amp=False, clip=0.2, kl_coef=0.1, magnet_t=torch.tensor(0.005), q_coef=0.0, pp_w=0.0, bel_w=0.0,
+        jepa_w=0.5, jepa_trunk_scale=0.15, jepa_delta=True,
+        jepa_ema_proj=d_proj.bfloat16(), jepa_ema_act=ema_act.bfloat16(), jepa_ema_delta=d_raw.bfloat16(),
+        jepa_tgt_v=tgt_vf, jepa_valid=valid_f,
+    )
+    gs100 = measure_trunk_grad_split(
+        m_tr, ids, floats, legal, act, slp, adv, tgt_v, q_tgt, None, None, None, None, None,
+        amp=False, clip=0.2, kl_coef=0.1, magnet_t=torch.tensor(0.005), q_coef=0.0, pp_w=0.0, bel_w=0.0,
+        jepa_w=0.5, jepa_trunk_scale=1.0, jepa_delta=True,
+        jepa_ema_proj=d_proj.bfloat16(), jepa_ema_act=ema_act.bfloat16(), jepa_ema_delta=d_raw.bfloat16(),
+        jepa_tgt_v=tgt_vf, jepa_valid=valid_f,
+    )
+    ratio = gs15["jepa"] / max(gs100["jepa"], 1e-12)
+    assert abs(ratio - 0.15) < 1e-3 and gs15["jepa"] > 0.0, (ratio, gs15)
+
+    m_tr.zero_grad(set_to_none=True)
+    loss_d, met_d = flat_rl_step_v13(
+        m_tr, ids, floats, legal, act, slp, adv, tgt_v, q_tgt, row_w,
+        None, None, None, None, None,
+        amp=False, clip=0.2, policy_coef=1.0, vf_coef=2.0, kl_coef=0.1, magnet_t=torch.tensor(0.005),
+        q_coef=0.0, pp_w=0.0, bel_w=0.0, val_row_w=row_w,
+        jepa_w=0.5, jepa_trunk_scale=0.15, jepa_delta=True,
+        jepa_ema_proj=d_proj.bfloat16(), jepa_ema_act=ema_act.bfloat16(), jepa_ema_delta=d_raw.bfloat16(),
+        jepa_tgt_v=tgt_vf, jepa_valid=valid_f,
+    )
+    loss_d.backward()
+    assert torch.isfinite(loss_d) and met_d["jepa"].item() > 0.0
+
+    # 3. Strict TOML parsing of oak_nano_delta_jepa.toml
+    dj_cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "oak_nano_delta_jepa.toml"))
+    assert os.path.isfile(dj_cfg), f"missing config: {dj_cfg}"
+    ad = parse_args_with_config(["/tmp/oak_nano_delta_jepa_test", "--config", dj_cfg, "--mode", "rl"])
+    assert ad.arch == "oak_nano" and ad.jepa_head is True and ad.jepa_delta is True and ad.jepa_val_refine is True
+
+    print(f"[PASS] test_4 Delta-JEPA world model, S_4 equivariance, delta_mode=True loss (ratio={ratio:.4f}), oak_nano_delta_jepa.toml")
+
+
 if __name__ == "__main__":
     test_1_jepa_tiny_models_and_equivariance()
     test_2_multistep_jepa_loss_and_grad_budget()
     test_3_joint_action_world_model_and_nash_solver()
+    test_4_delta_jepa_world_model_and_multistep()
     print("\nALL OAK JEPA TESTS PASSED!")
