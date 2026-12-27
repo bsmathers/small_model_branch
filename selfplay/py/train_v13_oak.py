@@ -2640,11 +2640,14 @@ def compute_isotonic_wld_calibration(
         if M < 4:
             return {"n": 0}
 
-    mid_m = M // 2
-    p_fit = np.concatenate([p_hat[s : s + l] for s, l in zip(st_np[:mid_m], ln_np[:mid_m])])
-    y_fit = np.concatenate([np.full(int(l), 0.5 * (r + 1.0), dtype=np.float64) for l, r in zip(ln_np[:mid_m], rw_np[:mid_m])])
-    p_ev = np.concatenate([p_hat[s : s + l] for s, l in zip(st_np[mid_m:], ln_np[mid_m:])])
-    y_ev = np.concatenate([np.full(int(l), 0.5 * (r + 1.0), dtype=np.float64) for l, r in zip(ln_np[mid_m:], rw_np[mid_m:])])
+    # Alternate by whole game pair (2k, 2k+1) so fit/eval share identical game-length distributions
+    # even on cold-start iterations while keeping both players of each game in the same split (zero leakage).
+    fit_mask = ((np.arange(M) // 2) & 1) == 0
+    ev_mask = ~fit_mask
+    p_fit = np.concatenate([p_hat[s : s + l] for s, l in zip(st_np[fit_mask], ln_np[fit_mask])])
+    y_fit = np.concatenate([np.full(int(l), 0.5 * (r + 1.0), dtype=np.float64) for l, r in zip(ln_np[fit_mask], rw_np[fit_mask])])
+    p_ev = np.concatenate([p_hat[s : s + l] for s, l in zip(st_np[ev_mask], ln_np[ev_mask])])
+    y_ev = np.concatenate([np.full(int(l), 0.5 * (r + 1.0), dtype=np.float64) for l, r in zip(ln_np[ev_mask], rw_np[ev_mask])])
     if len(p_fit) < 32 or len(p_ev) < 32:
         return {"n": 0}
 

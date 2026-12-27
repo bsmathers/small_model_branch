@@ -145,10 +145,10 @@ dual_clip = 3.0
 rnad_eta = 0.02
 rnad_every = 100                                 # ~820k games per R-NaD refresh (matches Stage 1 at 2x games_per_iter)
 policy_coef = 1.0
-vf_coef = 1.0
+vf_coef = 2.5                                    # Compensates ~2x val_unfiltered dilution to restore ~50/50 policy vs (V+Q) trunk grad balance
 val_rank_w = 0.0                                 # Disabled in online PPO (keep offline K=16 sibling ranking in train_search_value.py)
 kl_coef = 0.10
-q_coef = 1.0
+q_coef = 2.0                                     # Compensates ~2x val_unfiltered dilution on Q-head trunk grad share
 q_td_mix = 0.0
 pp_w = 0.0
 bel_w = 0.0

@@ -1076,6 +1076,7 @@ def test_10_stage2_pool_and_val_unfiltered():
     assert a2.at_cap == "bootstrap"
     assert a2.val_rank_w == 0.0 and a2.val_cal_every == 100 and a2.eval_every == 100
     assert a2.kl_up_patience == 5 and a2.kl_down_patience == 2 and a2.kl_probe_rows == 32768
+    assert abs(a2.vf_coef - 2.5) < 1e-9 and abs(a2.q_coef - 2.0) < 1e-9
 
     # Verify step_adaptive_lr hysteresis: requires 5 consecutive low KLs to rise, 2 high KLs to drop, immediate on emergency
     lr_t, ls_t, hs_t = 1e-5, 0, 0
