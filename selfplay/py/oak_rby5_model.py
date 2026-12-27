@@ -64,6 +64,17 @@ def _p2_mlp(in_dim: int, d: int) -> nn.Sequential:
     return nn.Sequential(nn.Linear(in_dim, d), nn.SiLU(), nn.Linear(d, d))
 
 
+def _sort4_desc(x: torch.Tensor) -> torch.Tensor:
+    """Optimal 5-comparator branchless sorting network for dim=-1 of size 4 (100% fusable by TorchInductor)."""
+    a, b, c, d = x.unbind(-1)
+    a1, b1 = torch.maximum(a, b), torch.minimum(a, b)
+    c1, d1 = torch.maximum(c, d), torch.minimum(c, d)
+    hi, c2 = torch.maximum(a1, c1), torch.minimum(a1, c1)
+    b2, lo = torch.maximum(b1, d1), torch.minimum(b1, d1)
+    m1, m2 = torch.maximum(c2, b2), torch.minimum(c2, b2)
+    return torch.stack([hi, m1, m2, lo], dim=-1)
+
+
 def _safe_policy_probs(logits: torch.Tensor, legal: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """NaN-safe log-softmax and probs for masked policy logits."""
     masked = logits.float().masked_fill(~legal, NEG_LOGIT)
@@ -389,13 +400,13 @@ class OakRby5Model(nn.Module):
         opp_pp_zero = (opp_mv_pres_b & (opp_pp <= 1e-6)).to(dt)
         opp_pp_low = (opp_mv_pres_b & (opp_pp > 1e-6) & (opp_pp <= 0.13)).to(dt)
 
-        # 0-PP-masked damage matrix + S_4-sorted per-mon damage matrix
+        # 0-PP-masked damage matrix + S_4-sorted per-mon damage matrix (branchless 5-comparator sort4, zero CUB graph break!)
         dm_own_eff = dm[..., :4] * (1.0 - own_pp_zero).unsqueeze(2)
         dm_opp_eff = dm[..., 4:8] * (1.0 - opp_pp_zero).unsqueeze(1)
         dm_eff = torch.cat([dm_own_eff, dm_opp_eff], dim=-1)
         dm_for_mon = torch.cat([
-            torch.sort(dm_own_eff, dim=-1, descending=True).values,
-            torch.sort(dm_opp_eff, dim=-1, descending=True).values,
+            _sort4_desc(dm_own_eff),
+            _sort4_desc(dm_opp_eff),
         ], dim=-1)
 
         # Static Gen 1 physics & K=16 Bayesian set posterior

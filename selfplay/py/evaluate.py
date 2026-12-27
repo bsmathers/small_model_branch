@@ -211,10 +211,11 @@ def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float 
         for p in (candidate, opponent):
             if hasattr(p, "attach"):
                 p.attach(env, R, device)
-        transfer_keys = tuple(obs.keys()) if need_events else ("valid", "first", "ids", "floats", "legal")
+        transfer_keys = tuple(obs.keys()) if need_events else ("valid", "forced", "first", "ids", "floats", "legal")
         while not bool(done.all()):
             o = {k: obs[k].to(device, non_blocking=True) for k in transfer_keys}
             valid = o["valid"].bool() & ~done[game_of]
+            forced = o["forced"].bool()
             first = o["first"].bool()
             for p in (candidate, opponent):
                 if hasattr(p, "pre_step"):
@@ -227,7 +228,11 @@ def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float 
                     continue
                 hp = torch.where(first[rows, None], torch.zeros_like(h[key][rows]), h[key][rows])
                 logits, hn = player(o, rows, hp, amp)
-                h[key][rows] = hn
+                if getattr(player, "has_hist", False):
+                    # Align hist_gru with CompleteGameBuffer/BPTT which only trains transitions on non-forced decisions
+                    h[key][rows] = torch.where(forced[rows, None], hp, hn)
+                else:
+                    h[key][rows] = hn
                 temp = getattr(player, "temperature", None)
                 temp = temperature if temp is None else temp
                 if temp <= 0:

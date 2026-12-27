@@ -1070,11 +1070,17 @@ def test_10_stage2_pool_and_val_unfiltered():
     a2 = parse_args_with_config(["/tmp/v13_v4_s2_test", "--config", s2_cfg, "--mode", "rl"])
     assert a2.hist_gru_d == 128 and a2.bptt_len == 8
     assert abs(a2.gae_lambda - 0.50) < 1e-9 and abs(a2.td_lambda - 0.65) < 1e-9
-    assert a2.games_per_iter == 8192 and a2.minibatch == 16384
+    assert a2.games_per_iter == 8192 and a2.minibatch == 16384 and a2.microbatch == 8192 and a2.games == 8192
     assert abs(a2.pool_frac - 0.10) < 1e-9 and a2.pool_size == 8 and a2.pool_every == 50
     assert a2.adv_filt_mode == "abs" and a2.val_unfiltered is True
     assert a2.at_cap == "bootstrap"
     assert a2.val_rank_w == 0.0 and a2.val_cal_every == 100 and a2.eval_every == 100
+
+    # Verify branchless _sort4_desc matches torch.sort bit-for-bit across random & tied inputs
+    from oak_rby5_model import _sort4_desc
+    x_s4 = torch.randn(32, 6, 6, 4)
+    x_s4[0, 0, 0] = torch.tensor([0.5, 0.5, 0.2, 0.5])
+    assert torch.equal(_sort4_desc(x_s4), torch.sort(x_s4, dim=-1, descending=True).values)
 
     pb_cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "v13_oak_v4_phaseB.toml"))
     assert os.path.isfile(pb_cfg), f"missing config: {pb_cfg}"
