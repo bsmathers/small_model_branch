@@ -2027,8 +2027,8 @@ class CompleteGameCollector:
                     if has_keep:
                         k_idx_h = torch.nonzero(keep_h, as_tuple=False).squeeze(1)
                         n_k = int(k_idx_h.numel())
-                        # Bucket to nearest 512 so Inductor compiles at most ~4 static shapes while skipping ~18% unused rows!
-                        n_pad = ((n_k + 511) // 512) * 512
+                        # Bucket to 512 (<=512) or 1024-multiples so at most 5-6 shapes ever exist (< Dynamo recompile_limit=8!)
+                        n_pad = 512 if n_k <= 512 else ((n_k + 1023) // 1024) * 1024
                         ids_k_h = ids_h[k_idx_h]
                         fl_k_h_f32 = floats_h[k_idx_h]
                         leg_k_h = legal_h[k_idx_h]
@@ -2082,8 +2082,8 @@ class CompleteGameCollector:
                         if bool(opp_act_mask_h.any()):
                             o_rows_h = opp_h_idx[opp_act_mask_h]
                             n_o = int(o_rows_h.numel())
-                            # Pad to 64-multiple so act_pol_fn never hits torch.compile recompile_limit!
-                            n_o_pad = ((n_o + 63) // 64) * 64
+                            # Pad to 128-multiple (at most 2 shapes: 128, 256) so act_pol_fn never hits Dynamo recompile_limit!
+                            n_o_pad = ((n_o + 127) // 128) * 128
                             o_rows_d = o_rows_h.to(self.device, non_blocking=True) if self.device.type != "cpu" else o_rows_h
                             o_ids = _to(ids_h[o_rows_h])
                             o_fl = _to(floats_h[o_rows_h])
