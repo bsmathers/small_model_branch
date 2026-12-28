@@ -53,6 +53,7 @@ class OakRby5Config:
     manual_attn: bool = True
     pair_bias: bool = True
     extra_obs_v2: bool = False  # True -> append exact raw PP/maxPP, exact pp==1, team PP stall margins & Gen 1 Counterable features
+    status_fnt_fix: bool = False  # True -> put fnt (7) in dedicated status_emb[15] instead of colliding with SLP_2 (7)
     q_head: bool = True
     pp_aux: bool = True
     belief_head: bool = True    # strictly detached (0.00 trunk gradient)
@@ -309,6 +310,10 @@ class OakRby5Model(nn.Module):
     def _status_15(self, st_id: torch.Tensor, slp_frac: torch.Tensor, is_rest_f: torch.Tensor) -> torch.Tensor:
         """Map libpkrl status (0..7) + extra sleep/Rest durations into oak's 15-bucket Gen 1 status embedding."""
         st_c = st_id.clamp(0, 7)
+        # Toxic (6) is identical to Poison (5) in Gen 1 status_emb; never let 6 collide with SLP_1 (6)!
+        st_c = torch.where(st_c == 6, torch.full_like(st_c, 5), st_c)
+        if getattr(self.cfg, "status_fnt_fix", False):
+            st_c = torch.where(st_c == 7, torch.full_like(st_c, 15), st_c)
         slp_k = (slp_frac.float() * 7.0).round().long().clamp(0, 6)
         is_slp = st_c == 1
         is_rst = is_rest_f > 0.5
@@ -585,7 +590,7 @@ class OakRby5Model(nn.Module):
         is_elec_para = (bp_mv > 1.0) & (mv_t_idx == 11) & (act_mv_ex[..., 2] > 0.05)
         can_para_m = torch.where(
             is_status_para,
-            torch.ones_like(eff_mv),
+            torch.where(mv_t_idx == 11, 1.0 - opp_is_gnd, torch.ones_like(eff_mv)),
             torch.where(is_norm_para, (1.0 - opp_is_norm) * (1.0 - opp_is_gho), torch.where(is_elec_para, 1.0 - opp_is_gnd, torch.ones_like(eff_mv))),
         )
         eff_para_p = acc_mv * act_mv_ex[..., 2] * can_para_m * opp_act_nost * live_mv
@@ -620,7 +625,9 @@ class OakRby5Model(nn.Module):
         ]
         if self.cfg.extra_obs_v2:
             act_ctrable = F.embedding(own_mv_c[:, 0], self._g1_mv_counterable.unsqueeze(-1)).to(dt) * act_mv_pres
-            act_ctr_live = (own_is_ctr_mv[:, 0].to(dt) * opp_last_ctr * (own_took_dmg_v2 > 1e-4).to(dt) * (own_pp[:, 0] > 1e-6).to(dt)).unsqueeze(-1)
+            # Gen 1 Counter persists across switches/recovery/status turns via `last_damage` (already encoded in `dmg_vs_act`).
+            act_ctr_imm = opp_last_ctr * (own_took_dmg_v2 > 1e-4).to(dt)
+            act_ctr_live = (own_is_ctr_mv[:, 0].to(dt) * torch.maximum((dmg_vs_act > 1e-4).to(dt), act_ctr_imm) * (own_pp[:, 0] > 1e-6).to(dt)).unsqueeze(-1)
             move_parts.extend([
                 (own_raw_pp[:, 0] / 64.0).unsqueeze(-1),
                 (own_mx_pp[:, 0] / 64.0).unsqueeze(-1),
@@ -840,10 +847,14 @@ class OakRby5Model(nn.Module):
         opp_low_pp_m = (((opp_pp <= 0.25) & opp_mv_pres_b).any(dim=-1) & opp_alive_rev_b).to(dt).mean(dim=-1, keepdim=True)
 
         li = i["last"]
+        li_st = li[:, 4:6].clamp(0, 7)
+        li_st = torch.where(li_st == 6, torch.full_like(li_st, 5), li_st)
+        if getattr(self.cfg, "status_fnt_fix", False):
+            li_st = torch.where(li_st == 7, torch.full_like(li_st, 15), li_st)
         field_parts = [
             self.move_emb(li[:, 0:2].clamp(0, self.cfg.n_moves - 1)).to(dt).flatten(-2),
             self.species_emb(li[:, 2:4].clamp(0, self.cfg.n_species - 1)).to(dt).flatten(-2),
-            self.status_emb(li[:, 4:6].clamp(0, 7)).to(dt).flatten(-2),
+            self.status_emb(li_st).to(dt).flatten(-2),
             f["last"],
             v12_raw[:, 32:66],  # 3-update public ring buffer (33) + hist_depth (1)
             f["field"],
@@ -858,8 +869,11 @@ class OakRby5Model(nn.Module):
             our_team_rec_rpp = own_mon_rec_rpp.squeeze(-1).sum(dim=-1, keepdim=True) / 64.0
             foe_team_rpp = opp_mon_tot_rpp.squeeze(-1).sum(dim=-1, keepdim=True) / 256.0
             foe_team_rec_rpp = opp_mon_rec_rpp.squeeze(-1).sum(dim=-1, keepdim=True) / 64.0
-            own_ctr_dmg = (opp_last_ctr * 2.0 * own_took_dmg_v2 / opp_act_hp).clamp(0.0, 2.0)
-            opp_ctr_dmg = (own_last_ctr * 2.0 * opp_took_dmg_v2 / own_act_hp.clamp_min(1e-3)).clamp(0.0, 2.0)
+            own_ctr_pers = (dmg_vs_act * own_is_ctr_mv[:, 0].to(dt)).amax(dim=-1, keepdim=True) / opp_act_hp
+            opp_ctr_act_d = (dm_opp_eff[:, 0] * opp_act_norm[:, :, None]).sum(dim=1)
+            opp_ctr_pers = (opp_ctr_act_d * (opp_is_ctr_mv * opp_act_norm[:, :, None]).sum(dim=1)).amax(dim=-1, keepdim=True) / own_act_hp.clamp_min(1e-3)
+            own_ctr_dmg = torch.maximum((opp_last_ctr * 2.0 * own_took_dmg_v2 / opp_act_hp).clamp(0.0, 2.0), own_ctr_pers).clamp(0.0, 2.0)
+            opp_ctr_dmg = torch.maximum((own_last_ctr * 2.0 * opp_took_dmg_v2 / own_act_hp.clamp_min(1e-3)).clamp(0.0, 2.0), opp_ctr_pers).clamp(0.0, 2.0)
             field_parts.extend([
                 our_team_rpp, our_team_rec_rpp, foe_team_rpp, foe_team_rec_rpp,
                 (our_team_rpp - foe_team_rpp), (our_team_rec_rpp - foe_team_rec_rpp),

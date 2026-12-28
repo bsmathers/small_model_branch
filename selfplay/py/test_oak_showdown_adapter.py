@@ -483,9 +483,154 @@ def test_4_status_boost_split_and_live_battle_regressions():
     print("[PASS] test_4 Gen 1 spa/spd, status, |split|, Clamp PP/ticks, Rest sleep, T=1 min_p=0.1 sampling, and live_battle verified")
 
 
+def test_5_bugfix_regressions():
+    """Regression tests for Toxic->psn, persistent Counter, Mimic/Transform/Struggle, Sub-break Hyper Beam,
+    Haze/Disable/Confusion ticks, Gen 1 burn/para stat reapplication, status_fnt_fix, and hist_gru forced skipping."""
+    tables = Gen1FeatureTables(DEFAULT_TABLES_DIR)
+
+    # 1. Toxic ("tox") MUST map to 5 ("psn"), never 6 (which collides with SLP_1 in status_emb!)
+    st_tox = ShowdownGen1State(tables, "p1")
+    for ln in [
+        "|switch|p1a: Chansey|Chansey|703/703",
+        "|switch|p2a: Exeggutor|Exeggutor|100/100",
+        "|turn|1",
+        "|-status|p1a: Chansey|tox",
+        "|-status|p2a: Exeggutor|tox",
+    ]:
+        st_tox.feed_line(ln)
+    ids_tox, _, _, _ = st_tox.encode()
+    assert int(ids_tox[6]) == 5 and int(ids_tox[42]) == 5, (int(ids_tox[6]), int(ids_tox[42]))
+
+    # Verify OakRby5Model._status_15 maps 6->5 always, and 7->15 iff status_fnt_fix=True
+    m_old = OakRby5Model(OakRby5Config(d=64, layers=1, heads=4, ff=128, emb=16, status_fnt_fix=False))
+    m_fix = OakRby5Model(OakRby5Config(d=64, layers=1, heads=4, ff=128, emb=16, status_fnt_fix=True))
+    st_t = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7]])
+    slp_f = torch.zeros_like(st_t, dtype=torch.float32)
+    rst_f = torch.zeros_like(st_t, dtype=torch.float32)
+    b_old = m_old._status_15(st_t, slp_f, rst_f)[0].tolist()
+    b_fix = m_fix._status_15(st_t, slp_f, rst_f)[0].tolist()
+    assert b_old == [0, 6, 2, 3, 4, 5, 5, 7], b_old
+    assert b_fix == [0, 6, 2, 3, 4, 5, 5, 15], b_fix
+
+    # 2. Gen 1 persistent Counter (last_damage survives across non-damaging turns; cleared on miss or Substitute hit)
+    st_ctr = ShowdownGen1State(tables, "p1")
+    for ln in [
+        "|switch|p1a: Chansey|Chansey|703/703",
+        "|switch|p2a: Snorlax|Snorlax|100/100",
+        "|turn|1",
+        "|move|p2a: Snorlax|Body Slam|p1a: Chansey",
+        "|-damage|p1a: Chansey|353/703",
+        "|move|p1a: Chansey|Soft-Boiled|p1a: Chansey",
+        "|-heal|p1a: Chansey|703/703",
+        "|turn|2",
+        "|move|p1a: Chansey|Soft-Boiled|p1a: Chansey",
+        "|move|p2a: Snorlax|Amnesia|p2a: Snorlax",
+        "|-boost|p2a: Snorlax|spa|2",
+        "|-boost|p2a: Snorlax|spd|2",
+        "|turn|3",
+    ]:
+        st_ctr.feed_line(ln)
+    assert st_ctr.last_damage_side == "p1" and st_ctr.last_damage_pct > 40.0, (st_ctr.last_damage_side, st_ctr.last_damage_pct)
+    # Missing a damaging move zeroes last_damage
+    st_ctr.feed_line("|move|p2a: Snorlax|Body Slam|p1a: Chansey|[miss]")
+    st_ctr.feed_line("|-miss|p2a: Snorlax|p1a: Chansey")
+    assert st_ctr.last_damage_side is None and st_ctr.last_damage_pct == 0.0
+
+    # 3. Mimic & Struggle active move overrides (even when stored moves has len 4 and switches exist!)
+    req_mimic = _make_sample_request(rqid=20, active_idx=0)
+    req_mimic["active"][0]["moves"][3] = {"move": "Blizzard", "id": "blizzard", "pp": 8, "maxpp": 8, "disabled": False}
+    st_mim = ShowdownGen1State(tables, "p1")
+    st_mim.feed_line("|switch|p1a: Alakazam|Alakazam|313/313")
+    st_mim.feed_line("|switch|p2a: Starmie|Starmie|100/100")
+    st_mim.feed_line("|turn|1")
+    st_mim.sync_own_request(req_mimic)
+    _, _, act_mvs_mim, res_mim = st_mim.encode()
+    leg_mim, map_mim, spec_mim = map_request_legal_slots(req_mimic, act_mvs_mim, res_mim)
+    assert spec_mim is None and "blizzard" in act_mvs_mim
+    assert leg_mim[act_mvs_mim.index("blizzard")] == 1 and map_mim[act_mvs_mim.index("blizzard")]["id"] == "blizzard"
+
+    req_str = _make_sample_request(rqid=21, active_idx=0, special_only_move="struggle", trapped=False)
+    st_str = ShowdownGen1State(tables, "p1")
+    st_str.feed_line("|switch|p1a: Alakazam|Alakazam|313/313")
+    st_str.feed_line("|switch|p2a: Starmie|Starmie|100/100")
+    st_str.feed_line("|turn|1")
+    st_str.sync_own_request(req_str)
+    _, _, act_mvs_str, res_str = st_str.encode()
+    leg_str, map_str, spec_str = map_request_legal_slots(req_str, act_mvs_str, res_str)
+    assert spec_str is None and "struggle" in act_mvs_str
+    s_slot = act_mvs_str.index("struggle")
+    assert leg_str[s_slot] == 1 and map_str[s_slot]["id"] == "struggle"
+    assert int(leg_str[4:9].sum()) == 5  # switches AND Struggle both selectable!
+
+    # 4. Hyper Beam breaking Substitute clears mustrecharge; Haze clears disable_move; Gen 1 para/burn stat reapplication
+    st_g1 = ShowdownGen1State(tables, "p1")
+    for ln in [
+        "|switch|p1a: Snorlax|Snorlax|523/523",
+        "|switch|p2a: Starmie|Starmie|100/100",
+        "|turn|1",
+        "|-status|p2a: Starmie|par",
+        "|-start|p2a: Starmie|Substitute",
+        "|-start|p1a: Snorlax|Disable|Body Slam",
+        "|move|p1a: Snorlax|Hyper Beam|p2a: Starmie",
+        "|-end|p2a: Starmie|Substitute",
+    ]:
+        st_g1.feed_line(ln)
+    assert "mustrecharge" not in st_g1.active["p1"].volatiles, "Breaking Substitute must skip Hyper Beam recharge"
+    # Paralyzed Starmie starts at 328 // 4 = 82 Spe; opponent Snorlax Amnesia re-applies /4 -> 20 Spe!
+    st_g1.feed_line("|turn|2")
+    assert st_g1._active_battle_stats("p2", st_g1.sides_mons["p2"]["starmie"])[3] == 82.0
+    st_g1.feed_line("|move|p1a: Snorlax|Amnesia|p1a: Snorlax")
+    st_g1.feed_line("|-boost|p1a: Snorlax|spa|2")
+    st_g1.feed_line("|-boost|p1a: Snorlax|spd|2")
+    assert st_g1.active["p2"].par_drops == 2
+    assert st_g1._active_battle_stats("p2", st_g1.sides_mons["p2"]["starmie"])[3] == 20.0
+    # Agility on paralyzed Starmie clears par_drops -> full boosted speed (656)!
+    st_g1.feed_line("|move|p2a: Starmie|Agility|p2a: Starmie")
+    st_g1.feed_line("|-boost|p2a: Starmie|spe|2")
+    assert st_g1.active["p2"].par_drops == 0
+    assert st_g1._active_battle_stats("p2", st_g1.sides_mons["p2"]["starmie"])[3] == 656.0
+    # Haze clears disable_move & resets boosts/status drops
+    st_g1.feed_line("|move|p1a: Snorlax|Haze|p1a: Snorlax")
+    assert st_g1.active["p1"].disable_move == "" and st_g1.active["p1"].disable_ticks == 0
+
+    # 5. hist_gru skips forced Recharge turns (h unchanged across a forced recharge turn)
+    torch.manual_seed(505)
+    cfg_h = OakRby5Config(d=64, layers=2, heads=4, ff=128, emb=16, pair_bias=True, extra_obs_v2=True, hist_gru_d=32, q_head=True, pp_aux=False, belief_head=False)
+    m_h = OakRby5Model(cfg_h).eval()
+    with tempfile.TemporaryDirectory() as td:
+        ckpt = Path(td) / "tiny_h.pt"
+        torch.save({"cfg": asdict(cfg_h), "ema": m_h.state_dict()}, ckpt)
+        ad_h = OakShowdownAdapter(ckpt, device="cpu", temperature=0.0)
+        log_pre = [
+            "|switch|p1a: Tauros|Tauros|353/353",
+            "|switch|p2a: Snorlax|Snorlax|100/100",
+            "|turn|1",
+            "|move|p1a: Tauros|Hyper Beam|p2a: Snorlax",
+            "|-damage|p2a: Snorlax|50/100",
+            "|move|p2a: Snorlax|Amnesia|p2a: Snorlax",
+            "|-boost|p2a: Snorlax|spa|2",
+            "|-boost|p2a: Snorlax|spd|2",
+            "|turn|2",
+        ]
+        log_post = log_pre + [
+            "|cant|p1a: Tauros|recharge",
+            "|move|p2a: Snorlax|Body Slam|p1a: Tauros",
+            "|-damage|p1a: Tauros|250/353",
+            "|turn|3",
+        ]
+        req_t = _make_sample_request(rqid=30, active_idx=3)
+        _, h_at_t2 = ad_h._replay_log_to_state("h_test", log_pre, "p1", req_t, force_switch=False)
+        ad_h.reset_battle("h_test")
+        _, h_at_t3 = ad_h._replay_log_to_state("h_test", log_post, "p1", req_t, force_switch=False)
+        assert torch.allclose(h_at_t2, h_at_t3, atol=1e-6), "Forced Recharge turn must NOT mutate hist_gru h!"
+
+    print("[PASS] test_5 Toxic->psn, status_fnt_fix, persistent Counter, Mimic/Struggle, Sub-break HB, Haze/stat-reapply, and hist_gru forced-skip verified")
+
+
 if __name__ == "__main__":
     test_1_full_19_5m_model_and_incremental_parity()
     test_2_zig_pkrl_feature_parity()
     test_3_http_server_and_extension_files()
     test_4_status_boost_split_and_live_battle_regressions()
+    test_5_bugfix_regressions()
     print("\nALL OAK SHOWDOWN ADAPTER & EXTENSION TESTS PASSED!")

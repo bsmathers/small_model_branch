@@ -39,7 +39,9 @@ SLOTS = 9
 V12_HIST = 3
 V12_HIST_DIM = 11
 
-# Exact features.STATUS_IDS order (rnative.zig Status enum)
+# Exact features.STATUS_IDS order (rnative.zig Status enum).
+# IMPORTANT: In Gen 1 rnative.zig, Toxic and Poison BOTH map to 5 ("psn"). Mapping "tox" -> 6 would
+# collide with status_emb[6] = SLP_1 (asleep!) in OakRby5Model._status_15!
 STATUS_TO_ID = {
     "": 0,
     "nostatus": 0,
@@ -48,10 +50,10 @@ STATUS_TO_ID = {
     "frz": 3,
     "par": 4,
     "psn": 5,
-    "tox": 6,
+    "tox": 5,
     "fnt": 7,
 }
-ID_TO_STATUS = {0: "", 1: "slp", 2: "brn", 3: "frz", 4: "par", 5: "psn", 6: "tox", 7: "fnt"}
+ID_TO_STATUS = {0: "", 1: "slp", 2: "brn", 3: "frz", 4: "par", 5: "psn", 6: "psn", 7: "fnt"}
 
 # Exact rnative.zig Kind & Cant enums
 KIND_TO_IDX = {"move": 0, "switch": 1, "recharge": 2, "none": 3}
@@ -226,6 +228,14 @@ class Gen1FeatureTables:
             return False
         return int(info[0]) <= 0
 
+    def is_damaging_move(self, mv: str) -> bool:
+        if not mv or mv in ("recharge",):
+            return False
+        if mv in FIXED_DAMAGE_MOVES or mv == "struggle":
+            return True
+        info = self.moves.get(mv)
+        return bool(info and int(info[0]) > 0)
+
     def move_hits(self, mv: str) -> int:
         if mv in TWO_HIT_MOVES:
             return 2
@@ -267,8 +277,11 @@ class _ActiveState:
     attack_ticks: int = 0  # binding / thrashing / bide
     disable_move: str = ""
     disable_ticks: int = 0
+    brn_drops: int = 0  # Gen 1 burn Atk /2 reapplication count
+    par_drops: int = 0  # Gen 1 para Spe /4 reapplication count
+    active_moves_override: list[str] | None = None  # Mimic / Transform / Struggle active moves
 
-    def reset_for_switch(self, species: str) -> None:
+    def reset_for_switch(self, species: str, status: int = 0) -> None:
         self.species = species
         self.boosts = {"atk": 0, "def": 0, "spe": 0, "spa": 0}
         self.volatiles = set()
@@ -277,6 +290,9 @@ class _ActiveState:
         self.attack_ticks = 0
         self.disable_move = ""
         self.disable_ticks = 0
+        self.brn_drops = 1 if status == 2 else 0
+        self.par_drops = 1 if status == 4 else 0
+        self.active_moves_override = None
 
 
 class _EffectMemory:
@@ -357,6 +373,7 @@ class ShowdownGen1State:
         self.last_damage_species: str = ""
         self.last_damage_pct: float = 0.0
         self.last_damage_exact: int = 0
+        self._last_mover_damaging: bool = False
 
         # Per-turn accumulators (reset on each |turn| boundary)
         self._turn_start_active: dict[str, str] = {"p1": "", "p2": ""}
@@ -369,6 +386,7 @@ class ShowdownGen1State:
         self._turn_status_inflicted: dict[str, int] = {"p1": 0, "p2": 0}
         self._turn_fainted: dict[str, bool] = {"p1": False, "p2": False}
         self._turn_woke: dict[str, bool] = {"p1": False, "p2": False}
+        self._turn_confusion_ticked: dict[str, bool] = {"p1": False, "p2": False}
         self._turn_progress: bool = False
         self._turn_ev_flag: bool = False
 
@@ -449,25 +467,44 @@ class ShowdownGen1State:
                         m.move_pp_exact[mv] = (max(0, mx - used), mx)
             if p.get("active") or idx == 0:
                 if self.active[side].species != sp:
-                    self.active[side].reset_for_switch(sp)
+                    self.active[side].reset_for_switch(sp, m.status)
+                elif m.status == 2 and self.active[side].brn_drops == 0 and self.active[side].boosts["atk"] <= 0:
+                    self.active[side].brn_drops = 1
+                elif m.status == 4 and self.active[side].par_drops == 0 and self.active[side].boosts["spe"] <= 0:
+                    self.active[side].par_drops = 1
                 m.revealed = True
 
-        # Sync exact active move PP directly from request.active[0].moves
+        # Sync exact active move PP & Mimic/Transform/Struggle active moves directly from request.active[0].moves
         act_list = request.get("active") or []
         if act_list and isinstance(act_list[0], dict):
             act_sp = self.active[side].species
             if act_sp and act_sp in self.sides_mons[side]:
                 am = self.sides_mons[side][act_sp]
+                req_real_mvs: list[str] = []
+                saw_struggle = False
                 for mv_obj in act_list[0].get("moves") or []:
                     mv_id = norm_id(mv_obj.get("id") or mv_obj.get("move", ""))
-                    if not mv_id or mv_id in ("struggle", "recharge", "fight"):
+                    if not mv_id or mv_id in ("recharge", "fight"):
                         continue
+                    if mv_id == "struggle":
+                        saw_struggle = True
+                        am.move_pp_exact["struggle"] = (1, 1)
+                        continue
+                    req_real_mvs.append(mv_id)
                     pp = mv_obj.get("pp")
                     maxpp = mv_obj.get("maxpp")
                     if pp is not None and maxpp is not None:
                         am.move_pp_exact[mv_id] = (int(pp), int(maxpp))
                     if mv_id not in am.moves and len(am.moves) < 4:
                         am.moves.append(mv_id)
+                if saw_struggle and not req_real_mvs:
+                    # Match rnative.zig: expose Struggle in move slot 0 so it can be chosen even when switches exist.
+                    self.active[side].active_moves_override = ["struggle"] + list(am.moves[1:4])
+                elif req_real_mvs and any(mv not in am.moves for mv in req_real_mvs):
+                    # Mimic / Transform replaced one or more active moves beyond stored 4-move list.
+                    self.active[side].active_moves_override = req_real_mvs[:4]
+                elif req_real_mvs:
+                    self.active[side].active_moves_override = None
 
     def sync_live_battle(self, live_battle: dict[str, Any] | None, *, log_empty: bool = False) -> bool:
         """Reconcile live `room.battle.p1`/`p2` state from Showdown's JS engine as a safety net.
@@ -554,9 +591,13 @@ class ShowdownGen1State:
                 # Active boosts & volatiles if this mon is active
                 if sp == act_sp:
                     if self.active[side].species != sp and (side == self.foe or log_empty):
-                        self.active[side].reset_for_switch(sp)
+                        self.active[side].reset_for_switch(sp, m.status)
                         if side == self.foe:
                             used_fallback = True
+                    elif m.status == 2 and self.active[side].brn_drops == 0 and self.active[side].boosts["atk"] <= 0:
+                        self.active[side].brn_drops = 1
+                    elif m.status == 4 and self.active[side].par_drops == 0 and self.active[side].boosts["spe"] <= 0:
+                        self.active[side].par_drops = 1
                     if log_empty or at_queue_end:
                         raw_b = mp.get("boosts") or {}
                         if isinstance(raw_b, dict):
@@ -616,12 +657,7 @@ class ShowdownGen1State:
             "warning": warning,
         }
 
-    def _begin_turn(self, turn_num: int) -> None:
-        if self._seen_turn_1:
-            self._commit_turn()
-        self.turn = turn_num
-        self.decisions += 1
-        self._seen_turn_1 = True
+    def _reset_turn_accumulators(self) -> None:
         for s in ("p1", "p2"):
             sp = self.active[s].species
             m = self.sides_mons[s].get(sp) if sp else None
@@ -635,28 +671,40 @@ class ShowdownGen1State:
             self._turn_status_inflicted[s] = 0
             self._turn_fainted[s] = False
             self._turn_woke[s] = False
+            self._turn_confusion_ticked[s] = False
         self._turn_progress = False
         self._turn_ev_flag = False
-        self.last_damage_side = None
-        self.last_damage_species = ""
-        self.last_damage_pct = 0.0
-        self.last_damage_exact = 0
+        self._last_mover_damaging = False
+
+    def _begin_turn(self, turn_num: int) -> None:
+        if self._seen_turn_1:
+            self._commit_turn()
+        self.turn = turn_num
+        self.decisions += 1
+        self._seen_turn_1 = True
+        # Note: Do NOT clear `last_damage_*` on |turn| — Gen 1 Counter memory persists across turns
+        # until a damaging move deals new damage, misses, or hits a Substitute!
+        self._reset_turn_accumulators()
 
     def _commit_turn(self) -> None:
         """Finalize previous turn into `last_rec`, `v12` 3x11 ring buffer, and `turns_since_progress`."""
-        # Update elapsed volatile ticks on actives
+        # Update elapsed volatile ticks on actives (matching DurationTicks in env.zig: only tick when active acted/rolled)
         for s in ("p1", "p2"):
             act = self.active[s]
             if "confusion" in act.volatiles:
-                act.confusion_ticks += 1
+                if self._turn_confusion_ticked[s]:
+                    act.confusion_ticks += 1
             else:
                 act.confusion_ticks = 0
             if act.volatiles & {"lockedmove", "bide"}:
-                act.attack_ticks += 1
+                if self._turn_acted[s]:
+                    act.attack_ticks += 1
             elif "binding" not in act.volatiles:
                 act.attack_ticks = 0
             if act.disable_move:
-                act.disable_ticks += 1
+                # Disable ticks in Gen 1 beforeMove when the disabled mon attempts to act (not asleep/frozen/fainted/trapped)
+                if self._turn_acted[s] or self._turn_cant[s] in ("par", "confusion", "flinch"):
+                    act.disable_ticks += 1
             else:
                 act.disable_ticks = 0
 
@@ -792,10 +840,11 @@ class ShowdownGen1State:
             if self.active[side].species != sp:
                 if self._seen_turn_1:
                     self._turn_switched[side] = sp
-                self.active[side].reset_for_switch(sp)
+                self.active[side].reset_for_switch(sp, m.status)
             # Switching out clears opponent's binding volatile on Gen 1
             other = "p2" if side == "p1" else "p1"
             self.active[other].volatiles.discard("binding")
+            self.active[other].attack_ticks = 0
             return
 
         if cmd == "move":
@@ -815,12 +864,19 @@ class ShowdownGen1State:
                 or "[from] move: " in t
                 for t in tags
             )
+            self._last_mover_damaging = self.tables.is_damaging_move(mv)
+            if self._last_mover_damaging and any("[miss]" in t for t in tags):
+                self.last_damage_side = None
+                self.last_damage_species = ""
+                self.last_damage_pct = 0.0
+                self.last_damage_exact = 0
             m = self._get_or_create_mon(side, sp)
             m.revealed = True
             if mv not in ("struggle", "recharge"):
-                m.revealed_moves.add(mv)
-                if mv not in m.moves and len(m.moves) < 4:
-                    m.moves.append(mv)
+                if "transform" not in self.active[side].volatiles:
+                    m.revealed_moves.add(mv)
+                    if mv not in m.moves and len(m.moves) < 4:
+                        m.moves.append(mv)
                 if not from_locked:
                     m.move_used[mv] = m.move_used.get(mv, 0) + 1
                     if mv in m.move_pp_exact:
@@ -830,10 +886,17 @@ class ShowdownGen1State:
             self.active[side].volatiles.discard("mustrecharge")
             self._turn_acted[side] = mv
             if mv in TRAPPING_MOVES and not any("[miss]" in t or "[still]" in t for t in tags):
-                self.active[side].volatiles.add("binding")
                 if from_locked:
-                    self.active[side].attack_ticks += 1
+                    next_ticks = self.active[side].attack_ticks + 1
+                    if next_ticks >= 4:
+                        # Hit #5 is Gen 1's max partial-trapping duration: trap ends publicly (matches env.zig public_binding).
+                        self.active[side].volatiles.discard("binding")
+                        self.active[side].attack_ticks = 0
+                    else:
+                        self.active[side].volatiles.add("binding")
+                        self.active[side].attack_ticks = next_ticks
                 else:
+                    self.active[side].volatiles.add("binding")
                     self.active[side].attack_ticks = 0
             else:
                 self.active[side].volatiles.discard("binding")
@@ -846,8 +909,23 @@ class ShowdownGen1State:
             if mv == "haze":
                 for sd in ("p1", "p2"):
                     self.active[sd].boosts = {"atk": 0, "def": 0, "spe": 0, "spa": 0}
+                    self.active[sd].disable_move = ""
+                    self.active[sd].disable_ticks = 0
                     for v in ("reflect", "lightscreen", "mist", "focusenergy", "leechseed", "confusion"):
                         self.active[sd].volatiles.discard(v)
+                    sp_sd = self.active[sd].species
+                    m_sd = self.sides_mons[sd].get(sp_sd) if sp_sd else None
+                    st_sd = m_sd.status if m_sd else 0
+                    self.active[sd].brn_drops = 1 if st_sd == 2 else 0
+                    self.active[sd].par_drops = 1 if st_sd == 4 else 0
+            return
+
+        if cmd == "-miss":
+            if self._last_mover_damaging:
+                self.last_damage_side = None
+                self.last_damage_species = ""
+                self.last_damage_pct = 0.0
+                self.last_damage_exact = 0
             return
 
         if cmd in ("-damage", "-heal", "-sethp"):
@@ -900,6 +978,11 @@ class ShowdownGen1State:
                 tags = parts[4:] if len(parts) > 4 else []
                 m.rest_sleep = any("rest" in t.lower() for t in tags) or self._turn_acted[side] == "rest"
                 m.sleep_elapsed = 0
+            if self.active[side].species == sp:
+                if st_id == 2:
+                    self.active[side].brn_drops = 1
+                elif st_id == 4:
+                    self.active[side].par_drops = 1
             return
 
         if cmd == "-curestatus":
@@ -913,6 +996,9 @@ class ShowdownGen1State:
             m.status = 0
             m.rest_sleep = False
             m.sleep_elapsed = 0
+            if self.active[side].species == sp:
+                self.active[side].brn_drops = 0
+                self.active[side].par_drops = 0
             if was_slp:
                 self._turn_woke[side] = True
             return
@@ -950,15 +1036,66 @@ class ShowdownGen1State:
                 amt = -amt
             # Gen 1 Showdown emits BOTH |-boost/-unboost|...|spa|N AND |spd|N for every Special change.
             # Applying both would double-count Special drops/boosts (-2 instead of -1). Ignore "spd".
+            if stat == "spd":
+                return
+            prev_val = self.active[side].boosts.get(stat, 0) if stat in self.active[side].boosts else 0
             if stat == "spa":
                 self.active[side].boosts["spa"] = max(-6, min(6, self.active[side].boosts["spa"] + amt))
-            elif stat in self.active[side].boosts and stat != "spd":
+            elif stat in self.active[side].boosts:
                 self.active[side].boosts[stat] = max(-6, min(6, self.active[side].boosts[stat] + amt))
+            # Gen 1 Burn/Paralysis stat-modification reapplication glitch (exact match to mechanics.zig:2574,2688)
+            sp_s = self.active[side].species
+            m_s = self.sides_mons[side].get(sp_s) if sp_s else None
+            st_s = m_s.status if m_s else 0
+            other = "p2" if side == "p1" else "p1"
+            sp_o = self.active[other].species
+            m_o = self.sides_mons[other].get(sp_o) if sp_o else None
+            st_o = m_o.status if m_o else 0
+            if cmd == "-boost" and amt > 0:
+                if stat == "atk":
+                    self.active[side].brn_drops = 0
+                elif stat == "spe":
+                    self.active[side].par_drops = 0
+                # Non-Rage boosts re-apply statusModify on the opponent (mechanics.zig:2513,2574)
+                if self._turn_acted[side] != "rage" and (stat not in self.active[side].boosts or self.active[side].boosts[stat] != prev_val):
+                    if st_o == 2:
+                        self.active[other].brn_drops = min(8, self.active[other].brn_drops + 1)
+                    elif st_o == 4:
+                        self.active[other].par_drops = min(4, self.active[other].par_drops + 1)
+            elif cmd == "-unboost" and amt < 0:
+                if stat == "atk" and st_s == 2:
+                    self.active[side].brn_drops = 1
+                elif stat == "spe" and st_s == 4:
+                    self.active[side].par_drops = 1
+                elif stat not in self.active[side].boosts or self.active[side].boosts[stat] != prev_val:
+                    if st_s == 2:
+                        self.active[side].brn_drops = min(8, self.active[side].brn_drops + 1)
+                    elif st_s == 4:
+                        self.active[side].par_drops = min(4, self.active[side].par_drops + 1)
             return
 
         if cmd == "-clearallboost":
             for sd in ("p1", "p2"):
                 self.active[sd].boosts = {"atk": 0, "def": 0, "spe": 0, "spa": 0}
+                sp_sd = self.active[sd].species
+                m_sd = self.sides_mons[sd].get(sp_sd) if sp_sd else None
+                st_sd = m_sd.status if m_sd else 0
+                self.active[sd].brn_drops = 1 if st_sd == 2 else 0
+                self.active[sd].par_drops = 1 if st_sd == 4 else 0
+            return
+
+        if cmd == "-transform":
+            if len(parts) < 4:
+                return
+            side, sp = self._resolve(parts[2])
+            tside, tsp = self._resolve(parts[3])
+            if side is None or tside is None or not sp or not tsp:
+                return
+            self.active[side].volatiles.add("transform")
+            self.active[side].boosts = dict(self.active[tside].boosts)
+            tm = self.sides_mons[tside].get(tsp)
+            if sp in self.sides_mons[side]:
+                self.sides_mons[side][sp].types_override = self._types_of(tm) if tm else self.tables.species_types.get(tsp)
             return
 
         if cmd == "-start":
@@ -993,9 +1130,18 @@ class ShowdownGen1State:
                 self.active[side].disable_ticks = 0
             else:
                 self.active[side].volatiles.discard(eff)
-                if eff in ("wrap", "bind", "firespin", "clamp", "partiallytrapped"):
-                    other = "p2" if side == "p1" else "p1"
+                other = "p2" if side == "p1" else "p1"
+                if eff == "substitute":
+                    # Gen 1 breaking a Substitute skips Hyper Beam recharge AND zeroes Counter last_damage
+                    self.active[other].volatiles.discard("mustrecharge")
+                    if self._last_mover_damaging:
+                        self.last_damage_side = None
+                        self.last_damage_species = ""
+                        self.last_damage_pct = 0.0
+                        self.last_damage_exact = 0
+                elif eff in ("wrap", "bind", "firespin", "clamp", "partiallytrapped"):
                     self.active[other].volatiles.discard("binding")
+                    self.active[other].attack_ticks = 0
             return
 
         if cmd == "cant":
@@ -1013,6 +1159,9 @@ class ShowdownGen1State:
                 self._turn_cant[side] = "slp"
                 if sp in self.sides_mons[side] and not self.sides_mons[side][sp].rest_sleep:
                     self.sides_mons[side][sp].sleep_elapsed += 1
+            elif reason == "confusion":
+                self._turn_cant[side] = "confusion"
+                self._turn_confusion_ticked[side] = True
             elif reason in CANT_TO_IDX:
                 self._turn_cant[side] = reason
             return
@@ -1027,6 +1176,14 @@ class ShowdownGen1State:
             if eff in TRAPPING_MOVES:
                 other = "p2" if side == "p1" else "p1"
                 self.active[other].volatiles.add("binding")
+            elif eff == "confusion":
+                self._turn_confusion_ticked[side] = True
+            elif eff == "substitute" and self._last_mover_damaging:
+                # Hit absorbed by Substitute: zeroes Gen 1 Counter last_damage
+                self.last_damage_side = None
+                self.last_damage_species = ""
+                self.last_damage_pct = 0.0
+                self.last_damage_exact = 0
             return
 
     def _types_of(self, m: _MonTrack) -> tuple[str, ...]:
@@ -1041,15 +1198,18 @@ class ShowdownGen1State:
 
     def _active_battle_stats(self, side: str, m: _MonTrack) -> tuple[float, float, float, float, float]:
         hp, atk, dfn, spe, spc = self._stats_of(m)
-        b = self.active[side].boosts
+        act = self.active[side]
+        b = act.boosts
         atk = _boosted_stat(atk, b["atk"])
         dfn = _boosted_stat(dfn, b["def"])
         spe = _boosted_stat(spe, b["spe"])
         spc = _boosted_stat(spc, b["spa"])
-        if m.status == 2:  # brn
-            atk = max(1.0, math.floor(atk / 2.0))
-        if m.status == 4:  # par
-            spe = max(1.0, math.floor(spe / 4.0))
+        if m.status == 2:  # brn (with Gen 1 reapplication / Swords Dance clear)
+            for _ in range(act.brn_drops):
+                atk = max(1.0, math.floor(atk / 2.0))
+        if m.status == 4:  # par (with Gen 1 reapplication / Agility clear)
+            for _ in range(act.par_drops):
+                spe = max(1.0, math.floor(spe / 4.0))
         return hp, atk, dfn, spe, spc
 
     def _board_damage_fraction(
@@ -1242,7 +1402,8 @@ class ShowdownGen1State:
         opp_rev.sort(key=lambda m: m.species)
         opp_rev = opp_rev[:6]
 
-        own_act_mvs = sorted(ordered[0].moves[:4], key=move_sort_key) if ordered else []
+        act_mvs_src = self.active[self.viewer].active_moves_override if (ordered and self.active[self.viewer].active_moves_override) else (ordered[0].moves if ordered else [])
+        own_act_mvs = sorted(act_mvs_src[:4], key=move_sort_key) if ordered else []
         reserves = [m.species for m in ordered[1:] if m.alive][:5]
         return ordered, opp_rev, own_act_mvs, reserves
 
@@ -1264,7 +1425,8 @@ class ShowdownGen1State:
         # ---- 1. IDs [78] & own [6x10] & opp [6x7] ----
         own_moves_sorted: list[list[str]] = []
         for slot, m in enumerate(ordered):
-            mvs = sorted(m.moves[:4], key=move_sort_key)
+            src_mvs = self.active[self.viewer].active_moves_override if (slot == 0 and self.active[self.viewer].active_moves_override) else m.moves
+            mvs = sorted(src_mvs[:4], key=move_sort_key)
             own_moves_sorted.append(mvs)
             ids[slot] = self.tables.species_ids.get(m.species, 0)
             ids[6 + slot] = m.status if m.alive else 7
@@ -1714,19 +1876,53 @@ class OakShowdownAdapter:
                 self._seed_static_party(state, request)
 
         cached_checkpoint = False
+        pending_own_faint = False
         for idx in range(start_i, len(log_lines)):
             line = log_lines[idx]
+            # If viewer fainted mid-turn and is now replacing, commit the faint turn & step hist_gru on
+            # non-forced replacement decisions BEFORE applying the replacement |switch| (matches evaluate.py:233).
+            if pending_own_faint and line.startswith(f"|switch|{viewer}"):
+                pending_own_faint = False
+                if state._seen_turn_1:
+                    state._commit_turn()
+                    state._reset_turn_accumulators()
+                    if self.has_hist:
+                        ids_fs, fl_fs, _, res_fs = state.encode(force_switch=True)
+                        if len(res_fs) >= 2:
+                            leg_fs = np.zeros(SLOTS, dtype=np.uint8)
+                            for k in range(min(5, len(res_fs))):
+                                leg_fs[4 + k] = 1
+                            _, _, _, h = self._run_model(ids_fs, fl_fs, leg_fs, h)
             state.feed_line(line)
+            if line.startswith(f"|faint|{viewer}"):
+                pending_own_faint = True
+            elif line.startswith("|turn|"):
+                pending_own_faint = False
             if self.has_hist and idx in prior_turn_set:
                 ids_t, fl_t, act_mvs, res = state.encode(force_switch=False)
                 leg_t = np.zeros(SLOTS, dtype=np.uint8)
-                for k in range(min(4, len(act_mvs))):
-                    leg_t[k] = 1
-                for k in range(min(5, len(res))):
-                    leg_t[4 + k] = 1
-                if int(leg_t.sum()) == 0:
-                    leg_t[0] = 1
-                _, _, _, h = self._run_model(ids_t, fl_t, leg_t, h)
+                av = state.active[viewer]
+                am = state.sides_mons[viewer].get(av.species)
+                locked_no_sw = bool(av.volatiles & {"mustrecharge", "lockedmove", "bide"})
+                trapped_sw = locked_no_sw or ("binding" in av.volatiles)
+                if not locked_no_sw:
+                    for k, mv in enumerate(act_mvs[:4]):
+                        if mv == av.disable_move:
+                            continue
+                        if am is not None:
+                            if mv in am.move_pp_exact:
+                                pp_rem = am.move_pp_exact[mv][0]
+                            else:
+                                pp_rem = max(0, state.tables.max_pp(mv) - am.move_used.get(mv, 0))
+                            if pp_rem <= 0:
+                                continue
+                        leg_t[k] = 1
+                    if not trapped_sw:
+                        for k in range(min(5, len(res))):
+                            leg_t[4 + k] = 1
+                # Align hist_gru with evaluate.py:233 / CompleteGameBuffer: skip updating h on forced (<=1 option) turns
+                if int(leg_t.sum()) >= 2:
+                    _, _, _, h = self._run_model(ids_t, fl_t, leg_t, h)
             if idx == last_prior_turn:
                 self._cache[battle_id] = {
                     "viewer": viewer,

@@ -330,6 +330,9 @@ pub const Snap = struct {
     n_revealed: u8 = 0,
     opp_last_move: Move = .None,
     opp_pv: PvList = .{},
+    opp_brn_drops: u8 = 0,
+    opp_par_drops: u8 = 0,
+    has_opp_status_drops: bool = false,
     legal: [pkmn.CHOICES_SIZE]Option = @splat(.{}),
     choices: [pkmn.CHOICES_SIZE]pkmn.Choice = undefined,
     n_legal: u8 = 0,
@@ -351,7 +354,7 @@ fn lastMove(m: Move) Move {
 }
 
 fn maxPp(m: Move) i64 {
-    return @divTrunc(@as(i64, Move.pp(m)), 5) * 8;
+    return @min(@divTrunc(@as(i64, Move.pp(m)), 5) * 8, 61);
 }
 
 /// The duel's snapshot for `side` (snapshot.serializeDuelSnapshot: knowledge.observerSnapshot of the side's view, its legal
@@ -368,14 +371,24 @@ pub fn snapInto(out: *Snap, tables: *const Tables, battle: *const Battle, result
     out.* = .{};
     const s = out;
     // legal options from the unswapped battle (snapshot.legalNames / duelName)
+    var has_struggle = false;
     {
+        const req = if (side == 0) result.p1 else result.p2;
         const n = if (side == 0) battle.choices(.P1, result.p1, &s.choices) else battle.choices(.P2, result.p2, &s.choices);
         s.n_legal = @intCast(n);
         const me = &battle.sides[side];
+        const me_act_slot = me.order[0] - 1;
+        const me_act_mon = &me.pokemon[me_act_slot];
+        const mv_vol = me.active.volatiles;
+        const is_forced_vol = mv_vol.Recharging or mv_vol.Rage or mv_vol.Thrashing or mv_vol.Charging or mv_vol.Binding;
         for (0..n) |i| {
             const c = s.choices[i];
             if (c.type == .Move and c.data > 0) {
-                s.legal[i] = .{ .kind = .move, .move = me.pokemon[me.order[0] - 1].moves[c.data - 1].id };
+                const amv = me.active.moves[c.data - 1].id;
+                s.legal[i] = .{ .kind = .move, .move = if (amv != .None) amv else me_act_mon.moves[c.data - 1].id };
+            } else if (c.type == .Move and c.data == 0 and req == .Move and me_act_mon.hp > 0 and !is_forced_vol) {
+                s.legal[i] = .{ .kind = .move, .move = .Struggle };
+                has_struggle = true;
             } else if (c.type == .Switch) {
                 s.legal[i] = .{ .kind = .switch_, .species = me.pokemon[me.order[0 + c.data - 1] - 1].species };
             } else s.legal[i] = .{ .kind = .nomove };
@@ -401,11 +414,19 @@ pub fn snapInto(out: *Snap, tables: *const Tables, battle: *const Battle, result
     for (order) |slot| {
         const mon = &own.pokemon[slot];
         if (mon.species == .None) continue;
-        var m = OwnMon{ .species = mon.species, .hp = mon.hp, .maxhp = mon.stats.hp, .status = snapStatus(mon.status, mon.hp), .types = typeSet(tables, mon.types), .stats = .{ mon.stats.atk, mon.stats.def, mon.stats.spe, mon.stats.spc } };
-        for (mon.moves) |mv| {
+        const is_own_act = slot == own_active and mon.hp > 0;
+        const mon_types = if (is_own_act and own.active.species != .None) own.active.types else mon.types;
+        var m = OwnMon{ .species = mon.species, .hp = mon.hp, .maxhp = mon.stats.hp, .status = snapStatus(mon.status, mon.hp), .types = typeSet(tables, mon_types), .stats = .{ mon.stats.atk, mon.stats.def, mon.stats.spe, mon.stats.spc } };
+        const use_act_mvs = is_own_act and own.active.moves[0].id != .None;
+        const mv_src = if (use_act_mvs) own.active.moves else mon.moves;
+        for (mv_src) |mv| {
             if (mv.id == .None) continue;
             m.moves[m.nmoves] = .{ .id = mv.id, .pp = mv.pp, .max_pp = maxPp(mv.id) };
             m.nmoves += 1;
+        }
+        if (slot == own_active and has_struggle) {
+            if (m.nmoves == 0) m.nmoves = 1;
+            m.moves[0] = .{ .id = .Struggle, .pp = 1, .max_pp = 1 };
         }
         s.party[s.n_party] = m;
         s.n_party += 1;
@@ -418,7 +439,8 @@ pub fn snapInto(out: *Snap, tables: *const Tables, battle: *const Battle, result
     s.opp_species = foe_mon.species;
     s.opp_hp = publicHpPct(foe_mon.hp, foe_mon.stats.hp);
     s.opp_status = snapStatus(foe_mon.status, foe_mon.hp);
-    s.opp_types = typeSet(tables, foe_mon.types);
+    const foe_types = if (foe_mon.hp > 0 and foe.active.species != .None) foe.active.types else foe_mon.types;
+    s.opp_types = typeSet(tables, foe_types);
     s.opp_boosts = .{ .atk = foe.active.boosts.atk, .def = foe.active.boosts.def, .spc = foe.active.boosts.spc, .spe = foe.active.boosts.spe };
     for (0..7) |step| {
         // the seen reserves in slot order, then the active (knowledge.observerSnapshot)
@@ -450,10 +472,13 @@ pub fn actOf(before: *const Battle, after: *const Battle, side: usize, c: pkmn.C
     if (!forced and c.data >= 1 and c.data <= 4) {
         const mv = b.active.moves[c.data - 1];
         if (mv.id == .None) return .{};
-        if (a.pokemon[slot].moves[c.data - 1].pp < mv.pp) return .{ .executed = mv.id };
+        const same_act = a.order[0] == b.order[0];
+        const new_pp = if (same_act) a.active.moves[c.data - 1].pp else a.pokemon[slot].moves[c.data - 1].pp;
+        if (new_pp < mv.pp) return .{ .executed = mv.id };
         if (b.active.volatiles.Binding and a.last_used_move == mv.id) return .{ .executed = mv.id };
         return .{};
     }
+    if (c.data == 0 and a.last_used_move == .Struggle) return .{ .executed = .Struggle };
     const locked = b.last_selected_move;
     if (locked != .None and locked != .SKIP_TURN and a.last_used_move == locked) return .{ .executed = locked };
     return .{};
@@ -462,7 +487,10 @@ pub fn actOf(before: *const Battle, after: *const Battle, side: usize, c: pkmn.C
 /// The option `side` chose (snapshot.duelName), as the server records it in "sent".
 pub fn optionOf(battle: *const Battle, side: usize, c: pkmn.Choice) Option {
     const me = battle.sides[side];
-    if (c.type == .Move and c.data > 0) return .{ .kind = .move, .move = me.pokemon[me.order[0] - 1].moves[c.data - 1].id };
+    if (c.type == .Move and c.data > 0) {
+        const amv = me.active.moves[c.data - 1].id;
+        return .{ .kind = .move, .move = if (amv != .None) amv else me.pokemon[me.order[0] - 1].moves[c.data - 1].id };
+    }
     if (c.type == .Switch) return .{ .kind = .switch_, .species = me.pokemon[me.order[c.data - 1] - 1].species };
     return .{ .kind = .nomove };
 }
@@ -1209,7 +1237,15 @@ fn damageMatrix(tables: *const Tables, snap: *const Snap, ordered: []const UMon,
         if (!d.alive()) continue;
         const g = statsOf(tables, d.species) orelse continue;
         const is_active = d.species == opp_active;
-        const opp = estimatedFighter(d, .{ g.hp, g.atk, g.def, g.spe, g.spa }, is_active, is_active and ex.effects[1].has(.reflect), is_active and ex.effects[1].has(.lightscreen));
+        var opp = estimatedFighter(d, .{ g.hp, g.atk, g.def, g.spe, g.spa }, is_active, is_active and ex.effects[1].has(.reflect), is_active and ex.effects[1].has(.lightscreen));
+        if (is_active and snap.has_opp_status_drops) {
+            opp.atk = boostedStat(g.atk, d.atk);
+            var bd: u8 = 0;
+            while (bd < snap.opp_brn_drops) : (bd += 1) opp.atk = @max(1.0, @floor(opp.atk / 2.0));
+            opp.spe = boostedStat(g.spe, d.spe);
+            var pd: u8 = 0;
+            while (pd < snap.opp_par_drops) : (pd += 1) opp.spe = @max(1.0, @floor(opp.spe / 4.0));
+        }
         for (ordered, 0..) |*a, i| {
             if (!a.alive() or a.species == .None) continue;
             if (statsOf(tables, a.species) == null and a.true_stats == null) continue;

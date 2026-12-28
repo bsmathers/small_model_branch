@@ -280,7 +280,7 @@ fn recordPublicHistory(before: *const Battle, after: *const Battle, c0: pkmn.Cho
     if (game.hist_len < V12_HIST) game.hist_len += 1;
 }
 
-fn extraFeatures(env: *const Env, tables: *const rnative.Tables, battle: *const Battle, k: *const know.Knowledge, el: *const Elapsed, opp_pub_binding: u8, turn_offset: u16, p: usize, x: *const rmodel.Input) [EXTRA_W]f32 {
+fn extraFeatures(env: *const Env, tables: *const rnative.Tables, battle: *const Battle, k: *const know.Knowledge, el: *const Elapsed, opp_pub_binding: u8, opp_par_drops: u8, turn_offset: u16, p: usize, x: *const rmodel.Input) [EXTRA_W]f32 {
     var out: [EXTRA_W]f32 = @splat(0);
     const q = 1 - p;
     const own_side = &battle.sides[p];
@@ -355,7 +355,8 @@ fn extraFeatures(env: *const Env, tables: *const rnative.Tables, battle: *const 
             else
                 pkmn.gen1.helpers.Pokemon.init(.{ .species = opp_sp, .moves = &.{.Splash}, .level = opp_act.level }).stats.spe;
             var spe = boostedStat(base_spe, opp_side.active.boosts.spe);
-            if (pkmn.gen1.Status.is(opp_act.status, .PAR)) spe = @max(1, spe / 4);
+            var pd: u8 = 0;
+            while (pd < opp_par_drops) : (pd += 1) spe = @max(1, spe / 4);
             opp_spe = spe;
             out[55] = @as(f32, @floatFromInt(spe)) / 500.0;
         }
@@ -586,6 +587,8 @@ const Game = struct {
     elapsed: Elapsed = .{},
     public_damage: [2]u16 = .{ 0, 0 },
     public_binding: [2]u8 = .{ 0, 0 },
+    public_brn_drops: [2]u8 = .{ 0, 0 },
+    public_par_drops: [2]u8 = .{ 0, 0 },
     start_turn: u16 = 0,
     turn_offset: u16 = 0,
     turns_since_progress: u16 = 0,
@@ -608,6 +611,8 @@ const EndgameSnap = struct {
     elapsed: Elapsed = .{},
     public_damage: [2]u16 = .{ 0, 0 },
     public_binding: [2]u8 = .{ 0, 0 },
+    public_brn_drops: [2]u8 = .{ 0, 0 },
+    public_par_drops: [2]u8 = .{ 0, 0 },
     turns_since_progress: u16 = 0,
     hist: [2][V12_HIST][V12_HIST_DIM]f32 = std.mem.zeroes([2][V12_HIST][V12_HIST_DIM]f32),
     hist_len: u8 = 0,
@@ -661,6 +666,85 @@ fn publicTrapProb(uses: u8) f32 {
         4 => 0.5,
         else => 0.0,
     };
+}
+
+/// Public Gen 1 Burn/Paralysis stat-reapplication drop counts (0..8 for /2 burn Atk, 0..4 for /4 para Spe).
+/// Uses ONLY public fields (order[0], hp==0, status, boosts, executed move) so zero hidden info can leak.
+fn updatePublicStatusDrops(
+    before: *const Battle,
+    after: *const Battle,
+    c0: pkmn.Choice,
+    c1: pkmn.Choice,
+    brn: *[2]u8,
+    par: *[2]u8,
+) void {
+    const cs = [2]pkmn.Choice{ c0, c1 };
+    const acts = [2]pkmn.gen1.Move{
+        rnative.actOf(before, after, 0, cs[0]).executed,
+        rnative.actOf(before, after, 1, cs[1]).executed,
+    };
+    const haze = acts[0] == .Haze or acts[1] == .Haze;
+    var foe_boosted: [2]bool = .{ false, false };
+    for (0..2) |q| {
+        const qb = &before.sides[q];
+        const qa = &after.sides[q];
+        if (qb.order[0] == 0 or qa.order[0] == 0 or acts[q] == .Rage) continue;
+        const q_same = qb.order[0] == qa.order[0];
+        const ba = qa.active.boosts;
+        const bb = if (q_same) qb.active.boosts else pkmn.gen1.Boosts{};
+        foe_boosted[q] = (ba.atk > bb.atk) or (ba.def > bb.def) or (ba.spe > bb.spe) or (ba.spc > bb.spc) or (ba.evasion > bb.evasion);
+    }
+    for (0..2) |s| {
+        const q = 1 - s;
+        const sb = &before.sides[s];
+        const sa = &after.sides[s];
+        if (sa.order[0] == 0) {
+            brn[s] = 0;
+            par[s] = 0;
+            continue;
+        }
+        const ma = &sa.pokemon[sa.order[0] - 1];
+        if (ma.hp == 0) {
+            brn[s] = 0;
+            par[s] = 0;
+            continue;
+        }
+        const has_brn = pkmn.gen1.Status.is(ma.status, .BRN);
+        const has_par = pkmn.gen1.Status.is(ma.status, .PAR);
+        const same = sb.order[0] == sa.order[0] and sb.order[0] != 0;
+        var bd: u8 = 0;
+        var pd: u8 = 0;
+        if (!same or haze) {
+            bd = if (has_brn) 1 else 0;
+            pd = if (has_par) 1 else 0;
+        } else {
+            const mb = &sb.pokemon[sb.order[0] - 1];
+            const had_brn = pkmn.gen1.Status.is(mb.status, .BRN);
+            const had_par = pkmn.gen1.Status.is(mb.status, .PAR);
+            bd = if (!has_brn) 0 else if (!had_brn or brn[s] == 0) 1 else brn[s];
+            pd = if (!has_par) 0 else if (!had_par or par[s] == 0) 1 else par[s];
+        }
+        const ba = sa.active.boosts;
+        const bb = if (same and !haze) sb.active.boosts else pkmn.gen1.Boosts{};
+        // Own Atk/Spe boost recomputes that stat from unmodified base (wiping burn/para drop on that stat).
+        if (ba.atk > bb.atk) bd = 0;
+        if (ba.spe > bb.spe) pd = 0;
+        // Own Atk/Spe unboost recomputes that stat from unmodified base then applies statusModify once.
+        if (ba.atk < bb.atk and has_brn) bd = 1;
+        if (ba.spe < bb.spe and has_par) pd = 1;
+        // Any OTHER unboost on `s` (Def/Spc/Acc) or ANY non-Rage boost by foe `q` re-applies statusModify on `s`.
+        const other_unboost = (ba.def < bb.def) or (ba.spc < bb.spc) or (ba.accuracy < bb.accuracy);
+        if (other_unboost) {
+            if (has_brn) bd = @min(8, bd + 1);
+            if (has_par) pd = @min(4, pd + 1);
+        }
+        if (foe_boosted[q]) {
+            if (has_brn) bd = @min(8, bd + 1);
+            if (has_par) pd = @min(4, pd + 1);
+        }
+        brn[s] = if (has_brn) bd else 0;
+        par[s] = if (has_par) pd else 0;
+    }
 }
 
 fn setPvBinding(pv: *rnative.PvList, on: bool) void {
@@ -1052,6 +1136,8 @@ pub export fn pkrl_snap_save(env: *Env, n: u32, snap_ids: [*]const u32, game_ids
             .elapsed = game.elapsed,
             .public_damage = game.public_damage,
             .public_binding = game.public_binding,
+            .public_brn_drops = game.public_brn_drops,
+            .public_par_drops = game.public_par_drops,
             .turns_since_progress = game.turns_since_progress,
             .hist = game.hist,
             .hist_len = game.hist_len,
@@ -1081,6 +1167,8 @@ pub export fn pkrl_snap_restore(env: *Env, n: u32, game_ids: [*]const u32, snap_
         game.elapsed = snap.elapsed;
         game.public_damage = snap.public_damage;
         game.public_binding = snap.public_binding;
+        game.public_brn_drops = snap.public_brn_drops;
+        game.public_par_drops = snap.public_par_drops;
         game.start_turn = game.battle.turn;
         game.turn_offset = 0;
         game.turns_since_progress = snap.turns_since_progress;
@@ -1517,6 +1605,7 @@ fn stepGame(job: *Job, g: usize) !void {
     game.result = result;
     for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.public_binding = updatePublicBinding(&before, &game.battle, c[0], c[1], game.public_binding);
+    updatePublicStatusDrops(&before, &game.battle, c[0], c[1], &game.public_brn_drops, &game.public_par_drops);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
     recordPublicHistory(&before, &game.battle, c[0], c[1], game);
     if (result.type != .None) {
@@ -1545,6 +1634,8 @@ fn stepGame(job: *Job, g: usize) !void {
                 .elapsed = game.elapsed,
                 .public_damage = game.public_damage,
                 .public_binding = game.public_binding,
+                .public_brn_drops = game.public_brn_drops,
+                .public_par_drops = game.public_par_drops,
                 .turns_since_progress = game.turns_since_progress,
                 .hist = game.hist,
                 .hist_len = game.hist_len,
@@ -1639,6 +1730,8 @@ fn startGame(job: *Job, game: *Game, g: usize) !void {
             game.elapsed = snap.elapsed;
             game.public_damage = snap.public_damage;
             game.public_binding = snap.public_binding;
+            game.public_brn_drops = snap.public_brn_drops;
+            game.public_par_drops = snap.public_par_drops;
             game.start_turn = game.battle.turn;
             game.turn_offset = if (!env.paired and env.turn_offset_frac > 0 and r.float(f32) < env.turn_offset_frac) 500 + r.uintLessThan(u16, 350) else 0;
             game.turns_since_progress = snap.turns_since_progress;
@@ -1696,6 +1789,8 @@ fn startGame(job: *Job, game: *Game, g: usize) !void {
         game.elapsed = .{};
         game.public_damage = .{ 0, 0 };
         game.public_binding = .{ 0, 0 };
+        game.public_brn_drops = .{ 0, 0 };
+        game.public_par_drops = .{ 0, 0 };
         game.start_turn = 0;
     } else {
         var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
@@ -1705,6 +1800,8 @@ fn startGame(job: *Job, game: *Game, g: usize) !void {
         game.elapsed = .{};
         game.public_damage = .{ 0, 0 };
         game.public_binding = .{ 0, 0 };
+        game.public_brn_drops = .{ 0, 0 };
+        game.public_par_drops = .{ 0, 0 };
         game.start_turn = 0;
         readLog(job, game, writer.buffer[0..writer.pos]);
     }
@@ -1757,6 +1854,9 @@ fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [
     rnative.snapInto(&node.snap, env.tables, &game.battle, game.result, game.knowledge, p, last);
     node.snap.last_damage = game.public_damage[p];
     setPvBinding(&node.snap.opp_pv, game.public_binding[1 - p] > 0);
+    node.snap.opp_brn_drops = game.public_brn_drops[1 - p];
+    node.snap.opp_par_drops = game.public_par_drops[1 - p];
+    node.snap.has_opp_status_drops = true;
     const parent: ?*const rnative.Node = if (pl.current == NONE) null else &pl.nodes[pl.current];
     pl.parent = pl.current;
     pl.sent = sent[p];
@@ -1795,7 +1895,7 @@ fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [
     bufs.forced[r] = @intFromBool(pl.forced);
     bufs.first[r] = @intFromBool(pl.first);
     pl.first = false;
-    const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, game.public_binding[1 - p], game.turn_offset, p, &input);
+    const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, game.public_binding[1 - p], game.public_par_drops[1 - p], game.turn_offset, p, &input);
     const v12 = v12Features(env.tables, &game.battle, &game.knowledge, game.turns_since_progress, &game.hist[p], game.hist_len, p, &input);
     if (skip_dmg and env.tree_compact_f16) {
         const f16_ptr: [*]f16 = @ptrCast(@alignCast(bufs.floats));
@@ -2457,6 +2557,9 @@ fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool, skip_dmg
     rnative.snapInto(&node.snap, env.tables, &game.battle, game.result, game.knowledge, q, pl.last);
     node.snap.last_damage = game.public_damage[q];
     setPvBinding(&node.snap.opp_pv, game.public_binding[1 - q] > 0);
+    node.snap.opp_brn_drops = game.public_brn_drops[1 - q];
+    node.snap.opp_par_drops = game.public_par_drops[1 - q];
+    node.snap.has_opp_status_drops = true;
     const parent: ?*const rnative.Node = if (pl.parent == NONE) null else &pl.nodes[pl.parent];
     var slots: [pkmn.CHOICES_SIZE]f32 = undefined;
     var input: rmodel.Input = .{};
@@ -2491,7 +2594,7 @@ fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool, skip_dmg
         bufs.forced[i] = @intFromBool(pl.forced);
         bufs.first[i] = 0;
         bufs.n_events[i] = 0;
-        const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, game.public_binding[1 - q], game.turn_offset, q, &input);
+        const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, game.public_binding[1 - q], game.public_par_drops[1 - q], game.turn_offset, q, &input);
         const v12 = v12Features(env.tables, &game.battle, &game.knowledge, game.turns_since_progress, &game.hist[q], game.hist_len, q, &input);
         if (skip_dmg and env.tree_compact_f16) {
             const f16_ptr: [*]f16 = @ptrCast(@alignCast(bufs.floats));
@@ -2645,6 +2748,7 @@ fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8
     game.result = result;
     for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.public_binding = updatePublicBinding(&before, &game.battle, c[0], c[1], game.public_binding);
+    updatePublicStatusDrops(&before, &game.battle, c[0], c[1], &game.public_brn_drops, &game.public_par_drops);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
     recordPublicHistory(&before, &game.battle, c[0], c[1], &game);
     readLog(job, &game, writer.buffer[0..writer.pos]);
@@ -2880,6 +2984,7 @@ fn treeStep(tj: *TreeJob, i: usize) !void {
     game.result = result;
     for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.public_binding = updatePublicBinding(&before, &game.battle, c[0], c[1], game.public_binding);
+    updatePublicStatusDrops(&before, &game.battle, c[0], c[1], &game.public_brn_drops, &game.public_par_drops);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
     recordPublicHistory(&before, &game.battle, c[0], c[1], game);
     if (result.type != .None or game.battle.turn > env.max_turns) {
@@ -3021,6 +3126,12 @@ pub fn hiddenInfoCheck(env: *Env, g: usize, p: usize, r: std.Random, control: bo
     rnative.snapInto(&b.snap, env.tables, &pub_altered, game.result, k, p, pl.last);
     setPvBinding(&a.snap.opp_pv, game.public_binding[q] > 0);
     setPvBinding(&b.snap.opp_pv, game.public_binding[q] > 0);
+    a.snap.opp_brn_drops = game.public_brn_drops[q];
+    a.snap.opp_par_drops = game.public_par_drops[q];
+    a.snap.has_opp_status_drops = true;
+    b.snap.opp_brn_drops = game.public_brn_drops[q];
+    b.snap.opp_par_drops = game.public_par_drops[q];
+    b.snap.has_opp_status_drops = true;
     var ma: [DAMAGE_W]f32 = @splat(0);
     var mb: [DAMAGE_W]f32 = @splat(0);
     const da = try rnative.observeDamage(env.tables, parent, pl.sent, &a.snap, &a, &sa, &xa, &ma);
@@ -3030,8 +3141,8 @@ pub fn hiddenInfoCheck(env: *Env, g: usize, p: usize, r: std.Random, control: bo
     if (da != db or a.snap.n_legal != b.snap.n_legal) return false;
     if (!std.mem.eql(u8, std.mem.asBytes(&xa), std.mem.asBytes(&xb))) return false;
     if (!std.mem.eql(u8, std.mem.asBytes(&ma), std.mem.asBytes(&mb))) return false;
-    const ea = extraFeatures(env, env.tables, &game.battle, &k, &game.elapsed, game.public_binding[q], game.turn_offset, p, &xa);
-    const eb = extraFeatures(env, env.tables, &altered, &k, &game.elapsed, game.public_binding[q], game.turn_offset, p, &xb);
+    const ea = extraFeatures(env, env.tables, &game.battle, &k, &game.elapsed, game.public_binding[q], game.public_par_drops[q], game.turn_offset, p, &xa);
+    const eb = extraFeatures(env, env.tables, &altered, &k, &game.elapsed, game.public_binding[q], game.public_par_drops[q], game.turn_offset, p, &xb);
     if (!std.mem.eql(u8, std.mem.asBytes(&ea), std.mem.asBytes(&eb))) return false;
     const va = v12Features(env.tables, &game.battle, &k, game.turns_since_progress, &game.hist[p], game.hist_len, p, &xa);
     const vb = v12Features(env.tables, &altered, &k, game.turns_since_progress, &game.hist[p], game.hist_len, p, &xb);

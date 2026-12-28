@@ -2976,6 +2976,14 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         ck = torch.load(latest_path, map_location="cpu", weights_only=False)
         model.load_state_dict(ck["model"])
         ema.load_state_dict(ck.get("ema", ck["model"]))
+        # Seamless zero-shock migration when enabling status_fnt_fix on a pre-fix checkpoint:
+        # copy old status_emb[7] (shared SLP_2/fnt) into dedicated status_emb[15] (fnt).
+        old_fnt_fix = bool((ck.get("cfg") or {}).get("status_fnt_fix", False))
+        if getattr(cfg, "status_fnt_fix", False) and not old_fnt_fix and hasattr(model, "status_emb"):
+            with torch.no_grad():
+                model.status_emb.weight[15].copy_(model.status_emb.weight[7])
+                ema.status_emb.weight[15].copy_(ema.status_emb.weight[7])
+            log(out_dir, "status_fnt_fix migration: copied status_emb[7] -> status_emb[15] (zero-shock resume)")
         opt_loaded = False
         if "opt" in ck and not args.fresh_opt:
             try:
@@ -3007,6 +3015,10 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             shrink_alpha=args.shrink_alpha,
             perturb_beta=args.perturb_beta,
         )
+        old_fnt_fix = bool((ck.get("cfg") or {}).get("status_fnt_fix", False))
+        if getattr(cfg, "status_fnt_fix", False) and not old_fnt_fix and hasattr(model, "status_emb"):
+            with torch.no_grad():
+                model.status_emb.weight[15].copy_(model.status_emb.weight[7])
         if args.jepa_delta and getattr(model, "jepa_head", None) is not None and hasattr(model.jepa_head, "transition"):
             with torch.no_grad():
                 if model.jepa_head.transition.w_out.weight.abs().sum().item() == 0.0:
@@ -3942,7 +3954,7 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
     "arch": {
         "arch", "d", "layers", "heads", "ff", "emb",
         "d_lat", "lat_layers", "lat_heads", "lat_ff",
-        "qk_norm", "manual_attn", "pair_bias", "extra_obs_v2", "hist_gru_d",
+        "qk_norm", "manual_attn", "pair_bias", "extra_obs_v2", "status_fnt_fix", "hist_gru_d",
         "q_head", "pp_aux", "belief_head", "aux_trunk_scale",
         "jepa_head", "jepa_proj_dim", "jepa_val_refine", "jepa_stochastic", "jepa_codes",
     },
@@ -4024,7 +4036,7 @@ def load_v13_config(path: str | Path, mode: str) -> tuple[dict, dict]:
         if k in tm:
             d[k] = tm[k]
 
-    for k in ("arch", "d", "layers", "heads", "ff", "emb", "d_lat", "lat_layers", "lat_heads", "lat_ff", "aux_trunk_scale", "extra_obs_v2", "hist_gru_d", "jepa_head", "jepa_proj_dim", "jepa_val_refine", "jepa_stochastic", "jepa_codes"):
+    for k in ("arch", "d", "layers", "heads", "ff", "emb", "d_lat", "lat_layers", "lat_heads", "lat_ff", "aux_trunk_scale", "extra_obs_v2", "status_fnt_fix", "hist_gru_d", "jepa_head", "jepa_proj_dim", "jepa_val_refine", "jepa_stochastic", "jepa_codes"):
         if k in ar:
             d[k] = ar[k]
     for flag, dest in (
@@ -4104,6 +4116,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--no-manual-attn", action="store_true")
     ap.add_argument("--no-pair-bias", action="store_true")
     ap.add_argument("--extra-obs-v2", action="store_true", default=False)
+    ap.add_argument("--status-fnt-fix", action="store_true", default=False)
     ap.add_argument("--no-q-head", action="store_true")
     ap.add_argument("--no-pp-aux", action="store_true")
     ap.add_argument("--no-belief-head", action="store_true")
@@ -4327,6 +4340,7 @@ def main() -> None:
             manual_attn=not args.no_manual_attn,
             pair_bias=not args.no_pair_bias,
             extra_obs_v2=bool(args.extra_obs_v2),
+            status_fnt_fix=bool(args.status_fnt_fix),
             q_head=not args.no_q_head,
             pp_aux=not args.no_pp_aux,
             belief_head=not args.no_belief_head,

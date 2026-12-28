@@ -44,11 +44,15 @@ pub const Knowledge = struct {
             if (choice.type == .Move and choice.data > 0 and choice.data <= 4) {
                 const old_move = before.sides[side].active.moves[choice.data - 1];
                 const chosen = old_move.id;
-                const new_pp = after.sides[side].pokemon[pre_slot].moves[choice.data - 1].pp;
+                const same_active = after.sides[side].order[0] == before.sides[side].order[0];
+                const new_pp = if (same_active)
+                    after.sides[side].active.moves[choice.data - 1].pp
+                else
+                    after.sides[side].pokemon[pre_slot].moves[choice.data - 1].pp;
                 // (repo copy) PP goes down only when the move runs (Gen 1 has no other PP loss), and a move that ran is in the log;
                 // the engine's last_used_move is no test, as it is cleared at every faint, so a move that knocked out its target
-                // was never revealed before
-                if (chosen != .None and new_pp < old_move.pp) {
+                // was never revealed before. Never permanently attribute Transform-copied moves to the bench moveset.
+                if (chosen != .None and new_pp < old_move.pp and !before.sides[side].active.volatiles.Transform) {
                     k.revealMove(side, pre_slot, chosen);
                     k.used[side][pre_slot][0] = old_move.pp - new_pp;
                 }
