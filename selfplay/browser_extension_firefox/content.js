@@ -86,6 +86,115 @@
     }
   }
 
+  function extractLiveSide(sideObj) {
+    if (!sideObj) return null;
+    try {
+      let activeSpecies = "";
+      try {
+        const actArr = sideObj.active;
+        if (actArr && actArr.length && actArr[0]) {
+          activeSpecies = String(actArr[0].speciesForme || actArr[0].name || "");
+        }
+      } catch (_e) {}
+
+      const pokemon = [];
+      const rawMons = sideObj.pokemon;
+      const nMons = rawMons ? Number(rawMons.length || 0) : 0;
+      for (let i = 0; i < nMons; i++) {
+        const p = rawMons[i];
+        if (!p) continue;
+        const boosts = {};
+        try {
+          if (p.boosts) {
+            for (const bk of ["atk", "def", "spa", "spd", "spe"]) {
+              const bv = Number(p.boosts[bk] || 0);
+              if (bv) boosts[bk] = bv;
+            }
+          }
+        } catch (_e) {}
+        const volatiles = [];
+        try {
+          if (p.volatiles) {
+            const vk = Object.keys(p.volatiles);
+            for (let j = 0; j < vk.length; j++) {
+              if (p.volatiles[vk[j]]) volatiles.push(String(vk[j]));
+            }
+          }
+        } catch (_e) {}
+        const moveTrack = [];
+        try {
+          const mt = p.moveTrack;
+          const mLen = mt ? Number(mt.length || 0) : 0;
+          for (let j = 0; j < mLen; j++) {
+            const row = mt[j];
+            if (row && row.length) {
+              moveTrack.push([String(row[0] || ""), Number(row[1] || 0)]);
+            }
+          }
+        } catch (_e) {}
+        let sleepTurns = 0;
+        try {
+          if (p.statusData && p.statusData.sleepTurns != null) {
+            sleepTurns = Number(p.statusData.sleepTurns || 0);
+          }
+        } catch (_e) {}
+        pokemon.push({
+          species: String(p.speciesForme || ""),
+          name: String(p.name || ""),
+          level: Number(p.level || 100),
+          hp: Number(p.hp || 0),
+          maxhp: Number(p.maxhp || 100),
+          fainted: Boolean(p.fainted),
+          status: String(p.status || ""),
+          sleep_turns: sleepTurns,
+          boosts,
+          volatiles,
+          move_track: moveTrack,
+        });
+      }
+      return {
+        id: String(sideObj.sideid || sideObj.id || ""),
+        active_species: activeSpecies,
+        pokemon,
+      };
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function extractLiveBattle(b) {
+    if (!b) return null;
+    try {
+      return {
+        turn: Number(b.turn || 0),
+        at_queue_end: Boolean(b.atQueueEnd),
+        current_step: Number(b.currentStep || 0),
+        p1: extractLiveSide(b.p1),
+        p2: extractLiveSide(b.p2),
+      };
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function extractLogLinesDirect(room, b) {
+    // Live play.pokemonshowdown.com stores protocol lines in `room.battle.stepQueue`
+    // (`room.battle.log` is a function!). Copy element-by-element to avoid Xray JSON quirks.
+    const candidates = [b && b.stepQueue, b && b.log, room && room.log];
+    for (let c = 0; c < candidates.length; c++) {
+      const arr = candidates[c];
+      if (!arr || typeof arr === "function") continue;
+      const n = Number(arr.length || 0);
+      if (n <= 0) continue;
+      const out = new Array(n);
+      for (let i = 0; i < n; i++) {
+        out[i] = String(arr[i] == null ? "" : arr[i]);
+      }
+      return out;
+    }
+    return [];
+  }
+
   function snapshotDirectFirefox() {
     const pageWin = getPageWindow();
     if (!pageWin) return null;
@@ -101,23 +210,8 @@
       const b = room.battle;
       const req = room.request || b.request || null;
       const safeReq = safeCloneFromPage(pageWin, req);
-
-      let log = [];
-      // Live play.pokemonshowdown.com stores protocol lines in `room.battle.stepQueue`
-      // (`room.battle.log` is a function!).
-      const rawLog =
-        (b && b.stepQueue && typeof b.stepQueue !== "function" && b.stepQueue.length ? b.stepQueue : null) ||
-        (b && b.log && typeof b.log !== "function" && b.log.length ? b.log : null) ||
-        (room.log && typeof room.log !== "function" && room.log.length ? room.log : null);
-      if (rawLog) {
-        const clonedLog = safeCloneFromPage(pageWin, rawLog);
-        if (Array.isArray(clonedLog)) {
-          log = clonedLog.map((x) => String(x));
-        } else {
-          const n = Number(rawLog.length || 0);
-          for (let i = 0; i < n; i++) log.push(String(rawLog[i]));
-        }
-      }
+      const log = extractLogLinesDirect(room, b);
+      const live_battle = extractLiveBattle(b);
 
       const side =
         (safeReq && safeReq.side && safeReq.side.id) ||
@@ -139,6 +233,7 @@
         rqid: safeReq ? safeReq.rqid : null,
         side,
         log,
+        live_battle,
         request: safeReq,
       };
     } catch (err) {
@@ -209,6 +304,7 @@
     </div>
     <div class="oak-body" id="oak-body">
       <div class="oak-status" id="oak-status">Connecting to battle window...</div>
+      <div class="oak-board" id="oak-board" style="display:none;"></div>
       <div class="oak-best" id="oak-best" style="display:none;">
         <div class="oak-best-tag">ARGMAX POLICY MOVE</div>
         <div class="oak-best-main" id="oak-best-main">—</div>
@@ -239,6 +335,7 @@
   const elDot = hud.querySelector("#oak-dot");
   const elBody = hud.querySelector("#oak-body");
   const elStatus = hud.querySelector("#oak-status");
+  const elBoard = hud.querySelector("#oak-board");
   const elBest = hud.querySelector("#oak-best");
   const elBestMain = hud.querySelector("#oak-best-main");
   const elBestSub = hud.querySelector("#oak-best-sub");
@@ -332,6 +429,7 @@
       setDot("err");
       elStatus.style.display = "block";
       elStatus.textContent = errorMsg;
+      elBoard.style.display = "none";
       elBest.style.display = "none";
       elPolicy.innerHTML = "";
       return;
@@ -347,6 +445,7 @@
       } else {
         elStatus.textContent = "No active battle window detected.";
       }
+      elBoard.style.display = "none";
       elBest.style.display = "none";
       elPolicy.innerHTML = "";
       elFooter.textContent = "";
@@ -357,6 +456,7 @@
       setDot("wait");
       elStatus.style.display = "block";
       elStatus.textContent = `Battle ended (Turn ${lastSnap.turn}).`;
+      elBoard.style.display = "none";
       elBest.style.display = "none";
       elPolicy.innerHTML = "";
       return;
@@ -366,6 +466,7 @@
       setDot("wait");
       elStatus.style.display = "block";
       elStatus.textContent = `Querying OakRby5Model (${lastSnap.battle_id}, T${lastSnap.turn})...`;
+      elBoard.style.display = "none";
       elBest.style.display = "none";
       return;
     }
@@ -374,6 +475,7 @@
       setDot("wait");
       elStatus.style.display = "block";
       elStatus.textContent = lastPred.message || "Waiting for opponent...";
+      elBoard.style.display = "none";
       elBest.style.display = "none";
       elPolicy.innerHTML = "";
       return;
@@ -383,14 +485,47 @@
       setDot("err");
       elStatus.style.display = "block";
       elStatus.textContent = lastPred.message || "Model error";
+      elBoard.style.display = "none";
       elBest.style.display = "none";
       elPolicy.innerHTML = "";
       return;
     }
 
-    setDot("ok");
+    setDot(lastPred.state_summary && lastPred.state_summary.warning ? "err" : "ok");
     elStatus.style.display = "none";
     elBest.style.display = "block";
+
+    // Render parsed board & status sanity check so user can verify every status condition live
+    const ss = lastPred.state_summary;
+    if (ss) {
+      const ownSt = ss.own_status ? ` [${ss.own_status.toUpperCase()}]` : "";
+      const oppSt = ss.opp_status ? ` [${ss.opp_status.toUpperCase()}]` : "";
+      const ownLabel = `${ss.own_active || "?"} ${ss.own_hp_pct}%${ownSt}`;
+      const oppLabel = `${ss.opp_active || "???"} ${ss.opp_hp_pct}%${oppSt}`;
+      const fmtMap = (m) =>
+        Object.entries(m || {})
+          .filter(([, v]) => v && v !== "fnt")
+          .map(([k, v]) => `${k}:${v.toUpperCase()}`)
+          .join(", ");
+      const ownStList = fmtMap(ss.own_statuses);
+      const oppStList = fmtMap(ss.opp_statuses);
+      const stLine =
+        ownStList || oppStList
+          ? `<div class="oak-board-st">ST · Me: ${escapeHtml(ownStList || "none")} | Opp: ${escapeHtml(oppStList || "none")}</div>`
+          : "";
+      const warnLine = ss.warning
+        ? `<div class="oak-board-warn">${escapeHtml(ss.warning)}</div>`
+        : "";
+      elBoard.className = ss.warning ? "oak-board oak-board-err" : "oak-board";
+      elBoard.innerHTML = `
+        <div class="oak-board-main">${escapeHtml(ownLabel)} vs ${escapeHtml(oppLabel)} · log=${Number(ss.log_lines || 0)}</div>
+        ${stLine}
+        ${warnLine}
+      `;
+      elBoard.style.display = "block";
+    } else {
+      elBoard.style.display = "none";
+    }
 
     const best = lastPred.policy && lastPred.policy[0];
     const pctStr = best ? `${(best.prob * 100).toFixed(1)}%` : "";
@@ -453,7 +588,9 @@
       return;
     }
 
-    const reqKey = `${snap.battle_id}|${snap.log.length}|${snap.rqid}`;
+    const lb = snap.live_battle || {};
+    const lbKey = `${lb.at_queue_end ? 1 : 0}|${lb.p1 ? lb.p1.active_species : ""}|${lb.p2 ? lb.p2.active_species : ""}`;
+    const reqKey = `${snap.battle_id}|${snap.log.length}|${snap.rqid}|${lbKey}`;
     if (reqKey === inFlightKey) return;
     inFlightKey = reqKey;
 
@@ -465,6 +602,7 @@
           log: snap.log,
           request: snap.request,
           side: snap.side,
+          live_battle: snap.live_battle || null,
         },
       },
       (resp) => {
@@ -511,8 +649,9 @@
       if (bridgeSeen) return;
       const snap = snapshotDirectFirefox();
       if (!snap) return;
+      const lb = snap.live_battle || {};
       const sig = snap.active
-        ? `${snap.battle_id}|${snap.log.length}|${snap.rqid}|${snap.turn}|${snap.waiting}|${snap.ended}`
+        ? `${snap.battle_id}|${snap.log.length}|${snap.rqid}|${snap.turn}|${snap.waiting}|${snap.ended}|${lb.at_queue_end ? 1 : 0}|${lb.p2 ? lb.p2.active_species : ""}`
         : `INACTIVE|${snap.hasApp}|${snap.roomId}|${snap.readError || ""}`;
       if (sig !== lastDirectSig) {
         lastDirectSig = sig;

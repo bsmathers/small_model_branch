@@ -49,6 +49,7 @@ STATUS_TO_ID = {
     "tox": 6,
     "fnt": 7,
 }
+ID_TO_STATUS = {0: "", 1: "slp", 2: "brn", 3: "frz", 4: "par", 5: "psn", 6: "tox", 7: "fnt"}
 
 # Exact rnative.zig Kind & Cant enums
 KIND_TO_IDX = {"move": 0, "switch": 1, "recharge": 2, "none": 3}
@@ -126,6 +127,8 @@ def parse_hp_condition(cond: str) -> tuple[int, int, float, int, bool]:
         cur = int(cur_s)
         mx = max(int(mx_s), 1)
         is_exact = mx != 100
+        if cur <= 0:
+            return 0, mx, 0.0, 7, is_exact
         pct = showdown_pct(cur, mx) if is_exact else min(100, max(0, cur))
         st_id = STATUS_TO_ID.get(st_tok, 0)
         return cur, mx, pct / 100.0, st_id, is_exact
@@ -443,9 +446,9 @@ class ShowdownGen1State:
                         used = m.move_used.get(mv, 0)
                         m.move_pp_exact[mv] = (max(0, mx - used), mx)
             if p.get("active") or idx == 0:
-                if not self.active[side].species:
-                    self.active[side].species = sp
-                    m.revealed = True
+                if self.active[side].species != sp:
+                    self.active[side].reset_for_switch(sp)
+                m.revealed = True
 
         # Sync exact active move PP directly from request.active[0].moves
         act_list = request.get("active") or []
@@ -463,6 +466,153 @@ class ShowdownGen1State:
                         am.move_pp_exact[mv_id] = (int(pp), int(maxpp))
                     if mv_id not in am.moves and len(am.moves) < 4:
                         am.moves.append(mv_id)
+
+    def sync_live_battle(self, live_battle: dict[str, Any] | None, *, log_empty: bool = False) -> bool:
+        """Reconcile live `room.battle.p1`/`p2` state from Showdown's JS engine as a safety net.
+
+        When `log_empty` is True (e.g. stepQueue unavailable) or `at_queue_end` is True (animations
+        caught up with the latest turn), merges revealed opponent species, HP, statuses, sleepTurns,
+        boosts, volatiles, and moveTrack so opponent state and statuses are never silently missed.
+        Returns True if fallback data was used to fill missing log state.
+        """
+        if not live_battle or not isinstance(live_battle, dict):
+            return False
+        live_turn = int(live_battle.get("turn") or 0)
+        at_queue_end = bool(live_battle.get("at_queue_end"))
+        # Do not let an animation-lagging battle object clobber newer stepQueue state.
+        caught_up = log_empty or at_queue_end or (live_turn >= self.turn and not self.active[self.foe].species)
+        if not caught_up:
+            return False
+
+        used_fallback = False
+        if log_empty and live_turn > self.turn:
+            self.turn = live_turn
+            self.decisions = max(self.decisions, live_turn)
+
+        for side in ("p1", "p2"):
+            sd = live_battle.get(side)
+            if not isinstance(sd, dict):
+                continue
+            mons = sd.get("pokemon") or []
+            act_sp = norm_id(sd.get("active_species") or "")
+            for mp in mons:
+                if not isinstance(mp, dict):
+                    continue
+                sp = norm_id(mp.get("species") or mp.get("name") or "")
+                if not sp:
+                    continue
+                nick = str(mp.get("name") or "").strip()
+                if nick:
+                    self.nick_to_sp[side][nick] = sp
+                was_missing = sp not in self.sides_mons[side] or not self.sides_mons[side][sp].revealed
+                m = self._get_or_create_mon(side, sp, level=int(mp.get("level") or 100))
+                if side == self.foe or log_empty:
+                    m.revealed = True
+                if was_missing and side == self.foe:
+                    used_fallback = True
+
+                # Status & HP reconciliation (own side is already authoritative from `request`)
+                fainted = bool(mp.get("fainted"))
+                st_str = str(mp.get("status") or "").strip().lower()
+                st_id = 7 if fainted else STATUS_TO_ID.get(st_str, 0)
+                if side == self.foe:
+                    hp_v = mp.get("hp")
+                    mx_v = mp.get("maxhp")
+                    if fainted or (hp_v is not None and int(hp_v) <= 0):
+                        m.hp_pct = 0.0
+                        m.status = 7
+                    else:
+                        if log_empty or at_queue_end or was_missing:
+                            if hp_v is not None and mx_v is not None and int(mx_v) > 0:
+                                m.hp_pct = max(0.0, min(1.0, float(hp_v) / float(mx_v)))
+                        if log_empty or at_queue_end or (st_id != 0 and m.status == 0):
+                            m.status = st_id
+                            if st_id != 1:
+                                m.rest_sleep = False
+                                m.sleep_elapsed = 0
+                    slp_t = int(mp.get("sleep_turns") or 0)
+                    if m.status == 1 and slp_t > m.sleep_elapsed:
+                        m.sleep_elapsed = slp_t
+
+                    # Revealed moves & PP usage from Showdown's moveTrack
+                    for trk in mp.get("move_track") or []:
+                        if not isinstance(trk, (list, tuple)) or not trk:
+                            continue
+                        mv = norm_id(str(trk[0]))
+                        if not mv or mv in ("struggle", "recharge"):
+                            continue
+                        m.revealed_moves.add(mv)
+                        if mv not in m.moves and len(m.moves) < 4:
+                            m.moves.append(mv)
+                        if len(trk) >= 2 and isinstance(trk[1], (int, float)):
+                            used_n = max(0, int(trk[1]))
+                            if used_n > m.move_used.get(mv, 0):
+                                m.move_used[mv] = used_n
+
+                # Active boosts & volatiles if this mon is active
+                if sp == act_sp:
+                    if self.active[side].species != sp and (side == self.foe or log_empty):
+                        self.active[side].reset_for_switch(sp)
+                        if side == self.foe:
+                            used_fallback = True
+                    if log_empty or at_queue_end:
+                        raw_b = mp.get("boosts") or {}
+                        if isinstance(raw_b, dict):
+                            for bk in ("atk", "def", "spe", "spa"):
+                                if bk in raw_b and isinstance(raw_b[bk], (int, float)):
+                                    self.active[side].boosts[bk] = max(-6, min(6, int(raw_b[bk])))
+                        raw_v = mp.get("volatiles") or []
+                        if isinstance(raw_v, list):
+                            for vn in raw_v:
+                                v = norm_id(str(vn))
+                                if v in ("bide", "confusion", "focusenergy", "leechseed", "lightscreen", "mist", "rage", "reflect", "substitute", "transform", "lockedmove", "mustrecharge"):
+                                    self.active[side].volatiles.add(v)
+
+            if act_sp and not self.active[side].species:
+                self.active[side].reset_for_switch(act_sp)
+                m = self._get_or_create_mon(side, act_sp)
+                m.revealed = True
+                used_fallback = True
+
+        return used_fallback
+
+    def summary(self, *, log_lines_n: int, used_live_fallback: bool = False) -> dict[str, Any]:
+        """Compact human-readable snapshot of the parsed board & statuses for HUD + server logs."""
+        own_sp = self.active[self.viewer].species
+        opp_sp = self.active[self.foe].species
+        own_m = self.sides_mons[self.viewer].get(own_sp) if own_sp else None
+        opp_m = self.sides_mons[self.foe].get(opp_sp) if opp_sp else None
+        own_statuses = {
+            sp: ID_TO_STATUS.get(m.status, "")
+            for sp, m in sorted(self.sides_mons[self.viewer].items())
+            if m.status != 0
+        }
+        opp_statuses = {
+            sp: ID_TO_STATUS.get(m.status, "")
+            for sp, m in sorted(self.sides_mons[self.foe].items())
+            if m.revealed and m.status != 0
+        }
+        opp_rev_n = sum(1 for m in self.sides_mons[self.foe].values() if m.revealed)
+        warning = None
+        if not opp_sp:
+            warning = "OPPONENT UNKNOWN (no battle log!) — reload extension & refresh Showdown"
+        elif log_lines_n == 0 and used_live_fallback:
+            warning = "Using live DOM fallback (stepQueue empty — history/turn memory limited)"
+        return {
+            "log_lines": int(log_lines_n),
+            "used_live_fallback": bool(used_live_fallback),
+            "own_active": own_sp,
+            "own_hp_pct": int(round((own_m.hp_pct if own_m else 0.0) * 100.0)),
+            "own_status": ID_TO_STATUS.get(own_m.status, "") if own_m else "",
+            "opp_active": opp_sp,
+            "opp_hp_pct": int(round((opp_m.hp_pct if opp_m else 0.0) * 100.0)),
+            "opp_status": ID_TO_STATUS.get(opp_m.status, "") if opp_m else "",
+            "opp_boosts": {k: v for k, v in self.active[self.foe].boosts.items() if v != 0},
+            "own_statuses": own_statuses,
+            "opp_statuses": opp_statuses,
+            "opp_revealed": opp_rev_n,
+            "warning": warning,
+        }
 
     def _begin_turn(self, turn_num: int) -> None:
         if self._seen_turn_1:
@@ -698,7 +848,14 @@ class ShowdownGen1State:
             if is_exact:
                 m.hp_exact, m.max_hp_exact = hp_cur, hp_max
             m.hp_pct = hp_pct
-            m.status = st_id
+            # Never clear a non-zero status on -damage/-heal/-sethp if the line omits the status tag;
+            # status cures arrive via |-curestatus|, |faint|, or authoritative request/live sync.
+            if hp_pct <= 0.0 or st_id == 7:
+                m.status = 7
+                m.rest_sleep = False
+                m.sleep_elapsed = 0
+            elif st_id != 0:
+                m.status = st_id
             if cmd == "-damage":
                 tags = parts[4:] if len(parts) > 4 else []
                 passive = any(t.startswith("[from]") for t in tags)
@@ -776,9 +933,11 @@ class ShowdownGen1State:
             amt = int(parts[4]) if parts[4].lstrip("-").isdigit() else 1
             if cmd == "-unboost":
                 amt = -amt
-            if stat in ("spa", "spd"):
+            # Gen 1 Showdown emits BOTH |-boost/-unboost|...|spa|N AND |spd|N for every Special change.
+            # Applying both would double-count Special drops/boosts (-2 instead of -1). Ignore "spd".
+            if stat == "spa":
                 self.active[side].boosts["spa"] = max(-6, min(6, self.active[side].boosts["spa"] + amt))
-            elif stat in self.active[side].boosts:
+            elif stat in self.active[side].boosts and stat != "spd":
                 self.active[side].boosts[stat] = max(-6, min(6, self.active[side].boosts[stat] + amt))
             return
 
@@ -1387,6 +1546,36 @@ def map_request_legal_slots(
     return legal, slot_to_opt, None
 
 
+def normalize_log_lines(raw_lines: list[str], viewer: str) -> list[str]:
+    """Flatten multi-line chunks and resolve any Showdown `|split|<side>` pairs without duplication."""
+    flat: list[str] = []
+    for item in raw_lines:
+        if not item:
+            continue
+        s = str(item)
+        if "\n" in s:
+            flat.extend(s.splitlines())
+        else:
+            flat.append(s)
+    out: list[str] = []
+    i = 0
+    n = len(flat)
+    while i < n:
+        ln = flat[i]
+        if ln.startswith("|split|"):
+            split_side = ln.split("|")[2].strip() if len(ln.split("|")) >= 3 else ""
+            priv = flat[i + 1] if i + 1 < n else ""
+            pub = flat[i + 2] if i + 2 < n else ""
+            chosen = priv if split_side == viewer else pub
+            if chosen:
+                out.append(chosen)
+            i += 3
+            continue
+        out.append(ln)
+        i += 1
+    return out
+
+
 class OakShowdownAdapter:
     """Wraps any `OakRby5Model` (19.5M recurrent `v4`, stateless `v13`, `OakNano`, `OakPerceiver`) for Showdown."""
 
@@ -1572,6 +1761,7 @@ class OakShowdownAdapter:
         log_lines: list[str],
         request: dict[str, Any] | None,
         side: str | None = None,
+        live_battle: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run full adapter + 19.5M OakRby5Model inference and return the argmax Showdown move."""
         t0 = time.perf_counter()
@@ -1584,8 +1774,12 @@ class OakShowdownAdapter:
         if viewer not in ("p1", "p2"):
             return {"status": "error", "message": f"Could not determine player side (got {viewer!r})."}
 
+        norm_log = normalize_log_lines(log_lines or [], viewer)
         force_sw = bool((request.get("forceSwitch") or [False])[0])
-        state, h_in = self._replay_log_to_state(battle_id, log_lines, viewer, request, force_switch=force_sw)
+        state, h_in = self._replay_log_to_state(battle_id, norm_log, viewer, request, force_switch=force_sw)
+        used_live = state.sync_live_battle(live_battle, log_empty=(len(norm_log) == 0))
+        state.sync_own_request(request)
+        state_sum = state.summary(log_lines_n=len(norm_log), used_live_fallback=used_live)
         ids_np, floats_np, own_act_mvs, reserves = state.encode(force_switch=force_sw)
         legal_np, slot_to_opt, special_cmd = map_request_legal_slots(request, own_act_mvs, reserves)
 
@@ -1608,6 +1802,7 @@ class OakShowdownAdapter:
                     "own_active": state.active[viewer].species,
                     "opp_active": state.active[state.foe].species,
                 },
+                "state_summary": state_sum,
                 "model": {"arch": self.arch, "params": self.n_params, "hist_gru_d": self.hist_d, "device": str(self.device)},
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
@@ -1688,6 +1883,7 @@ class OakShowdownAdapter:
                 "own_active": state.active[viewer].species,
                 "opp_active": state.active[state.foe].species,
             },
+            "state_summary": state_sum,
             "model": {
                 "arch": self.arch,
                 "params": self.n_params,

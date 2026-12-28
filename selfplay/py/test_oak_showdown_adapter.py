@@ -345,8 +345,88 @@ def test_3_http_server_and_extension_files():
     print("[PASS] test_3 HTTP server (/health, /predict, /reset, CORS) + Chrome & Firefox MV3 manifests verified")
 
 
+def test_4_status_boost_split_and_live_battle_regressions():
+    """Regression tests for Gen 1 spa+spd unboost, status preservation, |split|, nicknames, and live_battle fallback."""
+    tables = Gen1FeatureTables(DEFAULT_TABLES_DIR)
+
+    # 1. Gen 1 |-unboost|...|spa|1 + |-unboost|...|spd|1 must only apply -1 (not -2!)
+    #    and |-damage| omitting a status tag must NOT clear existing status.
+    st = ShowdownGen1State(tables, "p1")
+    for ln in [
+        "|switch|p1a: ENERGY BALANCE|Alakazam|313/313",
+        "|switch|p2a: Chansey|Chansey|100/100",
+        "|turn|1",
+        "|move|p2a: Chansey|Thunder Wave|p1a: ENERGY BALANCE",
+        "|-status|p1a: ENERGY BALANCE|par",
+        "|move|p1a: ENERGY BALANCE|Psychic|p2a: Chansey",
+        "|-damage|p2a: Chansey|70/100",
+        "|-unboost|p2a: Chansey|spa|1",
+        "|-unboost|p2a: Chansey|spd|1",
+        "|turn|2",
+        "|-damage|p1a: ENERGY BALANCE|250/313",  # status tag omitted -> must keep par!
+        "|move|p1a: ENERGY BALANCE|Psychic|p2a: Chansey",
+        "|-damage|p2a: Chansey|40/100",
+        "|-unboost|p2a: Chansey|spa|1",
+        "|-unboost|p2a: Chansey|spd|1",
+    ]:
+        st.feed_line(ln)
+    assert st.active["p2"].boosts["spa"] == -2, f"Expected spa=-2 after 2 drops, got {st.active['p2'].boosts['spa']}"
+    assert st.sides_mons["p1"]["alakazam"].status == 4, "Damage without status tag must not clear PAR"
+
+    # 2. |split|p1 must pick only p1's private line (not double-apply private + public)
+    from oak_showdown_adapter import normalize_log_lines
+    raw_split = [
+        "|split|p1",
+        "|-damage|p1a: Alakazam|250/313",
+        "|-damage|p1a: Alakazam|80/100",
+        "|split|p2",
+        "|-damage|p2a: Chansey|490/703",
+        "|-damage|p2a: Chansey|70/100",
+    ]
+    assert normalize_log_lines(raw_split, "p1") == [
+        "|-damage|p1a: Alakazam|250/313",
+        "|-damage|p2a: Chansey|70/100",
+    ]
+
+    # 3. Empty log + live_battle fallback must populate opp active, status (slp), boosts, and moves
+    st_fb = ShowdownGen1State(tables, "p1")
+    req = _make_sample_request(rqid=5, active_idx=2, hp_list=("313/313 par", "703/703", "523/523", "353/353", "393/393", "323/323"))
+    live = {
+        "turn": 4,
+        "at_queue_end": True,
+        "p1": {
+            "id": "p1",
+            "active_species": "Snorlax",
+            "pokemon": [{"species": "Snorlax", "name": "Snorlax", "hp": 523, "maxhp": 523, "fainted": False, "status": ""}],
+        },
+        "p2": {
+            "id": "p2",
+            "active_species": "Cloyster",
+            "pokemon": [
+                {"species": "Starmie", "name": "Starmie", "hp": 100, "maxhp": 100, "fainted": False, "status": "slp", "sleep_turns": 1, "move_track": [["Thunder Wave", 1]]},
+                {"species": "Cloyster", "name": "Cloyster", "hp": 78, "maxhp": 100, "fainted": False, "status": "", "boosts": {"spa": -1}, "move_track": [["Blizzard", 1]]},
+            ],
+        },
+    }
+    used = st_fb.sync_live_battle(live, log_empty=True)
+    st_fb.sync_own_request(req)
+    assert used is True
+    assert st_fb.active["p1"].species == "snorlax"
+    assert st_fb.active["p2"].species == "cloyster"
+    assert st_fb.sides_mons["p2"]["starmie"].status == 1
+    assert st_fb.sides_mons["p2"]["starmie"].sleep_elapsed == 1
+    assert st_fb.active["p2"].boosts["spa"] == -1
+    assert "blizzard" in st_fb.sides_mons["p2"]["cloyster"].moves
+    ids_fb, fl_fb, _, _ = st_fb.encode()
+    assert int(ids_fb[42]) == 0 and int(ids_fb[43]) == 1  # cloyster healthy, starmie slp (alphabetical)
+    assert fl_fb[463 + 57] == 1.0  # opp_slp flag set!
+
+    print("[PASS] test_4 Gen 1 spa/spd unboost, status preservation, |split|, and live_battle fallback verified")
+
+
 if __name__ == "__main__":
     test_1_full_19_5m_model_and_incremental_parity()
     test_2_zig_pkrl_feature_parity()
     test_3_http_server_and_extension_files()
+    test_4_status_boost_split_and_live_battle_regressions()
     print("\nALL OAK SHOWDOWN ADAPTER & EXTENSION TESTS PASSED!")

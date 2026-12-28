@@ -90,12 +90,26 @@ def make_handler(adapter: OakShowdownAdapter, lock: threading.Lock):
                         log_lines = log_lines.splitlines()
                     request = data.get("request")
                     side = data.get("side")
+                    live_battle = data.get("live_battle")
                     with lock:
                         res = adapter.predict(
                             battle_id=battle_id,
                             log_lines=log_lines,
                             request=request,
                             side=side,
+                            live_battle=live_battle,
+                        )
+                    if res.get("status") == "ok":
+                        ss = res.get("state_summary") or {}
+                        own_s = f"{ss.get('own_active') or '?'}({ss.get('own_hp_pct', 0)}%{(' ' + ss['own_status'].upper()) if ss.get('own_status') else ''})"
+                        opp_s = f"{ss.get('opp_active') or '???'}({ss.get('opp_hp_pct', 0)}%{(' ' + ss['opp_status'].upper()) if ss.get('opp_status') else ''})"
+                        top = (res.get("policy") or [{}])[0]
+                        top_s = f"{res.get('label', '?')} {top.get('prob', 0.0)*100:.1f}%"
+                        warn_s = f" WARN={ss['warning']}" if ss.get("warning") else ""
+                        sys.stderr.write(
+                            f"[oak-pred] {battle_id} T{res.get('turn', 0)} log={ss.get('log_lines', 0)} "
+                            f"{own_s} vs {opp_s} | own_st={ss.get('own_statuses')} opp_st={ss.get('opp_statuses')} "
+                            f"-> {top_s} | W={res.get('win_prob', 0.5)*100:.1f}% ({res.get('latency_ms', 0)}ms){warn_s}\n"
                         )
                     self._send_json(200, res)
                 except Exception as e:
