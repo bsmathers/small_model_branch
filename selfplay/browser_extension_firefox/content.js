@@ -1,6 +1,7 @@
-// Content script (ISOLATED world): receives live Showdown battle snapshots from page_bridge.js,
-// queries the local OakRby5Model server via background.js, renders the floating HUD,
-// and highlights the argmax move/switch button inside Showdown's battle controls.
+// Content script (ISOLATED world): reads Showdown battle state directly via Firefox's
+// `window.wrappedJSObject` (CSP-immune!) OR via `page_bridge.js` postMessage on Chrome,
+// queries the local OakRby5Model server via background.js, renders the HUD, and highlights
+// the argmax move/switch button inside Showdown's battle controls.
 
 (() => {
   if (window.__OAK_RBY_CONTENT_INSTALLED__) return;
@@ -22,9 +23,11 @@
   let lastAutoRqid = null;
   let minimized = false;
   let inFlightKey = null;
+  let bridgeSeen = false;
+  let lastDirectSig = "";
 
   chrome.storage.local.get(DEFAULT_SETTINGS, (res) => {
-    settings = { ...DEFAULT_SETTINGS, ...res };
+    settings = { ...DEFAULT_SETTINGS, ...(res || {}) };
     updateHudVisibility();
   });
 
@@ -36,6 +39,154 @@
     applyButtonHighlight(lastPred);
     renderHud();
   });
+
+  // ---- Direct Firefox `window.wrappedJSObject` reader (CSP-immune, zero script injection) ----
+  function getPageWindow() {
+    try {
+      if (typeof window.wrappedJSObject !== "undefined" && window.wrappedJSObject) {
+        return window.wrappedJSObject;
+      }
+    } catch (_e) {}
+    return null;
+  }
+
+  function findActiveBattleRoomDirect(pageWin) {
+    try {
+      const app = pageWin && pageWin.app;
+      if (!app) return null;
+      if (app.curRoom && app.curRoom.battle) return app.curRoom;
+      if (app.curSideRoom && app.curSideRoom.battle) return app.curSideRoom;
+      if (app.rooms) {
+        let fallback = null;
+        const keys = Object.keys(app.rooms);
+        for (let i = 0; i < keys.length; i++) {
+          const r = app.rooms[keys[i]];
+          if (!r || !r.battle) continue;
+          if (!fallback) fallback = r;
+          const el = r.el || (r.$el && r.$el[0]);
+          if (el && el.offsetParent !== null) return r;
+        }
+        if (fallback) return fallback;
+      }
+    } catch (_e) {}
+    return null;
+  }
+
+  function safeCloneFromPage(pageWin, obj) {
+    if (!obj) return null;
+    try {
+      const raw = pageWin.JSON.stringify(obj);
+      return raw ? JSON.parse(raw) : null;
+    } catch (_e) {
+      try {
+        return JSON.parse(JSON.stringify(obj));
+      } catch (_e2) {
+        return null;
+      }
+    }
+  }
+
+  function snapshotDirectFirefox() {
+    const pageWin = getPageWindow();
+    if (!pageWin) return null;
+    try {
+      const room = findActiveBattleRoomDirect(pageWin);
+      if (!room || !room.battle) {
+        return {
+          active: false,
+          hasApp: Boolean(pageWin.app),
+          roomId: pageWin.app && pageWin.app.curRoom ? String(pageWin.app.curRoom.id || "") : "",
+        };
+      }
+      const b = room.battle;
+      const req = room.request || b.request || null;
+      const safeReq = safeCloneFromPage(pageWin, req);
+
+      let log = [];
+      const rawLog = (b && b.log && b.log.length ? b.log : null) || (room.log && room.log.length ? room.log : null);
+      if (rawLog) {
+        const clonedLog = safeCloneFromPage(pageWin, rawLog);
+        if (Array.isArray(clonedLog)) {
+          log = clonedLog.map((x) => String(x));
+        } else {
+          const n = Number(rawLog.length || 0);
+          for (let i = 0; i < n; i++) log.push(String(rawLog[i]));
+        }
+      }
+
+      const side =
+        (safeReq && safeReq.side && safeReq.side.id) ||
+        (room.side && room.side.id) ||
+        (b.mySide && b.mySide.id) ||
+        null;
+      const waiting = Boolean(
+        (safeReq && safeReq.wait) ||
+        (room.choice && room.choice.waiting) ||
+        b.ended
+      );
+      return {
+        active: true,
+        battle_id: String(room.id || b.id || "battle"),
+        tier: String(b.tier || ""),
+        turn: Number(b.turn || 0),
+        ended: Boolean(b.ended),
+        waiting,
+        rqid: safeReq ? safeReq.rqid : null,
+        side,
+        log,
+        request: safeReq,
+      };
+    } catch (err) {
+      return { active: false, readError: String(err) };
+    }
+  }
+
+  function executeChoiceDirect(choice) {
+    const { showdown_type, showdown_index, command, name } = choice || {};
+    // Click native Showdown button directly in the DOM (works in both Firefox & Chrome content scripts!)
+    if (showdown_type === "move" && showdown_index >= 1) {
+      const btns = document.querySelectorAll(`button[name="chooseMove"][value="${showdown_index}"]`);
+      for (const btn of btns) {
+        if (!btn.disabled && btn.offsetParent !== null) {
+          btn.click();
+          return true;
+        }
+      }
+    } else if (showdown_type === "switch" && showdown_index >= 2) {
+      const zeroIdx = showdown_index - 1;
+      const btns = document.querySelectorAll(`button[name="chooseSwitch"][value="${zeroIdx}"]`);
+      for (const btn of btns) {
+        if (!btn.disabled && btn.offsetParent !== null) {
+          btn.click();
+          return true;
+        }
+      }
+      const targetNorm = String(name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+      if (targetNorm) {
+        const allSw = document.querySelectorAll('button[name="chooseSwitch"]');
+        for (const b of allSw) {
+          if (b.disabled || b.offsetParent === null) continue;
+          const txt = (b.textContent || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+          if (txt.includes(targetNorm)) {
+            b.click();
+            return true;
+          }
+        }
+      }
+    }
+
+    const pageWin = getPageWindow();
+    if (pageWin && command) {
+      try {
+        const room = findActiveBattleRoomDirect(pageWin);
+        if (room && typeof room.send === "function") {
+          room.send(command);
+          return true;
+        }
+      } catch (_e) {}
+    }
+    return false;
+  }
 
   // ---- Build floating HUD ----
   const hud = document.createElement("div");
@@ -52,7 +203,7 @@
       </div>
     </div>
     <div class="oak-body" id="oak-body">
-      <div class="oak-status" id="oak-status">Waiting for active Gen 1 battle...</div>
+      <div class="oak-status" id="oak-status">Connecting to battle window...</div>
       <div class="oak-best" id="oak-best" style="display:none;">
         <div class="oak-best-tag">ARGMAX POLICY MOVE</div>
         <div class="oak-best-main" id="oak-best-main">—</div>
@@ -99,7 +250,13 @@
 
   hud.querySelector("#oak-btn-refresh").addEventListener("click", () => {
     inFlightKey = null;
-    window.postMessage({ source: SRC_CONTENT, type: "REQUEST_STATE" }, "*");
+    lastDirectSig = "";
+    const direct = snapshotDirectFirefox();
+    if (direct) {
+      handleBattleState(direct);
+    } else {
+      window.postMessage({ source: SRC_CONTENT, type: "REQUEST_STATE" }, "*");
+    }
   });
 
   hud.querySelector("#oak-btn-play").addEventListener("click", () => {
@@ -119,19 +276,15 @@
   }
 
   function sendExecuteChoice(pred) {
-    window.postMessage(
-      {
-        source: SRC_CONTENT,
-        type: "EXECUTE_CHOICE",
-        choice: {
-          showdown_type: pred.showdown_type,
-          showdown_index: pred.showdown_index,
-          command: pred.command,
-          name: pred.policy && pred.policy[0] ? pred.policy[0].name : "",
-        },
-      },
-      "*"
-    );
+    const choice = {
+      showdown_type: pred.showdown_type,
+      showdown_index: pred.showdown_index,
+      command: pred.command,
+      name: pred.policy && pred.policy[0] ? pred.policy[0].name : "",
+    };
+    if (!executeChoiceDirect(choice)) {
+      window.postMessage({ source: SRC_CONTENT, type: "EXECUTE_CHOICE", choice }, "*");
+    }
   }
 
   function clearButtonHighlight() {
@@ -182,7 +335,13 @@
     if (!lastSnap || !lastSnap.active) {
       setDot("wait");
       elStatus.style.display = "block";
-      elStatus.textContent = "No active battle window detected.";
+      if (lastSnap && lastSnap.readError) {
+        elStatus.textContent = `Page read error: ${lastSnap.readError}`;
+      } else if (lastSnap && lastSnap.roomId) {
+        elStatus.textContent = `No active battle (room: ${lastSnap.roomId}).`;
+      } else {
+        elStatus.textContent = "No active battle window detected.";
+      }
       elBest.style.display = "none";
       elPolicy.innerHTML = "";
       elFooter.textContent = "";
@@ -201,7 +360,7 @@
     if (!lastPred) {
       setDot("wait");
       elStatus.style.display = "block";
-      elStatus.textContent = "Querying OakRby5Model...";
+      elStatus.textContent = `Querying OakRby5Model (${lastSnap.battle_id}, T${lastSnap.turn})...`;
       elBest.style.display = "none";
       return;
     }
@@ -282,7 +441,7 @@
     if (snap.waiting || !snap.request) {
       lastPred = {
         status: snap.request ? "wait" : "no_request",
-        message: snap.request ? "Waiting for opponent..." : "Spectating / waiting for request...",
+        message: snap.request ? "Waiting for opponent..." : `Spectating / waiting for request (${snap.battle_id})...`,
       };
       clearButtonHighlight();
       renderHud();
@@ -306,6 +465,7 @@
       (resp) => {
         if (chrome.runtime.lastError) {
           renderHud(`Extension error: ${chrome.runtime.lastError.message}`);
+          inFlightKey = null;
           return;
         }
         if (!resp || !resp.ok) {
@@ -331,8 +491,7 @@
     );
   }
 
-  let bridgeSeen = false;
-
+  // Path 1: Receive messages from page_bridge.js (Chrome / Firefox 128+ MAIN world)
   window.addEventListener("message", (ev) => {
     if (ev.source !== window || !ev.data || ev.data.source !== SRC_PAGE) return;
     bridgeSeen = true;
@@ -341,13 +500,31 @@
     }
   });
 
-  // Fallback for Firefox (or builds without manifest `world: "MAIN"`): inject page_bridge.js into MAIN world
-  setTimeout(() => {
-    if (!bridgeSeen) {
-      const s = document.createElement("script");
-      s.src = chrome.runtime.getURL("page_bridge.js");
-      s.onload = () => s.remove();
-      (document.head || document.documentElement).appendChild(s);
-    }
-  }, 150);
+  // Path 2: Native Firefox `window.wrappedJSObject` direct polling (100% CSP-immune!)
+  if (getPageWindow()) {
+    const pollFirefoxDirect = () => {
+      if (bridgeSeen) return;
+      const snap = snapshotDirectFirefox();
+      if (!snap) return;
+      const sig = snap.active
+        ? `${snap.battle_id}|${snap.log.length}|${snap.rqid}|${snap.turn}|${snap.waiting}|${snap.ended}`
+        : `INACTIVE|${snap.hasApp}|${snap.roomId}|${snap.readError || ""}`;
+      if (sig !== lastDirectSig) {
+        lastDirectSig = sig;
+        handleBattleState(snap);
+      }
+    };
+    setInterval(pollFirefoxDirect, 350);
+    setTimeout(pollFirefoxDirect, 150);
+  } else {
+    // Non-Firefox fallback if MAIN-world bridge didn't auto-attach
+    setTimeout(() => {
+      if (!bridgeSeen) {
+        const s = document.createElement("script");
+        s.src = chrome.runtime.getURL("page_bridge.js");
+        s.onload = () => s.remove();
+        (document.head || document.documentElement).appendChild(s);
+      }
+    }, 300);
+  }
 })();

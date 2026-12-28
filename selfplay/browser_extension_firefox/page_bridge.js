@@ -14,21 +14,40 @@
     if (app.curRoom && app.curRoom.battle) return app.curRoom;
     if (app.curSideRoom && app.curSideRoom.battle) return app.curSideRoom;
     if (app.rooms) {
+      let fallback = null;
       for (const id of Object.keys(app.rooms)) {
         const r = app.rooms[id];
-        if (r && r.battle && r.el && r.el.offsetParent !== null) return r;
+        if (!r || !r.battle) continue;
+        if (!fallback) fallback = r;
+        const el = r.el || (r.$el && r.$el[0]);
+        if (el && el.offsetParent !== null) return r;
       }
+      if (fallback) return fallback;
     }
     return null;
+  }
+
+  function extractLog(room) {
+    const b = room.battle;
+    if (b && Array.isArray(b.log) && b.log.length) return b.log.slice();
+    if (Array.isArray(room.log) && room.log.length) return room.log.slice();
+    if (b && b.log && typeof b.log === "object" && typeof b.log.length === "number") {
+      return Array.from(b.log);
+    }
+    return [];
   }
 
   function snapshotActiveBattle() {
     const room = findActiveBattleRoom();
     if (!room || !room.battle) {
-      return { active: false };
+      return {
+        active: false,
+        hasApp: Boolean(window.app),
+        roomId: window.app && window.app.curRoom ? String(window.app.curRoom.id || "") : "",
+      };
     }
     const b = room.battle;
-    const req = room.request || null;
+    const req = room.request || b.request || null;
     let safeReq = null;
     if (req) {
       try {
@@ -37,8 +56,12 @@
         safeReq = null;
       }
     }
-    const log = Array.isArray(b.log) ? b.log.slice() : [];
-    const side = (safeReq && safeReq.side && safeReq.side.id) || (room.side && room.side.id) || null;
+    const log = extractLog(room);
+    const side =
+      (safeReq && safeReq.side && safeReq.side.id) ||
+      (room.side && room.side.id) ||
+      (b.mySide && b.mySide.id) ||
+      null;
     const waiting = Boolean(
       (safeReq && safeReq.wait) ||
       (room.choice && room.choice.waiting) ||
@@ -63,8 +86,7 @@
     if (!room || !room.battle || room.battle.ended) return false;
     const { showdown_type, showdown_index, command, name } = choice || {};
 
-    // Prefer clicking the native Showdown button so the client's choice UI stays 100% synced
-    const root = room.el || document;
+    const root = room.el || (room.$el && room.$el[0]) || document;
     if (showdown_type === "move" && showdown_index >= 1) {
       const btn = root.querySelector(`button[name="chooseMove"][value="${showdown_index}"]`);
       if (btn && !btn.disabled) {
@@ -72,14 +94,12 @@
         return true;
       }
     } else if (showdown_type === "switch" && showdown_index >= 2) {
-      // Showdown's switch buttons use 0-based slot values (pokemon index 0..5)
       const zeroIdx = showdown_index - 1;
       const btn = root.querySelector(`button[name="chooseSwitch"][value="${zeroIdx}"]`);
       if (btn && !btn.disabled) {
         btn.click();
         return true;
       }
-      // Fallback: match by species text on enabled switch buttons
       const targetNorm = String(name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
       if (targetNorm) {
         const btns = root.querySelectorAll('button[name="chooseSwitch"]');
@@ -94,7 +114,6 @@
       }
     }
 
-    // Universal Showdown protocol fallback
     if (command && typeof room.send === "function") {
       room.send(command);
       return true;
@@ -108,7 +127,7 @@
     const snap = snapshotActiveBattle();
     const sig = snap.active
       ? `${snap.battle_id}|${snap.log.length}|${snap.rqid}|${snap.turn}|${snap.waiting}|${snap.ended}`
-      : "INACTIVE";
+      : `INACTIVE|${snap.hasApp}|${snap.roomId}`;
     if (force || sig !== lastSig) {
       lastSig = sig;
       window.postMessage({ source: SRC_PAGE, type: "BATTLE_STATE", snap }, "*");
@@ -126,5 +145,5 @@
   });
 
   setInterval(() => pollAndEmit(false), 350);
-  setTimeout(() => pollAndEmit(true), 500);
+  setTimeout(() => pollAndEmit(true), 250);
 })();
