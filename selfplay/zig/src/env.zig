@@ -280,7 +280,7 @@ fn recordPublicHistory(before: *const Battle, after: *const Battle, c0: pkmn.Cho
     if (game.hist_len < V12_HIST) game.hist_len += 1;
 }
 
-fn extraFeatures(env: *const Env, tables: *const rnative.Tables, battle: *const Battle, k: *const know.Knowledge, el: *const Elapsed, turn_offset: u16, p: usize, x: *const rmodel.Input) [EXTRA_W]f32 {
+fn extraFeatures(env: *const Env, tables: *const rnative.Tables, battle: *const Battle, k: *const know.Knowledge, el: *const Elapsed, opp_pub_binding: u8, turn_offset: u16, p: usize, x: *const rmodel.Input) [EXTRA_W]f32 {
     var out: [EXTRA_W]f32 = @splat(0);
     const q = 1 - p;
     const own_side = &battle.sides[p];
@@ -332,7 +332,12 @@ fn extraFeatures(env: *const Env, tables: *const rnative.Tables, battle: *const 
     out[48] = if (own_v.Confusion) @min(1.0, @as(f32, @floatFromInt(el.confusion[p])) / 4.0) else 0.0;
     out[49] = if (opp_v.Confusion) @min(1.0, @as(f32, @floatFromInt(el.confusion[q])) / 4.0) else 0.0;
     out[50] = if (own_v.Binding or own_v.Thrashing or own_v.Bide) @min(1.0, @as(f32, @floatFromInt(el.attacks[p])) / 4.0) else 0.0;
-    out[51] = if (opp_v.Binding or opp_v.Thrashing or opp_v.Bide) @min(1.0, @as(f32, @floatFromInt(el.attacks[q])) / 4.0) else 0.0;
+    out[51] = if (opp_pub_binding > 0)
+        @min(1.0, @as(f32, @floatFromInt(opp_pub_binding - 1)) / 4.0)
+    else if (opp_v.Thrashing or opp_v.Bide)
+        @min(1.0, @as(f32, @floatFromInt(el.attacks[q])) / 4.0)
+    else
+        0.0;
     out[52] = if (own_v.disable_move != 0) @min(1.0, @as(f32, @floatFromInt(el.disable[p])) / 8.0) else 0.0;
     out[53] = if (opp_v.disable_move != 0) @min(1.0, @as(f32, @floatFromInt(el.disable[q])) / 8.0) else 0.0;
     var own_spe: u16 = 0;
@@ -580,6 +585,7 @@ const Game = struct {
     knowledge: know.Knowledge = .{},
     elapsed: Elapsed = .{},
     public_damage: [2]u16 = .{ 0, 0 },
+    public_binding: [2]u8 = .{ 0, 0 },
     start_turn: u16 = 0,
     turn_offset: u16 = 0,
     turns_since_progress: u16 = 0,
@@ -601,6 +607,7 @@ const EndgameSnap = struct {
     knowledge: know.Knowledge = .{},
     elapsed: Elapsed = .{},
     public_damage: [2]u16 = .{ 0, 0 },
+    public_binding: [2]u8 = .{ 0, 0 },
     turns_since_progress: u16 = 0,
     hist: [2][V12_HIST][V12_HIST_DIM]f32 = std.mem.zeroes([2][V12_HIST][V12_HIST_DIM]f32),
     hist_len: u8 = 0,
@@ -611,6 +618,70 @@ const SnapShard = struct {
     head: usize = 0,
     count: usize = 0,
 };
+
+fn isTrappingMove(m: pkmn.gen1.Move) bool {
+    return switch (m) {
+        .Wrap, .Bind, .FireSpin, .Clamp => true,
+        else => false,
+    };
+}
+
+/// Public partial-trapping hit count (0..4): 0 = not publicly trapping, 1..4 = hit #1..#4 so the trapped
+/// opponent cannot see the engine's private remaining-duration counter (`volatiles.Binding`).
+/// After hit #5 (max Gen 1 duration), resets to 0. Any switch, faint, non-trapping move, or miss resets to 0.
+fn updatePublicBinding(before: *const Battle, after: *const Battle, c0: pkmn.Choice, c1: pkmn.Choice, prev: [2]u8) [2]u8 {
+    var out: [2]u8 = .{ 0, 0 };
+    const cs = [2]pkmn.Choice{ c0, c1 };
+    for (0..2) |s| {
+        const q = 1 - s;
+        const sb = &before.sides[s];
+        const sa = &after.sides[s];
+        const fb = &before.sides[q];
+        const fa = &after.sides[q];
+        if (sb.order[0] == 0 or sa.order[0] == 0 or sb.order[0] != sa.order[0]) continue;
+        if (fb.order[0] == 0 or fa.order[0] == 0 or fb.order[0] != fa.order[0]) continue;
+        if (sa.pokemon[sa.order[0] - 1].hp == 0 or fa.pokemon[fa.order[0] - 1].hp == 0) continue;
+        const act = rnative.actOf(before, after, s, cs[s]);
+        if (!isTrappingMove(act.executed)) continue;
+        if (sb.active.volatiles.Binding) {
+            const next = prev[s] +| 1;
+            out[s] = if (next >= 5) 0 else next;
+        } else {
+            out[s] = if (sa.active.volatiles.Binding) 1 else 0;
+        }
+    }
+    return out;
+}
+
+fn publicTrapProb(uses: u8) f32 {
+    return switch (uses) {
+        1 => 1.0,
+        2 => 5.0 / 8.0,
+        3 => 2.0 / 5.0,
+        4 => 0.5,
+        else => 0.0,
+    };
+}
+
+fn setPvBinding(pv: *rnative.PvList, on: bool) void {
+    var has_idx: ?usize = null;
+    for (pv.items[0..pv.len], 0..) |x, i| {
+        if (x == .binding) {
+            has_idx = i;
+            break;
+        }
+    }
+    if (on) {
+        if (has_idx == null and pv.len < pv.items.len) {
+            pv.items[pv.len] = .binding;
+            pv.len += 1;
+        }
+    } else if (has_idx) |idx| {
+        var k = idx;
+        while (k + 1 < pv.len) : (k += 1) pv.items[k] = pv.items[k + 1];
+        pv.len -= 1;
+    }
+}
 
 fn isDamagingMove(m: pkmn.gen1.Move) bool {
     if (m == .None or m == .SKIP_TURN) return false;
@@ -980,6 +1051,7 @@ pub export fn pkrl_snap_save(env: *Env, n: u32, snap_ids: [*]const u32, game_ids
             .knowledge = game.knowledge,
             .elapsed = game.elapsed,
             .public_damage = game.public_damage,
+            .public_binding = game.public_binding,
             .turns_since_progress = game.turns_since_progress,
             .hist = game.hist,
             .hist_len = game.hist_len,
@@ -1008,6 +1080,7 @@ pub export fn pkrl_snap_restore(env: *Env, n: u32, game_ids: [*]const u32, snap_
         game.knowledge = snap.knowledge;
         game.elapsed = snap.elapsed;
         game.public_damage = snap.public_damage;
+        game.public_binding = snap.public_binding;
         game.start_turn = game.battle.turn;
         game.turn_offset = 0;
         game.turns_since_progress = snap.turns_since_progress;
@@ -1443,6 +1516,7 @@ fn stepGame(job: *Job, g: usize) !void {
     };
     game.result = result;
     for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
+    game.public_binding = updatePublicBinding(&before, &game.battle, c[0], c[1], game.public_binding);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
     recordPublicHistory(&before, &game.battle, c[0], c[1], game);
     if (result.type != .None) {
@@ -1470,6 +1544,7 @@ fn stepGame(job: *Job, g: usize) !void {
                 .knowledge = game.knowledge,
                 .elapsed = game.elapsed,
                 .public_damage = game.public_damage,
+                .public_binding = game.public_binding,
                 .turns_since_progress = game.turns_since_progress,
                 .hist = game.hist,
                 .hist_len = game.hist_len,
@@ -1563,6 +1638,7 @@ fn startGame(job: *Job, game: *Game, g: usize) !void {
             game.knowledge = snap.knowledge;
             game.elapsed = snap.elapsed;
             game.public_damage = snap.public_damage;
+            game.public_binding = snap.public_binding;
             game.start_turn = game.battle.turn;
             game.turn_offset = if (!env.paired and env.turn_offset_frac > 0 and r.float(f32) < env.turn_offset_frac) 500 + r.uintLessThan(u16, 350) else 0;
             game.turns_since_progress = snap.turns_since_progress;
@@ -1619,6 +1695,7 @@ fn startGame(job: *Job, game: *Game, g: usize) !void {
         game.knowledge = know.initial(&game.battle);
         game.elapsed = .{};
         game.public_damage = .{ 0, 0 };
+        game.public_binding = .{ 0, 0 };
         game.start_turn = 0;
     } else {
         var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
@@ -1627,6 +1704,7 @@ fn startGame(job: *Job, game: *Game, g: usize) !void {
         game.knowledge = know.initial(&game.battle);
         game.elapsed = .{};
         game.public_damage = .{ 0, 0 };
+        game.public_binding = .{ 0, 0 };
         game.start_turn = 0;
         readLog(job, game, writer.buffer[0..writer.pos]);
     }
@@ -1678,6 +1756,7 @@ fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [
     const node = &pl.nodes[slot];
     rnative.snapInto(&node.snap, env.tables, &game.battle, game.result, game.knowledge, p, last);
     node.snap.last_damage = game.public_damage[p];
+    setPvBinding(&node.snap.opp_pv, game.public_binding[1 - p] > 0);
     const parent: ?*const rnative.Node = if (pl.current == NONE) null else &pl.nodes[pl.current];
     pl.parent = pl.current;
     pl.sent = sent[p];
@@ -1689,6 +1768,7 @@ fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [
         try rnative.observe(env.tables, parent, sent[p], &node.snap, node, &slots, &input)
     else
         try rnative.observeDamage(env.tables, parent, sent[p], &node.snap, node, &slots, &input, &damage);
+    input.field[28] = publicTrapProb(game.public_binding[1 - p]);
     pl.current = slot;
     if (!decision) return;
     pl.anchor = slot;
@@ -1715,7 +1795,7 @@ fn observePlayer(job: *Job, game: *Game, p: usize, last: [2]rnative.Act, sent: [
     bufs.forced[r] = @intFromBool(pl.forced);
     bufs.first[r] = @intFromBool(pl.first);
     pl.first = false;
-    const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, game.turn_offset, p, &input);
+    const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, game.public_binding[1 - p], game.turn_offset, p, &input);
     const v12 = v12Features(env.tables, &game.battle, &game.knowledge, game.turns_since_progress, &game.hist[p], game.hist_len, p, &input);
     if (skip_dmg and env.tree_compact_f16) {
         const f16_ptr: [*]f16 = @ptrCast(@alignCast(bufs.floats));
@@ -2376,6 +2456,7 @@ fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool, skip_dmg
     var node: rnative.Node = undefined;
     rnative.snapInto(&node.snap, env.tables, &game.battle, game.result, game.knowledge, q, pl.last);
     node.snap.last_damage = game.public_damage[q];
+    setPvBinding(&node.snap.opp_pv, game.public_binding[1 - q] > 0);
     const parent: ?*const rnative.Node = if (pl.parent == NONE) null else &pl.nodes[pl.parent];
     var slots: [pkmn.CHOICES_SIZE]f32 = undefined;
     var input: rmodel.Input = .{};
@@ -2384,6 +2465,7 @@ fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool, skip_dmg
         try rnative.observe(env.tables, parent, pl.sent, &node.snap, &node, &slots, &input)
     else
         try rnative.observeDamage(env.tables, parent, pl.sent, &node.snap, &node, &slots, &input, &damage);
+    input.field[28] = publicTrapProb(game.public_binding[1 - q]);
     if (!ok) return false;
     pl.slot_choice = @splat(NONE);
     var legal: [SLOTS]u8 = @splat(0);
@@ -2409,7 +2491,7 @@ fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool, skip_dmg
         bufs.forced[i] = @intFromBool(pl.forced);
         bufs.first[i] = 0;
         bufs.n_events[i] = 0;
-        const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, game.turn_offset, q, &input);
+        const extra = extraFeatures(env, env.tables, &game.battle, &game.knowledge, &game.elapsed, game.public_binding[1 - q], game.turn_offset, q, &input);
         const v12 = v12Features(env.tables, &game.battle, &game.knowledge, game.turns_since_progress, &game.hist[q], game.hist_len, q, &input);
         if (skip_dmg and env.tree_compact_f16) {
             const f16_ptr: [*]f16 = @ptrCast(@alignCast(bufs.floats));
@@ -2562,6 +2644,7 @@ fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8
     };
     game.result = result;
     for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
+    game.public_binding = updatePublicBinding(&before, &game.battle, c[0], c[1], game.public_binding);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
     recordPublicHistory(&before, &game.battle, c[0], c[1], &game);
     readLog(job, &game, writer.buffer[0..writer.pos]);
@@ -2796,6 +2879,7 @@ fn treeStep(tj: *TreeJob, i: usize) !void {
     };
     game.result = result;
     for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
+    game.public_binding = updatePublicBinding(&before, &game.battle, c[0], c[1], game.public_binding);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
     recordPublicHistory(&before, &game.battle, c[0], c[1], game);
     if (result.type != .None or game.battle.turn > env.max_turns) {
@@ -2935,15 +3019,19 @@ pub fn hiddenInfoCheck(env: *Env, g: usize, p: usize, r: std.Random, control: bo
     pub_altered.last_damage = game.public_damage[p];
     rnative.snapInto(&a.snap, env.tables, &pub_game, game.result, k, p, pl.last);
     rnative.snapInto(&b.snap, env.tables, &pub_altered, game.result, k, p, pl.last);
+    setPvBinding(&a.snap.opp_pv, game.public_binding[q] > 0);
+    setPvBinding(&b.snap.opp_pv, game.public_binding[q] > 0);
     var ma: [DAMAGE_W]f32 = @splat(0);
     var mb: [DAMAGE_W]f32 = @splat(0);
     const da = try rnative.observeDamage(env.tables, parent, pl.sent, &a.snap, &a, &sa, &xa, &ma);
     const db = try rnative.observeDamage(env.tables, parent, pl.sent, &b.snap, &b, &sb, &xb, &mb);
+    xa.field[28] = publicTrapProb(game.public_binding[q]);
+    xb.field[28] = publicTrapProb(game.public_binding[q]);
     if (da != db or a.snap.n_legal != b.snap.n_legal) return false;
     if (!std.mem.eql(u8, std.mem.asBytes(&xa), std.mem.asBytes(&xb))) return false;
     if (!std.mem.eql(u8, std.mem.asBytes(&ma), std.mem.asBytes(&mb))) return false;
-    const ea = extraFeatures(env, env.tables, &game.battle, &k, &game.elapsed, game.turn_offset, p, &xa);
-    const eb = extraFeatures(env, env.tables, &altered, &k, &game.elapsed, game.turn_offset, p, &xb);
+    const ea = extraFeatures(env, env.tables, &game.battle, &k, &game.elapsed, game.public_binding[q], game.turn_offset, p, &xa);
+    const eb = extraFeatures(env, env.tables, &altered, &k, &game.elapsed, game.public_binding[q], game.turn_offset, p, &xb);
     if (!std.mem.eql(u8, std.mem.asBytes(&ea), std.mem.asBytes(&eb))) return false;
     const va = v12Features(env.tables, &game.battle, &k, game.turns_since_progress, &game.hist[p], game.hist_len, p, &xa);
     const vb = v12Features(env.tables, &altered, &k, game.turns_since_progress, &game.hist[p], game.hist_len, p, &xb);
