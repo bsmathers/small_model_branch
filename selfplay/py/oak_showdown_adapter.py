@@ -11,8 +11,10 @@ Zero extra dependencies beyond PyTorch, NumPy, and this repository's static Gen 
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -531,7 +533,7 @@ class ShowdownGen1State:
                                 m.rest_sleep = False
                                 m.sleep_elapsed = 0
                     slp_t = int(mp.get("sleep_turns") or 0)
-                    if m.status == 1 and slp_t > m.sleep_elapsed:
+                    if m.status == 1 and not m.rest_sleep and slp_t > m.sleep_elapsed:
                         m.sleep_elapsed = slp_t
 
                     # Revealed moves & PP usage from Showdown's moveTrack
@@ -649,9 +651,9 @@ class ShowdownGen1State:
                 act.confusion_ticks += 1
             else:
                 act.confusion_ticks = 0
-            if act.volatiles & {"binding", "lockedmove", "bide"}:
+            if act.volatiles & {"lockedmove", "bide"}:
                 act.attack_ticks += 1
-            else:
+            elif "binding" not in act.volatiles:
                 act.attack_ticks = 0
             if act.disable_move:
                 act.disable_ticks += 1
@@ -829,8 +831,13 @@ class ShowdownGen1State:
             self._turn_acted[side] = mv
             if mv in TRAPPING_MOVES and not any("[miss]" in t or "[still]" in t for t in tags):
                 self.active[side].volatiles.add("binding")
+                if from_locked:
+                    self.active[side].attack_ticks += 1
+                else:
+                    self.active[side].attack_ticks = 0
             else:
                 self.active[side].volatiles.discard("binding")
+                self.active[side].attack_ticks = 0
             if mv == "hyperbeam" and not any("[miss]" in t or "[still]" in t for t in tags):
                 self.active[side].volatiles.add("mustrecharge")
             if mv == "rest":
@@ -1004,7 +1011,7 @@ class ShowdownGen1State:
                 self._turn_cant[side] = "recharge"
             elif reason == "slp":
                 self._turn_cant[side] = "slp"
-                if sp in self.sides_mons[side]:
+                if sp in self.sides_mons[side] and not self.sides_mons[side][sp].rest_sleep:
                     self.sides_mons[side][sp].sleep_elapsed += 1
             elif reason in CANT_TO_IDX:
                 self._turn_cant[side] = reason
@@ -1593,6 +1600,8 @@ class OakShowdownAdapter:
         *,
         device: str | torch.device | None = None,
         tables_dir: str | Path = DEFAULT_TABLES_DIR,
+        temperature: float = 1.0,
+        min_prob: float = 0.1,
     ):
         import evaluate as ev  # local import keeps adapter reusable from any cwd
 
@@ -1605,6 +1614,9 @@ class OakShowdownAdapter:
                 device = torch.device("cpu")
         self.device = torch.device(device)
         self.ckpt_path = str(ckpt_path)
+        self.temperature = float(temperature)
+        self.min_prob = float(min_prob)
+        self._rng_salt = os.urandom(8).hex()
         self.model = ev.load_selfplay(self.ckpt_path, self.device)
         self.model.eval()
         self.tables = Gen1FeatureTables(tables_dir)
@@ -1770,9 +1782,13 @@ class OakShowdownAdapter:
         request: dict[str, Any] | None,
         side: str | None = None,
         live_battle: dict[str, Any] | None = None,
+        temperature: float | None = None,
+        min_prob: float | None = None,
     ) -> dict[str, Any]:
-        """Run full adapter + 19.5M OakRby5Model inference and return the argmax Showdown move."""
+        """Run full adapter + 19.5M OakRby5Model inference and sample/select a Showdown move."""
         t0 = time.perf_counter()
+        temp = self.temperature if temperature is None else float(temperature)
+        p_floor = self.min_prob if min_prob is None else float(min_prob)
         if not request:
             return {"status": "no_request", "message": "No active battle request (spectating or battle ended)."}
         if request.get("wait"):
@@ -1826,8 +1842,10 @@ class OakShowdownAdapter:
 
         pol_np, val_np, q_np, _ = self._run_model(ids_np, floats_np, legal_np, h_in)
 
-        # Exact masked softmax & strict T=0 argmax over legal slots
-        masked = np.where(legal_np > 0, pol_np, -1e9)
+        # Masked softmax at sampling temperature (T=1.0 default; T<=0 uses raw T=1 probs for display + strict argmax)
+        eff_temp = temp if temp > 0.0 else 1.0
+        scaled_logits = pol_np / eff_temp
+        masked = np.where(legal_np > 0, scaled_logits, -1e9)
         m_max = float(masked.max())
         ex = np.where(legal_np > 0, np.exp(np.clip(masked - m_max, -60.0, 0.0)), 0.0)
         probs = ex / max(float(ex.sum()), 1e-12)
@@ -1845,7 +1863,7 @@ class OakShowdownAdapter:
             fl_free[463 + 51] = 0.0
             pol_free, _, q_free, _ = self._run_model(ids_np, fl_free, legal_np, h_in)
             m_leg = legal_np[:4] > 0
-            mv_masked = np.where(m_leg, pol_free[:4], -1e9)
+            mv_masked = np.where(m_leg, pol_free[:4] / eff_temp, -1e9)
             mv_ex = np.where(m_leg, np.exp(np.clip(mv_masked - float(mv_masked.max()), -60.0, 0.0)), 0.0)
             mv_cond = mv_ex / max(float(mv_ex.sum()), 1e-12)
             stay_mass = float(probs[:4].sum())
@@ -1899,7 +1917,33 @@ class OakShowdownAdapter:
                 })
 
         policy_rows.sort(key=lambda r: (r["prob"], r["logit"]), reverse=True)
-        best = policy_rows[0]
+        argmax_row = policy_rows[0]
+
+        # Mask out actions below `min_prob` (default 0.1), renormalize, and sample at `temperature` (default 1.0).
+        # Seed deterministically per (server_salt, battle_id, rqid, turn, force_switch) so repeated HUD polls
+        # on the exact same decision never flicker while distinct turns/battles draw independent samples.
+        raw_p = np.array([max(0.0, float(r["prob"])) for r in policy_rows], dtype=np.float64)
+        if temp <= 0.0:
+            sample_p = np.zeros_like(raw_p)
+            sample_p[0] = 1.0
+            chosen_idx = 0
+        else:
+            keep = raw_p >= p_floor
+            if not bool(keep.any()):
+                keep[0] = True
+            filtered = np.where(keep, raw_p, 0.0)
+            sample_p = filtered / max(float(filtered.sum()), 1e-12)
+            seed_key = f"{self._rng_salt}|{battle_id}|{request.get('rqid')}|{state.turn}|{int(force_sw)}"
+            seed_int = int.from_bytes(hashlib.sha256(seed_key.encode("utf-8")).digest()[:8], "little")
+            rng = np.random.default_rng(seed_int)
+            chosen_idx = int(rng.choice(len(policy_rows), p=sample_p))
+
+        for idx_r, row in enumerate(policy_rows):
+            row["sample_prob"] = float(sample_p[idx_r])
+            row["masked_out"] = bool(temp > 0.0 and sample_p[idx_r] <= 0.0)
+            row["chosen"] = bool(idx_r == chosen_idx)
+
+        chosen = policy_rows[chosen_idx]
 
         return {
             "status": "ok",
@@ -1907,13 +1951,20 @@ class OakShowdownAdapter:
             "rqid": request.get("rqid"),
             "turn": state.turn,
             "force_switch": force_sw,
-            "argmax_slot": int(best["slot"]),
-            "command": best["command"],
-            "label": best["label"],
-            "showdown_type": best["type"],
-            "showdown_index": int(best["index"]),
+            "argmax_slot": int(argmax_row["slot"]),
+            "chosen_slot": int(chosen["slot"]),
+            "command": chosen["command"],
+            "label": chosen["label"],
+            "showdown_type": chosen["type"],
+            "showdown_index": int(chosen["index"]),
             "win_prob": win_prob,
             "wld": [float(v_pr[0]), float(v_pr[1]), float(v_pr[2])],
+            "sampling": {
+                "temperature": temp,
+                "min_prob": p_floor,
+                "chosen_prob": float(chosen["prob"]),
+                "chosen_sample_prob": float(chosen["sample_prob"]),
+            },
             "policy": policy_rows,
             "matchup": {
                 "own_active": state.active[viewer].species,

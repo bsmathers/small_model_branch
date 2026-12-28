@@ -189,6 +189,9 @@
 .oak-row-best {
   background: rgba(59, 130, 246, 0.14);
 }
+.oak-row-masked {
+  opacity: 0.48;
+}
 
 .oak-row-top {
   display: flex;

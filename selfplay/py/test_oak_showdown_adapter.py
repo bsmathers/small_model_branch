@@ -106,8 +106,8 @@ def test_1_full_19_5m_model_and_incremental_parity():
         ckpt = Path(td) / "v4_19_5m.pt"
         torch.save({"cfg": asdict(cfg), "ema": m.state_dict()}, ckpt)
 
-        adapter_inc = OakShowdownAdapter(ckpt, device="cpu")
-        adapter_full = OakShowdownAdapter(ckpt, device="cpu")
+        adapter_inc = OakShowdownAdapter(ckpt, device="cpu", temperature=0.0)
+        adapter_full = OakShowdownAdapter(ckpt, device="cpu", temperature=0.0)
         assert adapter_inc.n_params == 19_521_261 and adapter_inc.hist_d == 128 and adapter_inc.has_q
 
         # Turn 1
@@ -440,11 +440,47 @@ def test_4_status_boost_split_and_live_battle_regressions():
         st_cl.feed_line(ln)
     assert st_cl.sides_mons["p1"]["cloyster"].move_used.get("clamp") == 1, st_cl.sides_mons["p1"]["cloyster"].move_used
     assert "binding" in st_cl.active["p1"].volatiles
+    assert st_cl.active["p1"].attack_ticks == 2  # 0 on start + 2 continuation hits (matches DurationTicks)
     st_cl.feed_line("|turn|4")
     st_cl.feed_line("|move|p1a: Cloyster|Blizzard|p2a: Starmie")
-    assert "binding" not in st_cl.active["p1"].volatiles
+    assert "binding" not in st_cl.active["p1"].volatiles and st_cl.active["p1"].attack_ticks == 0
 
-    print("[PASS] test_4 Gen 1 spa/spd unboost, status preservation, |split|, Clamp PP/binding, and live_battle fallback verified")
+    # 5. Rest sleep must keep sleep_elapsed == 0 (matching env.zig DurationTicks .None branch)
+    st_rest = ShowdownGen1State(tables, "p1")
+    for ln in [
+        "|switch|p1a: Snorlax|Snorlax|523/523",
+        "|switch|p2a: Chansey|Chansey|100/100",
+        "|turn|1",
+        "|move|p1a: Snorlax|Rest|p1a: Snorlax",
+        "|-status|p1a: Snorlax|slp|[from] move: Rest",
+        "|turn|2",
+        "|cant|p1a: Snorlax|slp",
+    ]:
+        st_rest.feed_line(ln)
+    assert st_rest.sides_mons["p1"]["snorlax"].rest_sleep is True
+    assert st_rest.sides_mons["p1"]["snorlax"].sleep_elapsed == 0
+
+    # 6. Temperature=1.0 with min_prob=0.1 masking: never picks actions <0.1, renormalizes to 1.0, stable per rqid
+    torch.manual_seed(404)
+    cfg = OakRby5Config(d=64, layers=2, heads=4, ff=128, emb=16, pair_bias=True, extra_obs_v2=True, hist_gru_d=32, q_head=True, pp_aux=False, belief_head=False)
+    m = OakRby5Model(cfg).eval()
+    with tempfile.TemporaryDirectory() as td:
+        ckpt = Path(td) / "tiny_samp.pt"
+        torch.save({"cfg": asdict(cfg), "ema": m.state_dict()}, ckpt)
+        ad = OakShowdownAdapter(ckpt, device="cpu", temperature=1.0, min_prob=0.1)
+        log_s = ["|switch|p1a: Alakazam|Alakazam|313/313", "|switch|p2a: Starmie|Starmie|100/100", "|turn|1"]
+        req_s = _make_sample_request(rqid=11, active_idx=0)
+        out1 = ad.predict(battle_id="samp_b", log_lines=log_s, request=req_s, side="p1")
+        out2 = ad.predict(battle_id="samp_b", log_lines=log_s, request=req_s, side="p1")
+        assert out1["command"] == out2["command"], "Repeated poll of same rqid must not flicker"
+        assert abs(sum(r["sample_prob"] for r in out1["policy"]) - 1.0) < 1e-6
+        for r in out1["policy"]:
+            if r["prob"] < 0.1:
+                assert r["sample_prob"] == 0.0 and r["masked_out"] is True and r["chosen"] is False
+        chosen_rows = [r for r in out1["policy"] if r["chosen"]]
+        assert len(chosen_rows) == 1 and chosen_rows[0]["prob"] >= 0.1
+
+    print("[PASS] test_4 Gen 1 spa/spd, status, |split|, Clamp PP/ticks, Rest sleep, T=1 min_p=0.1 sampling, and live_battle verified")
 
 
 if __name__ == "__main__":

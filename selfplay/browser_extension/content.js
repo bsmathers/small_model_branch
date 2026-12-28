@@ -306,7 +306,7 @@
       <div class="oak-status" id="oak-status">Connecting to battle window...</div>
       <div class="oak-board" id="oak-board" style="display:none;"></div>
       <div class="oak-best" id="oak-best" style="display:none;">
-        <div class="oak-best-tag">ARGMAX POLICY MOVE</div>
+        <div class="oak-best-tag" id="oak-best-tag">SAMPLED MOVE (T=1, p≥10%)</div>
         <div class="oak-best-main" id="oak-best-main">—</div>
         <div class="oak-best-sub" id="oak-best-sub"></div>
         <div class="oak-winbar-wrap">
@@ -337,6 +337,7 @@
   const elStatus = hud.querySelector("#oak-status");
   const elBoard = hud.querySelector("#oak-board");
   const elBest = hud.querySelector("#oak-best");
+  const elBestTag = hud.querySelector("#oak-best-tag");
   const elBestMain = hud.querySelector("#oak-best-main");
   const elBestSub = hud.querySelector("#oak-best-sub");
   const elWinPct = hud.querySelector("#oak-win-pct");
@@ -378,11 +379,13 @@
   }
 
   function sendExecuteChoice(pred) {
+    const pol = pred.policy || [];
+    const chosenRow = pol.find((r) => r.chosen) || pol[0];
     const choice = {
       showdown_type: pred.showdown_type,
       showdown_index: pred.showdown_index,
       command: pred.command,
-      name: pred.policy && pred.policy[0] ? pred.policy[0].name : "",
+      name: chosenRow ? chosenRow.name : "",
     };
     if (!executeChoiceDirect(choice)) {
       window.postMessage({ source: SRC_CONTENT, type: "EXECUTE_CHOICE", choice }, "*");
@@ -527,11 +530,21 @@
       elBoard.style.display = "none";
     }
 
-    const best = lastPred.policy && lastPred.policy[0];
-    const pctStr = best ? `${(best.prob * 100).toFixed(1)}%` : "";
+    const pol = lastPred.policy || [];
+    const chosen = pol.find((r) => r.chosen) || pol[0];
+    const samp = lastPred.sampling || {};
+    if (elBestTag) {
+      if (samp.temperature != null && samp.temperature > 0) {
+        const minPct = Math.round(Number(samp.min_prob || 0) * 100);
+        elBestTag.textContent = `SAMPLED MOVE (T=${samp.temperature}, p≥${minPct}%)`;
+      } else {
+        elBestTag.textContent = "ARGMAX POLICY MOVE";
+      }
+    }
+    const pctStr = chosen ? `${(chosen.prob * 100).toFixed(1)}%` : "";
     elBestMain.textContent = `${lastPred.label}  [${pctStr}]`;
 
-    const qStr = best && best.q != null ? ` · Q=${(best.q * 100).toFixed(1)}%` : "";
+    const qStr = chosen && chosen.q != null ? ` · Q=${(chosen.q * 100).toFixed(1)}%` : "";
     const swTag = lastPred.force_switch ? " · FORCE SWITCH" : "";
     elBestSub.textContent = `Turn ${lastPred.turn}${swTag} · ${lastPred.command}${qStr}`;
 
@@ -539,14 +552,14 @@
     elWinPct.textContent = `${(wp * 100).toFixed(1)}%`;
     elWinFill.style.width = `${(wp * 100).toFixed(1)}%`;
 
-    const rows = (lastPred.policy || []).map((r, idx) => {
+    const rows = pol.map((r) => {
       const p = (r.prob * 100).toFixed(1);
       const q = r.q != null ? `Q ${(r.q * 100).toFixed(0)}%` : "";
-      const cls = idx === 0 ? "oak-row oak-row-best" : "oak-row";
+      const cls = r.chosen ? "oak-row oak-row-best" : r.masked_out ? "oak-row oak-row-masked" : "oak-row";
       return `
         <div class="${cls}">
           <div class="oak-row-top">
-            <span class="oak-row-name">${escapeHtml(r.label)}</span>
+            <span class="oak-row-name">${r.chosen ? "▶ " : ""}${escapeHtml(r.label)}</span>
             <span class="oak-row-val">${p}%${q ? " · " + q : ""}</span>
           </div>
           <div class="oak-bar"><div class="oak-bar-fill" style="width:${p}%"></div></div>

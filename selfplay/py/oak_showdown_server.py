@@ -62,6 +62,8 @@ def make_handler(adapter: OakShowdownAdapter, lock: threading.Lock):
                     "has_q": adapter.has_q,
                     "device": str(adapter.device),
                     "ckpt": Path(adapter.ckpt_path).name,
+                    "temperature": adapter.temperature,
+                    "min_prob": adapter.min_prob,
                 })
                 return
             self._send_json(404, {"status": "error", "message": f"Unknown route: {self.path}"})
@@ -103,8 +105,9 @@ def make_handler(adapter: OakShowdownAdapter, lock: threading.Lock):
                         ss = res.get("state_summary") or {}
                         own_s = f"{ss.get('own_active') or '?'}({ss.get('own_hp_pct', 0)}%{(' ' + ss['own_status'].upper()) if ss.get('own_status') else ''})"
                         opp_s = f"{ss.get('opp_active') or '???'}({ss.get('opp_hp_pct', 0)}%{(' ' + ss['opp_status'].upper()) if ss.get('opp_status') else ''})"
-                        top = (res.get("policy") or [{}])[0]
-                        top_s = f"{res.get('label', '?')} {top.get('prob', 0.0)*100:.1f}%"
+                        pol = res.get("policy") or [{}]
+                        chosen = next((r for r in pol if r.get("chosen")), pol[0])
+                        top_s = f"{res.get('label', '?')} {chosen.get('prob', 0.0)*100:.1f}% (sp={chosen.get('sample_prob', chosen.get('prob', 0.0))*100:.0f}%)"
                         warn_s = f" WARN={ss['warning']}" if ss.get("warning") else ""
                         sys.stderr.write(
                             f"[oak-pred] {battle_id} T{res.get('turn', 0)} log={ss.get('log_lines', 0)} "
@@ -129,8 +132,12 @@ def create_server(
     port: int = 8765,
     device: str | None = None,
     tables_dir: str | Path = DEFAULT_TABLES_DIR,
+    temperature: float = 1.0,
+    min_prob: float = 0.1,
 ) -> tuple[ThreadingHTTPServer, OakShowdownAdapter]:
-    adapter = OakShowdownAdapter(ckpt, device=device, tables_dir=tables_dir)
+    adapter = OakShowdownAdapter(
+        ckpt, device=device, tables_dir=tables_dir, temperature=temperature, min_prob=min_prob,
+    )
     lock = threading.Lock()
     httpd = ThreadingHTTPServer((host, port), make_handler(adapter, lock))
     return httpd, adapter
@@ -143,15 +150,19 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--device", default=None, help="cuda | mps | cpu (default: auto)")
     ap.add_argument("--tables", default=str(DEFAULT_TABLES_DIR))
+    ap.add_argument("--temperature", type=float, default=1.0, help="Policy sampling temperature (0 for argmax, default: 1.0)")
+    ap.add_argument("--min-prob", type=float, default=0.1, help="Mask out actions with prob < min_prob before sampling (default: 0.1)")
     args = ap.parse_args()
 
     print(f"Loading checkpoint {args.ckpt}...", flush=True)
     httpd, adapter = create_server(
         args.ckpt, host=args.host, port=args.port, device=args.device, tables_dir=args.tables,
+        temperature=args.temperature, min_prob=args.min_prob,
     )
     print(
         f"Oak Showdown Server ready on http://{args.host}:{args.port} | "
-        f"{adapter.arch} ({adapter.n_params:,} params, hist_gru_d={adapter.hist_d}, q={adapter.has_q}) on {adapter.device}",
+        f"{adapter.arch} ({adapter.n_params:,} params, hist_gru_d={adapter.hist_d}, q={adapter.has_q}, "
+        f"T={adapter.temperature}, min_p={adapter.min_prob}) on {adapter.device}",
         flush=True,
     )
     try:
