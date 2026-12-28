@@ -729,15 +729,25 @@ fn updatePublicStatusDrops(
         // Own Atk/Spe boost recomputes that stat from unmodified base (wiping burn/para drop on that stat).
         if (ba.atk > bb.atk) bd = 0;
         if (ba.spe > bb.spe) pd = 0;
-        // Own Atk/Spe unboost recomputes that stat from unmodified base then applies statusModify once.
-        if (ba.atk < bb.atk and has_brn) bd = 1;
-        if (ba.spe < bb.spe and has_par) pd = 1;
-        // Any OTHER unboost on `s` (Def/Spc/Acc) or ANY non-Rage boost by foe `q` re-applies statusModify on `s`.
-        const other_unboost = (ba.def < bb.def) or (ba.spc < bb.spc) or (ba.accuracy < bb.accuracy);
-        if (other_unboost) {
-            if (has_brn) bd = @min(8, bd + 1);
-            if (has_par) pd = @min(4, pd + 1);
+        // Unboosts on `s`: lowering Atk/Spe recomputes that stat then applies statusModify once;
+        // lowering any OTHER stat on `s` re-applies statusModify onto the existing burned Atk / paralyzed Spe.
+        const unboost_not_atk = (ba.def < bb.def) or (ba.spe < bb.spe) or (ba.spc < bb.spc) or (ba.accuracy < bb.accuracy);
+        const unboost_not_spe = (ba.atk < bb.atk) or (ba.def < bb.def) or (ba.spc < bb.spc) or (ba.accuracy < bb.accuracy);
+        if (has_brn) {
+            if (ba.atk < bb.atk) {
+                bd = 1;
+            } else if (unboost_not_atk) {
+                bd = @min(8, bd + 1);
+            }
         }
+        if (has_par) {
+            if (ba.spe < bb.spe) {
+                pd = 1;
+            } else if (unboost_not_spe) {
+                pd = @min(4, pd + 1);
+            }
+        }
+        // Any non-Rage boost by foe `q` re-applies statusModify on `s`.
         if (foe_boosted[q]) {
             if (has_brn) bd = @min(8, bd + 1);
             if (has_par) pd = @min(4, pd + 1);

@@ -871,7 +871,7 @@ class OakRby5Model(nn.Module):
             foe_team_rec_rpp = opp_mon_rec_rpp.squeeze(-1).sum(dim=-1, keepdim=True) / 64.0
             own_ctr_pers = (dmg_vs_act * own_is_ctr_mv[:, 0].to(dt)).amax(dim=-1, keepdim=True) / opp_act_hp
             opp_ctr_act_d = (dm_opp_eff[:, 0] * opp_act_norm[:, :, None]).sum(dim=1)
-            opp_ctr_pers = (opp_ctr_act_d * (opp_is_ctr_mv * opp_act_norm[:, :, None]).sum(dim=1)).amax(dim=-1, keepdim=True) / own_act_hp.clamp_min(1e-3)
+            opp_ctr_pers = (opp_ctr_act_d * (opp_is_ctr_mv.to(dt) * opp_act_norm[:, :, None]).sum(dim=1)).amax(dim=-1, keepdim=True) / own_act_hp.clamp_min(1e-3)
             own_ctr_dmg = torch.maximum((opp_last_ctr * 2.0 * own_took_dmg_v2 / opp_act_hp).clamp(0.0, 2.0), own_ctr_pers).clamp(0.0, 2.0)
             opp_ctr_dmg = torch.maximum((own_last_ctr * 2.0 * opp_took_dmg_v2 / own_act_hp.clamp_min(1e-3)).clamp(0.0, 2.0), opp_ctr_pers).clamp(0.0, 2.0)
             field_parts.extend([

@@ -57,6 +57,7 @@ qk_norm = true
 manual_attn = true
 pair_bias = true
 extra_obs_v2 = true
+status_fnt_fix = true
 hist_gru_d = 128
 q_head = true
 pp_aux = false

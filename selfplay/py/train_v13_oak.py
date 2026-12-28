@@ -2991,6 +2991,14 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 opt_loaded = True
             except Exception as e:
                 log(out_dir, f"WARNING: fresh optimizer on resume ({e})")
+        if opt_loaded and getattr(cfg, "status_fnt_fix", False) and not old_fnt_fix and hasattr(model, "status_emb"):
+            st_opt = opt.state.get(model.status_emb.weight)
+            if isinstance(st_opt, dict):
+                with torch.no_grad():
+                    if "exp_avg" in st_opt and st_opt["exp_avg"].shape[0] > 15:
+                        st_opt["exp_avg"][15].zero_()
+                    if "exp_avg_sq" in st_opt and st_opt["exp_avg_sq"].shape[0] > 15:
+                        st_opt["exp_avg_sq"][15].copy_(st_opt["exp_avg_sq"][7])
         st = ck.get("state", {})
         start_it = int(st.get("iteration", 0))
         seen = int(st.get("seen", 0))
