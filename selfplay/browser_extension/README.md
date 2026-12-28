@@ -16,3 +16,9 @@ python3 selfplay/py/oak_showdown_server.py \
 3. Click **Load unpacked** and select `selfplay/browser_extension/`
 4. Click the extension icon to verify `Connected: oak_rby5 19.5M ...`
 5. Open any Gen 1 OU battle on `https://play.pokemonshowdown.com/` — the floating HUD and gold move-button highlight appear automatically.
+
+## 3. Load the Extension in Firefox (109+)
+1. Open `about:debugging#/runtime/this-firefox`
+2. Click **Load Temporary Add-on...**
+3. Select `selfplay/browser_extension_firefox/manifest.json`
+4. Open `https://play.pokemonshowdown.com/` (if prompted for host permissions on the extension icon, click **Always allow on play.pokemonshowdown.com**).

@@ -15,6 +15,17 @@
     "default_popup": "popup.html",
     "default_title": "Oak RBY 19.5M Advisor"
   },
+  "web_accessible_resources": [
+    {
+      "resources": ["page_bridge.js"],
+      "matches": [
+        "https://play.pokemonshowdown.com/*",
+        "https://*.psim.us/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ]
+    }
+  ],
   "content_scripts": [
     {
       "matches": [

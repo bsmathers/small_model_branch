@@ -1,0 +1,50 @@
+{
+  "manifest_version": 3,
+  "name": "Oak RBY 19.5M Showdown Advisor",
+  "version": "1.0.0",
+  "description": "Reads live Gen 1 OU battle state from Pokémon Showdown, queries the local 19.5M OakRby5Model server, and displays/highlights the argmax policy move.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "oak-rby-advisor@metamon.local",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": ["storage"],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://play.pokemonshowdown.com/*",
+    "https://*.psim.us/*"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Oak RBY 19.5M Advisor"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": ["page_bridge.js"],
+      "matches": [
+        "https://play.pokemonshowdown.com/*",
+        "https://*.psim.us/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ]
+    }
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://play.pokemonshowdown.com/*",
+        "https://*.psim.us/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": ["content.js"],
+      "css": ["overlay.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}

@@ -334,14 +334,15 @@ def test_3_http_server_and_extension_files():
             httpd.shutdown()
             httpd.server_close()
 
-    # Validate browser extension files exist and manifest.json is valid MV3
-    ext_dir = HERE.parent / "browser_extension"
-    manifest = json.loads((ext_dir / "manifest.json").read_text())
-    assert manifest["manifest_version"] == 3
-    for fname in ("background.js", "page_bridge.js", "content.js", "overlay.css", "popup.html", "popup.js"):
-        assert (ext_dir / fname).is_file(), f"Missing extension file: {fname}"
+    # Validate Chrome & Firefox MV3 extension manifests and files
+    for ext_name, bg_key in (("browser_extension", "service_worker"), ("browser_extension_firefox", "scripts")):
+        ext_dir = HERE.parent / ext_name
+        manifest = json.loads((ext_dir / "manifest.json").read_text())
+        assert manifest["manifest_version"] == 3 and bg_key in manifest["background"], (ext_name, manifest["background"])
+        for fname in ("background.js", "page_bridge.js", "content.js", "overlay.css", "popup.html", "popup.js"):
+            assert (ext_dir / fname).is_file(), f"Missing extension file: {ext_dir / fname}"
 
-    print("[PASS] test_3 HTTP server (/health, /predict, /reset, CORS) + MV3 extension manifest verified")
+    print("[PASS] test_3 HTTP server (/health, /predict, /reset, CORS) + Chrome & Firefox MV3 manifests verified")
 
 
 if __name__ == "__main__":

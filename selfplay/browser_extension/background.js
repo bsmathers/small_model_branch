@@ -8,9 +8,12 @@ const DEFAULT_SETTINGS = {
   autoPlay: false,
 };
 
-async function getSettings() {
-  const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
-  return { ...DEFAULT_SETTINGS, ...stored };
+function getSettings() {
+  return new Promise((resolve) => {
+    chrome.storage.local.get(DEFAULT_SETTINGS, (stored) => {
+      resolve({ ...DEFAULT_SETTINGS, ...(stored || {}) });
+    });
+  });
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {

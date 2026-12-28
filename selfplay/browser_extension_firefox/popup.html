@@ -1,0 +1,73 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Oak RBY 19.5M Advisor</title>
+  <style>
+    body {
+      width: 280px;
+      margin: 0;
+      padding: 12px;
+      background: #0f131c;
+      color: #e8eef7;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 12px;
+    }
+    h3 { margin: 0 0 10px 0; font-size: 14px; }
+    label.field { display: block; margin-bottom: 8px; color: #b4c2d6; }
+    input[type="text"] {
+      width: 100%;
+      box-sizing: border-box;
+      margin-top: 4px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #f8fafc;
+      font-size: 12px;
+    }
+    label.chk {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin: 6px 0;
+      cursor: pointer;
+    }
+    button {
+      width: 100%;
+      margin-top: 8px;
+      padding: 7px 10px;
+      border: none;
+      border-radius: 6px;
+      background: #2563eb;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #1d4ed8; }
+    #status {
+      margin-top: 8px;
+      padding: 7px 8px;
+      border-radius: 6px;
+      background: #1e293b;
+      color: #cbd5e1;
+      font-size: 11px;
+      line-height: 1.4;
+      word-break: break-word;
+    }
+  </style>
+</head>
+<body>
+  <h3>Oak RBY 19.5M Advisor</h3>
+  <label class="field">
+    Local Server URL
+    <input type="text" id="serverUrl" value="http://127.0.0.1:8765" />
+  </label>
+  <label class="chk"><input type="checkbox" id="enabled" checked /> Show battle HUD overlay</label>
+  <label class="chk"><input type="checkbox" id="highlightButtons" checked /> Highlight argmax move button</label>
+  <label class="chk"><input type="checkbox" id="autoPlay" /> Auto-click argmax move (caution)</label>
+  <button id="saveBtn">Save &amp; Test Connection</button>
+  <div id="status">Checking server...</div>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -331,10 +331,23 @@
     );
   }
 
+  let bridgeSeen = false;
+
   window.addEventListener("message", (ev) => {
     if (ev.source !== window || !ev.data || ev.data.source !== SRC_PAGE) return;
+    bridgeSeen = true;
     if (ev.data.type === "BATTLE_STATE") {
       handleBattleState(ev.data.snap);
     }
   });
+
+  // Fallback for Firefox (or builds without manifest `world: "MAIN"`): inject page_bridge.js into MAIN world
+  setTimeout(() => {
+    if (!bridgeSeen) {
+      const s = document.createElement("script");
+      s.src = chrome.runtime.getURL("page_bridge.js");
+      s.onload = () => s.remove();
+      (document.head || document.documentElement).appendChild(s);
+    }
+  }, 150);
 })();
