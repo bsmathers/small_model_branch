@@ -421,7 +421,30 @@ def test_4_status_boost_split_and_live_battle_regressions():
     assert int(ids_fb[42]) == 0 and int(ids_fb[43]) == 1  # cloyster healthy, starmie slp (alphabetical)
     assert fl_fb[463 + 57] == 1.0  # opp_slp flag set!
 
-    print("[PASS] test_4 Gen 1 spa/spd unboost, status preservation, |split|, and live_battle fallback verified")
+    # 4. Clamp continuation hits `[from] move: Clamp` must NOT consume extra PP, and non-trapping move clears binding
+    st_cl = ShowdownGen1State(tables, "p2")
+    for ln in [
+        "|switch|p1a: Cloyster|Cloyster|100/100",
+        "|switch|p2a: Starmie|Starmie|100/100",
+        "|turn|1",
+        "|move|p1a: Cloyster|Clamp|p2a: Starmie",
+        "|-damage|p2a: Starmie|94/100",
+        "|cant|p2a: Starmie|partiallytrapped",
+        "|turn|2",
+        "|move|p1a: Cloyster|Clamp|p2a: Starmie|[from] move: Clamp",
+        "|-damage|p2a: Starmie|88/100",
+        "|turn|3",
+        "|move|p1a: Cloyster|Clamp|p2a: Starmie|[from] move: Clamp",
+        "|-damage|p2a: Starmie|82/100",
+    ]:
+        st_cl.feed_line(ln)
+    assert st_cl.sides_mons["p1"]["cloyster"].move_used.get("clamp") == 1, st_cl.sides_mons["p1"]["cloyster"].move_used
+    assert "binding" in st_cl.active["p1"].volatiles
+    st_cl.feed_line("|turn|4")
+    st_cl.feed_line("|move|p1a: Cloyster|Blizzard|p2a: Starmie")
+    assert "binding" not in st_cl.active["p1"].volatiles
+
+    print("[PASS] test_4 Gen 1 spa/spd unboost, status preservation, |split|, Clamp PP/binding, and live_battle fallback verified")
 
 
 if __name__ == "__main__":

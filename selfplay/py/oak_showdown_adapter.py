@@ -806,7 +806,13 @@ class ShowdownGen1State:
             if not mv:
                 return
             tags = parts[5:] if len(parts) > 5 else []
-            from_locked = any("[from]lockedmove" in t or "[from]move: Bide" in t for t in tags)
+            from_locked = any(
+                "[from]lockedmove" in t
+                or "[from] lockedmove" in t
+                or "[from]move: " in t
+                or "[from] move: " in t
+                for t in tags
+            )
             m = self._get_or_create_mon(side, sp)
             m.revealed = True
             if mv not in ("struggle", "recharge"):
@@ -823,6 +829,8 @@ class ShowdownGen1State:
             self._turn_acted[side] = mv
             if mv in TRAPPING_MOVES and not any("[miss]" in t or "[still]" in t for t in tags):
                 self.active[side].volatiles.add("binding")
+            else:
+                self.active[side].volatiles.discard("binding")
             if mv == "hyperbeam" and not any("[miss]" in t or "[still]" in t for t in tags):
                 self.active[side].volatiles.add("mustrecharge")
             if mv == "rest":
@@ -1779,6 +1787,12 @@ class OakShowdownAdapter:
         state, h_in = self._replay_log_to_state(battle_id, norm_log, viewer, request, force_switch=force_sw)
         used_live = state.sync_live_battle(live_battle, log_empty=(len(norm_log) == 0))
         state.sync_own_request(request)
+        # On a mid-turn forceSwitch, libpkrl has already committed the current turn's actions/faint into
+        # last_rec and v12_hist before asking for the replacement switch (before |turn|N+1 arrives).
+        if force_sw and state._seen_turn_1 and (
+            state._turn_acted["p1"] or state._turn_acted["p2"] or state._turn_fainted["p1"] or state._turn_fainted["p2"]
+        ):
+            state._commit_turn()
         state_sum = state.summary(log_lines_n=len(norm_log), used_live_fallback=used_live)
         ids_np, floats_np, own_act_mvs, reserves = state.encode(force_switch=force_sw)
         legal_np, slot_to_opt, special_cmd = map_request_legal_slots(request, own_act_mvs, reserves)
@@ -1817,6 +1831,28 @@ class OakShowdownAdapter:
         m_max = float(masked.max())
         ex = np.where(legal_np > 0, np.exp(np.clip(masked - m_max, -60.0, 0.0)), 0.0)
         probs = ex / max(float(ex.sum()), 1e-12)
+
+        # Clamp/Wrap conditional move refinement: during libpkrl self-play training, `trap_me > 0`
+        # meant Binding was guaranteed to skip our move, so the move head collapsed to uniform/slot-0
+        # noise whenever `trap_me > 0`. On Showdown, once hit #2 has passed (non-Fight individual moves
+        # offered), the trap may end on this turn — so keep the trapped stay-vs-switch mass, but
+        # distribute move probability using the conditional `trap_me = 0` forward pass!
+        is_fight_agg = any(slot_to_opt.get(s, {}).get("fight_aggregate") for s in range(4))
+        move_legal_cnt = int(legal_np[:4].sum())
+        if (not force_sw) and (not is_fight_agg) and move_legal_cnt >= 2 and float(floats_np[136 + 28]) > 0.0:
+            fl_free = floats_np.copy()
+            fl_free[136 + 28] = 0.0
+            fl_free[463 + 51] = 0.0
+            pol_free, _, q_free, _ = self._run_model(ids_np, fl_free, legal_np, h_in)
+            m_leg = legal_np[:4] > 0
+            mv_masked = np.where(m_leg, pol_free[:4], -1e9)
+            mv_ex = np.where(m_leg, np.exp(np.clip(mv_masked - float(mv_masked.max()), -60.0, 0.0)), 0.0)
+            mv_cond = mv_ex / max(float(mv_ex.sum()), 1e-12)
+            stay_mass = float(probs[:4].sum())
+            probs[:4] = stay_mass * mv_cond
+            pol_np[:4] = pol_free[:4]
+            if q_np is not None and q_free is not None:
+                q_np[:4] = q_free[:4]
 
         v_ex = np.exp(val_np - float(val_np.max()))
         v_pr = v_ex / max(float(v_ex.sum()), 1e-12)
