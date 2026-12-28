@@ -192,7 +192,17 @@ def lr_and_magnet_v13(
         magnet = power_schedule(magnet_coef, step, magnet_decay, magnet_ceil, magnet_floor)
 
     in_cooldown = cooldown_from > 0 and iteration >= cooldown_from
-    if schedule == "adaptive":
+    if schedule == "eval_plateau":
+        base_lr = float(adaptive_lr) if (adaptive_lr is not None and adaptive_lr > 0.0) else float(lr_ceil)
+        lr = max(lr_floor, min(lr_ceil, base_lr))
+        # Gentle tail cap over the final 10% of cooldown so SWA averages cleanly settled weights
+        if in_cooldown and cooldown_iters > 0:
+            prog = min(1.0, max(0.0, (iteration - cooldown_from + 1) / max(cooldown_iters, 1)))
+            if prog >= 0.90:
+                tail = (prog - 0.90) / 0.10
+                lr_cap = lr_floor + (lr - lr_floor) * max(0.0, 1.0 - tail)
+                lr = min(lr, lr_cap)
+    elif schedule == "adaptive":
         base_lr = float(adaptive_lr) if (adaptive_lr is not None and adaptive_lr > 0.0) else float(lr_ceil)
         if in_cooldown and desired_kl_end <= 0.0:
             prog = min(1.0, max(0.0, (iteration - cooldown_from + 1) / max(cooldown_iters, 1)))
@@ -1144,6 +1154,49 @@ def _format_grad_split(gs: dict[str, float]) -> str:
 # Collectors (2-lane double-buffered libpkrl with persistent _LaneWorker)
 # --------------------------------------------------------------------------- #
 
+def _mut_exp3_probs(
+    exp3: TeamExp3,
+    *,
+    above_median: bool = False,
+    warmup_rounds: int = 16000,
+) -> tuple[torch.Tensor, int]:
+    """Return `(probs [K] f32, active_count)` for mutated OU teams, optionally keeping only >median Exp3 teams."""
+    if not above_median or exp3.rounds < warmup_rounds or exp3.k <= 2:
+        return exp3.probs(), exp3.k
+    lw = exp3.log_w.double()
+    med = float(torch.median(lw).item())
+    keep = lw > med
+    n_keep = int(keep.sum().item())
+    if n_keep < max(1, exp3.k // 4):
+        top_k = max(1, exp3.k // 2)
+        idx = torch.topk(lw, top_k).indices
+        keep = torch.zeros_like(keep)
+        keep[idx] = True
+        n_keep = top_k
+    q_sub = torch.softmax(lw[keep], dim=0)
+    g = exp3.gamma
+    p_sub = (1.0 - g) * q_sub + g * (1.0 / float(n_keep))
+    p = torch.zeros(exp3.k, dtype=torch.float64)
+    p[keep] = p_sub
+    p = p / p.sum().clamp_min(1e-12)
+    return p.to(torch.float32), n_keep
+
+
+def _eval_summary_metric(summary: dict[str, float], metric: str = "all_mean") -> float:
+    """Aggregate benchmark eval summary into a single scalar score in [0, 1] for LR scheduling."""
+    if not summary:
+        return -1.0
+    if metric == "top3_mean":
+        vals = [v for k, v in summary.items() if k.startswith(("v13p_", "v11_", "base_"))]
+        if vals:
+            return float(sum(vals) / len(vals))
+    elif metric == "t0_mean":
+        vals = [v for k, v in summary.items() if k.endswith("_T=0")]
+        if vals:
+            return float(sum(vals) / len(vals))
+    return float(sum(summary.values()) / len(summary))
+
+
 class OakCollector:
     """Clean, high-throughput 2-lane libpkrl collector for v13 RL (100% latest SP or light recent pool)."""
 
@@ -1159,6 +1212,10 @@ class OakCollector:
         collect_priv: bool = True,
         team_exp3: TeamExp3 | None = None,
         exp3_env_indices: set[int] | None = None,
+        mut_exp3: TeamExp3 | None = None,
+        mut_exp3_env_idx: int = -1,
+        mut_exp3_above_median: bool = False,
+        mut_exp3_warmup_rounds: int = 16000,
     ):
         self.envs = list(envs)
         self.device = device
@@ -1169,6 +1226,11 @@ class OakCollector:
         self.collect_priv = collect_priv
         self.team_exp3 = team_exp3
         self.exp3_env_indices = set(range(len(self.envs))) if exp3_env_indices is None else set(exp3_env_indices)
+        self.mut_exp3 = mut_exp3
+        self.mut_exp3_env_idx = int(mut_exp3_env_idx)
+        self.mut_exp3_above_median = bool(mut_exp3_above_median)
+        self.mut_exp3_warmup_rounds = int(mut_exp3_warmup_rounds)
+        self.mut_active_n = mut_exp3.k if mut_exp3 is not None else 0
 
         e0 = self.envs[0]
         self.rows = [(sum(e.rows for e in self.envs[:i]), sum(e.rows for e in self.envs[:i + 1])) for i in range(len(self.envs))]
@@ -1212,12 +1274,19 @@ class OakCollector:
             e.close()
 
     def _sync_team_weights(self) -> None:
-        if self.team_exp3 is None:
-            return
-        probs = self.team_exp3.probs()
-        for i, e in enumerate(self.envs):
-            if i in self.exp3_env_indices:
-                e.set_team_weights(probs)
+        if self.team_exp3 is not None:
+            probs = self.team_exp3.probs()
+            for i, e in enumerate(self.envs):
+                if i in self.exp3_env_indices:
+                    e.set_team_weights(probs)
+        if self.mut_exp3 is not None and 0 <= self.mut_exp3_env_idx < len(self.envs):
+            m_probs, m_act = _mut_exp3_probs(
+                self.mut_exp3,
+                above_median=self.mut_exp3_above_median,
+                warmup_rounds=self.mut_exp3_warmup_rounds,
+            )
+            self.mut_active_n = m_act
+            self.envs[self.mut_exp3_env_idx].set_team_weights(m_probs)
 
     @torch.no_grad()
     def run(
@@ -1924,6 +1993,10 @@ class CompleteGameCollector:
         max_turns: int = 300,
         team_exp3: TeamExp3 | None = None,
         exp3_env_indices: set[int] | None = None,
+        mut_exp3: TeamExp3 | None = None,
+        mut_exp3_env_idx: int = -1,
+        mut_exp3_above_median: bool = False,
+        mut_exp3_warmup_rounds: int = 16000,
         eg_rescore: int = 0,
         ovo_per_step: int = 0,
         midgame_reset_frac: float = 0.0,
@@ -1943,6 +2016,11 @@ class CompleteGameCollector:
         self.act_pol_fn = act_pol_fn or (_act_v13_pol_rec if self.hist_d > 0 else _act_v13_pol)
         self.team_exp3 = team_exp3
         self.exp3_env_indices = set(range(len(self.envs))) if exp3_env_indices is None else set(exp3_env_indices)
+        self.mut_exp3 = mut_exp3
+        self.mut_exp3_env_idx = int(mut_exp3_env_idx)
+        self.mut_exp3_above_median = bool(mut_exp3_above_median)
+        self.mut_exp3_warmup_rounds = int(mut_exp3_warmup_rounds)
+        self.mut_active_n = mut_exp3.k if mut_exp3 is not None else 0
         self.eg_rescore = int(eg_rescore)
         self.ovo_per_lane = max(1, int(ovo_per_step) // max(len(self.envs), 1)) if (self.eg_rescore > 0 and ovo_per_step > 0) else 0
         self.midgame_reset_frac = float(midgame_reset_frac)
@@ -1987,12 +2065,19 @@ class CompleteGameCollector:
             e.close()
 
     def _sync_team_weights(self) -> None:
-        if self.team_exp3 is None:
-            return
-        probs = self.team_exp3.probs()
-        for i, e in enumerate(self.envs):
-            if i in self.exp3_env_indices:
-                e.set_team_weights(probs)
+        if self.team_exp3 is not None:
+            probs = self.team_exp3.probs()
+            for i, e in enumerate(self.envs):
+                if i in self.exp3_env_indices:
+                    e.set_team_weights(probs)
+        if self.mut_exp3 is not None and 0 <= self.mut_exp3_env_idx < len(self.envs):
+            m_probs, m_act = _mut_exp3_probs(
+                self.mut_exp3,
+                above_median=self.mut_exp3_above_median,
+                warmup_rounds=self.mut_exp3_warmup_rounds,
+            )
+            self.mut_active_n = m_act
+            self.envs[self.mut_exp3_env_idx].set_team_weights(m_probs)
 
     @torch.no_grad()
     def run(
@@ -2034,6 +2119,7 @@ class CompleteGameCollector:
         pool_games = 0
         turns_run = 0
         team_ids_list, team_probs_list, team_out_list = [], [], []
+        mut_ids_list, mut_probs_list, mut_out_list = [], [], []
 
         def _to(x: torch.Tensor) -> torch.Tensor:
             return x.clone() if self.device.type == "cpu" else x.to(self.device, non_blocking=True)
@@ -2075,6 +2161,15 @@ class CompleteGameCollector:
                     team_ids_list.append(et[ended_sp].clone())
                     team_probs_list.append(ep[ended_sp].clone())
                     team_out_list.append(out_h[ended_sp].clone())
+            if self.mut_exp3 is not None and i == self.mut_exp3_env_idx and n_end > 0:
+                ended_sp = ended_h.clone()
+                if pg > 0:
+                    ended_sp[:pg] = False
+                if bool(ended_sp.any()):
+                    et, ep = self.envs[i].read_ended_teams()
+                    mut_ids_list.append(et[ended_sp].clone())
+                    mut_probs_list.append(ep[ended_sp].clone())
+                    mut_out_list.append(out_h[ended_sp].clone())
             if self.plr_archives is not None and n_end > 0:
                 total_restored += self.plr_archives[i].maybe_restore_ended(
                     self.envs[i], ended_h, self.midgame_reset_frac,
@@ -2230,6 +2325,12 @@ class CompleteGameCollector:
                 torch.cat(team_ids_list, dim=0),
                 torch.cat(team_probs_list, dim=0),
                 torch.cat(team_out_list, dim=0),
+            )
+        if self.mut_exp3 is not None and mut_out_list:
+            self.mut_exp3.update(
+                torch.cat(mut_ids_list, dim=0),
+                torch.cat(mut_probs_list, dim=0),
+                torch.cat(mut_out_list, dim=0),
             )
 
         n_capped = int(self.buf.n_capped)
@@ -2865,9 +2966,12 @@ def _seed_historical_pool(
     *,
     max_iter: int,
     max_snaps: int,
+    stratified: bool = False,
 ) -> list[tuple[int, dict]]:
-    """Load up to the last `max_snaps` historical own-run `ema_<iter>.pt` checkpoints from `out_dir`.
+    """Load up to `max_snaps` historical own-run `ema_<iter>.pt` checkpoints from `out_dir`.
 
+    When `stratified=True`, spans the ENTIRE compatible run history (anchoring earliest + evenly strided
+    historical snapshots + most recent snapshots) instead of only the last `max_snaps` files.
     Strictly own-run historical self-play snapshots (`iter <= max_iter`) — NEVER loads test baselines.
     """
     if max_snaps <= 0 or not out_dir.is_dir():
@@ -2880,15 +2984,35 @@ def _seed_historical_pool(
             if it_n <= max_iter:
                 found.append((it_n, p))
     found.sort(key=lambda x: x[0])
+    if stratified and len(found) > max_snaps:
+        # Keep the newest `n_rec` snapshots plus uniformly strided older checkpoints across the whole run
+        n_rec = min(8, max(2, max_snaps // 3))
+        n_old = max_snaps - n_rec
+        older = found[:-n_rec]
+        recent = found[-n_rec:]
+        if n_old > 0 and older:
+            idxs = sorted({int(round(i * (len(older) - 1) / max(n_old - 1, 1))) for i in range(min(n_old, len(older)))})
+            chosen = [older[i] for i in idxs] + recent
+        else:
+            chosen = recent
+    else:
+        chosen = found[-max_snaps:]
+    store_bf16 = max_snaps > 12
     snaps: list[tuple[int, dict]] = []
-    for it_n, p in found[-max_snaps:]:
+    for it_n, p in chosen:
         try:
             ck = torch.load(p, map_location="cpu", weights_only=False)
             sd = ck.get("ema") or ck.get("model")
             if not isinstance(sd, dict):
                 continue
             pool_model.load_state_dict(sd, strict=True)
-            snaps.append((it_n, {k: v.detach().cpu().clone() for k, v in sd.items()}))
+            snaps.append((
+                it_n,
+                {
+                    k: (v.detach().cpu().to(torch.bfloat16) if (store_bf16 and v.is_floating_point()) else v.detach().cpu().clone())
+                    for k, v in sd.items()
+                },
+            ))
         except Exception:
             continue
     return snaps
@@ -2969,6 +3093,9 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     kl_high_streak = 0
     opt_warmup_total = 0
     opt_warmup_done = 0
+    best_bench = -1.0
+    eval_no_improve = 0
+    saved_cd_from = 0
     latest_path = out_dir / "latest.pt"
     resumed = False
 
@@ -3005,10 +3132,17 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         total_games = int(st.get("games", 0))
         if "adaptive_lr" in st and float(st["adaptive_lr"]) > 0.0:
             adaptive_lr = max(float(args.lr_floor), min(float(args.lr_ceil), float(st["adaptive_lr"])))
+        if args.lr_schedule == "eval_plateau" and float(args.lr_init) > 0.0:
+            # Cap initial eval_plateau LR at lr_init if starting fresh cooldown
+            if "best_bench" not in st or float(st.get("best_bench", -1.0)) < 0.0:
+                adaptive_lr = max(float(args.lr_floor), min(float(args.lr_init), adaptive_lr))
         kl_low_streak = int(st.get("kl_low_streak", 0))
         kl_high_streak = int(st.get("kl_high_streak", 0))
         opt_warmup_total = int(st.get("opt_warmup_total", 0))
         opt_warmup_done = int(st.get("opt_warmup_done", 0))
+        best_bench = float(st.get("best_bench", -1.0))
+        eval_no_improve = int(st.get("eval_no_improve", 0))
+        saved_cd_from = int(st.get("cooldown_from_active", 0))
         if not opt_loaded and opt_warmup_total <= 0:
             opt_warmup_total = 50
             opt_warmup_done = 0
@@ -3100,8 +3234,17 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     exp3_env_indices = set(range(len(ou_envs)))
     envs = list(ou_envs)
     seed_off = 10000
+    eff_cooldown_from = int(args.cooldown_from)
+    if eff_cooldown_from < 0:
+        eff_cooldown_from = saved_cd_from if saved_cd_from > 0 else (start_it + 1)
+    target_iterations = int(args.iterations)
+    if eff_cooldown_from > 0 and args.stop_after_cooldown:
+        target_iterations = max(target_iterations, eff_cooldown_from + int(args.cooldown_iters) - 1)
+
+    mut_exp3_env_idx = -1
     if mut_games > 0:
         from pkrl import Env as PkrlEnv
+        mut_exp3_env_idx = len(envs)
         envs.append(PkrlEnv(mut_games, env_threads, args.seed + seed_off, args.tables, (mut_dir,), max_turns=args.max_turns))
         seed_off += 10000
     if rnd_games > 0:
@@ -3123,6 +3266,24 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 team_exp3.log_w = ck_e3["log_w"].double()
                 team_exp3.rounds = int(ck_e3.get("rounds", 0))
 
+    mut_exp3 = None
+    if args.mut_exp3 and mut_exp3_env_idx >= 0:
+        mut_sizes = tuple(envs[mut_exp3_env_idx].pool_sizes_multi())
+        mut_exp3 = TeamExp3(
+            mut_sizes, (1.0,),
+            gamma=args.team_exp3_gamma, gamma_floor=args.team_exp3_floor, gamma_tau=args.team_exp3_tau,
+        )
+        if resumed:
+            ck_me3 = torch.load(latest_path, map_location="cpu", weights_only=False).get("mut_exp3")
+            if ck_me3 is not None and len(ck_me3.get("log_w", [])) == mut_exp3.k:
+                mut_exp3.log_w = ck_me3["log_w"].double()
+                mut_exp3.rounds = int(ck_me3.get("rounds", 0))
+        log(
+            out_dir,
+            f"mut_exp3 ready: k={mut_exp3.k} above_median={args.mut_exp3_above_median} "
+            f"warmup_rounds={args.mut_exp3_warmup_rounds} (resumed rounds={mut_exp3.rounds})",
+        )
+
     # R-NaD (DeepNash, Perolat et al. Science 2022) periodically refreshed frozen reference policy pi_ref
     ref_model = None
     if args.rnad_eta > 0.0:
@@ -3135,17 +3296,25 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
 
     # Optional historical self-play opponent pool (strictly own-run `ema_*.pt` snapshots; ZERO test baselines!)
     pool_snaps: list[tuple[int, dict]] = []
+    pool_wrs: list[float] = []
     pool_model = build_v13_model(cfg).to(device).eval().requires_grad_(False) if args.pool_frac > 0.0 else None
     pool_cur_iter = -1
+    pool_cur_idx = -1
     if pool_model is not None:
-        pool_snaps = _seed_historical_pool(out_dir, pool_model, max_iter=start_it, max_snaps=args.pool_size)
+        pool_snaps = _seed_historical_pool(
+            out_dir, pool_model, max_iter=start_it, max_snaps=args.pool_size,
+            stratified=bool(args.pool_stratified),
+        )
         if not pool_snaps:
             pool_snaps.append((start_it, {k: v.detach().cpu().clone() for k, v in ema.state_dict().items()}))
-        pool_model.load_state_dict(pool_snaps[-1][1])
-        pool_cur_iter = pool_snaps[-1][0]
+        pool_wrs = [0.50] * len(pool_snaps)
+        pool_cur_idx = len(pool_snaps) - 1
+        pool_model.load_state_dict(pool_snaps[pool_cur_idx][1])
+        pool_cur_iter = pool_snaps[pool_cur_idx][0]
+        p_mode = ("stratified" if args.pool_stratified else "recent") + ("+pfsp" if args.pool_pfsp else "")
         log(
             out_dir,
-            f"pool: seeded {len(pool_snaps)} historical own-run snapshots (iters={[x[0] for x in pool_snaps]}; zero test baselines)",
+            f"pool({p_mode}): seeded {len(pool_snaps)} historical own-run snapshots (iters={[x[0] for x in pool_snaps]}; zero test baselines)",
         )
 
     eval_opps = _load_eval_opponents(args.eval_opponent or [], device, out_dir=out_dir) if args.eval_opponent else []
@@ -3155,7 +3324,9 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     div_str = f" mix(ou={ou_games}/mut={mut_games}/rnd={rnd_games})" if (mut_games > 0 or rnd_games > 0) else ""
     kl_spec = f"{args.desired_kl:g}->{args.desired_kl_end:g}" if args.desired_kl_end > 0.0 else f"{args.desired_kl:g}"
     sched_str = (
-        f"adaptive(kl={kl_spec},x{args.kl_lr_factor:g},up={args.kl_up_patience},dn={args.kl_down_patience},probe={args.kl_probe_rows},lr0={adaptive_lr:.1e})"
+        f"eval_plateau(metric={args.eval_lr_metric},x{args.eval_lr_factor:g},pat={args.eval_lr_patience},d={args.eval_lr_min_delta:g},lr0={adaptive_lr:.1e},floor={args.lr_floor:.1e},cd={eff_cooldown_from}+{args.cooldown_iters})"
+        if args.lr_schedule == "eval_plateau"
+        else f"adaptive(kl={kl_spec},x{args.kl_lr_factor:g},up={args.kl_up_patience},dn={args.kl_down_patience},probe={args.kl_probe_rows},lr0={adaptive_lr:.1e})"
         if args.lr_schedule == "adaptive"
         else f"{args.lr_schedule}(s0={args.start_step:g})"
     )
@@ -3186,6 +3357,9 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             envs, device, cfg,
             act_full_fn=act_full_fn, act_pol_fn=act_pol_fn, at_cap=args.at_cap, max_turns=args.max_turns,
             team_exp3=team_exp3, exp3_env_indices=exp3_env_indices,
+            mut_exp3=mut_exp3, mut_exp3_env_idx=mut_exp3_env_idx,
+            mut_exp3_above_median=bool(args.mut_exp3_above_median),
+            mut_exp3_warmup_rounds=int(args.mut_exp3_warmup_rounds),
             eg_rescore=args.eg_rescore, ovo_per_step=args.ovo_per_step,
             midgame_reset_frac=args.midgame_reset_frac,
             midgame_cap=args.midgame_cap,
@@ -3202,6 +3376,9 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             act_full_fn=act_full_fn, act_pol_fn=act_pol_fn,
             collect_priv=(cfg.belief_head and args.bel_w > 0.0),
             team_exp3=team_exp3, exp3_env_indices=exp3_env_indices,
+            mut_exp3=mut_exp3, mut_exp3_env_idx=mut_exp3_env_idx,
+            mut_exp3_above_median=bool(args.mut_exp3_above_median),
+            mut_exp3_warmup_rounds=int(args.mut_exp3_warmup_rounds),
         )
     gen = torch.Generator(device=device).manual_seed(args.seed + 10000 + start_it)
     gpu_mon = GpuMonitor(device) if device.type == "cuda" else None
@@ -3215,15 +3392,19 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     signal.signal(signal.SIGINT, _on_sig)
 
     try:
-        # Iter-0 baseline eval when starting fresh
-        if start_it == 0 and eval_opps and args.eval_every > 0:
-            run_eval_suite(
-                ema, eval_opps, iteration=0, games=args.eval_games,
+        # Iter-0 baseline eval when starting fresh, or anchor eval when starting eval_plateau cooldown
+        if eval_opps and args.eval_every > 0 and (start_it == 0 or (args.lr_schedule == "eval_plateau" and best_bench < 0.0)):
+            ev_sum0 = run_eval_suite(
+                ema, eval_opps, iteration=start_it, games=args.eval_games,
                 tables=args.tables, teams=teams, shares=shares, threads=n_threads,
                 device=device, amp=amp, eval_jsonl=eval_jsonl, out_dir=out_dir,
             )
+            if args.lr_schedule == "eval_plateau" and ev_sum0:
+                best_bench = _eval_summary_metric(ev_sum0, args.eval_lr_metric)
+                eval_no_improve = 0
+                log(out_dir, f"eval_plateau anchor at iter {start_it}: {args.eval_lr_metric}={100.0*best_bench:.2f}% | lr={adaptive_lr:.2e}")
 
-        for it in range(start_it + 1, args.iterations + 1):
+        for it in range(start_it + 1, target_iterations + 1):
             if stop_flag["stop"]:
                 break
 
@@ -3232,9 +3413,14 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 ref_model.load_state_dict(ema.state_dict())
                 log(out_dir, f"R-NaD: refreshed frozen pi_ref <- ema at iter {it} (eta={args.rnad_eta:g})")
 
-            # Optional recent opponent pool rotation
+            # Historical own-run opponent pool rotation (uniform or PFSP weighted by (1 - wr)^2 + 0.05)
             if pool_model is not None and pool_snaps and it % max(args.pool_switch_every, 1) == 0:
-                pick_i = int(torch.randint(len(pool_snaps), (1,), generator=gen, device=device).item())
+                if args.pool_pfsp and len(pool_wrs) == len(pool_snaps):
+                    w_pf = torch.tensor([(max(0.0, 1.0 - wr) ** 2) + 0.05 for wr in pool_wrs], dtype=torch.float32, device=device)
+                    pick_i = int(torch.multinomial(w_pf / w_pf.sum(), 1, generator=gen).item())
+                else:
+                    pick_i = int(torch.randint(len(pool_snaps), (1,), generator=gen, device=device).item())
+                pool_cur_idx = pick_i
                 pool_cur_iter, sd_pick = pool_snaps[pick_i]
                 pool_model.load_state_dict(sd_pick)
 
@@ -3428,7 +3614,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 magnet_coef=args.magnet_coef, magnet_decay=args.magnet_decay,
                 magnet_ceil=args.magnet_ceil, magnet_floor=args.magnet_floor,
                 magnet_fixed=args.magnet_fixed,
-                cooldown_from=args.cooldown_from, cooldown_iters=args.cooldown_iters,
+                cooldown_from=eff_cooldown_from, cooldown_iters=args.cooldown_iters,
             )
             in_opt_warmup = opt_warmup_total > 0 and opt_warmup_done < opt_warmup_total
             if in_opt_warmup:
@@ -3788,14 +3974,38 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             jepa_valid_all = None
             f_tgt_v_full = None
 
-            # Optional recent pool snapshot update
+            # Optional historical own-run pool snapshot update (+ PFSP winrate tracking)
             pool_str = ""
             if pool_model is not None:
+                pwr_f = (cstats["pool_wins"] / max(cstats["pool_games"], 1)) if cstats["pool_games"] > 0 else 0.5
+                if cstats["pool_games"] > 0 and 0 <= pool_cur_idx < len(pool_wrs):
+                    pool_wrs[pool_cur_idx] = 0.75 * pool_wrs[pool_cur_idx] + 0.25 * float(pwr_f)
                 if it % max(args.pool_every, 1) == 0:
-                    pool_snaps.append((it, {k: v.detach().cpu().clone() for k, v in ema.state_dict().items()}))
+                    store_bf16 = args.pool_size > 12
+                    sd_new = {
+                        k: (v.detach().cpu().to(torch.bfloat16) if (store_bf16 and v.is_floating_point()) else v.detach().cpu().clone())
+                        for k, v in ema.state_dict().items()
+                    }
+                    pool_snaps.append((it, sd_new))
+                    pool_wrs.append(0.50)
                     if len(pool_snaps) > args.pool_size:
-                        pool_snaps = pool_snaps[-args.pool_size:]
-                pwr = (100.0 * cstats["pool_wins"] / max(cstats["pool_games"], 1)) if cstats["pool_games"] > 0 else 50.0
+                        if args.pool_stratified and len(pool_snaps) > 3:
+                            # Evict the interior snapshot with the smallest iter-gap so full run depth is preserved
+                            evict_i = min(
+                                range(1, len(pool_snaps) - 1),
+                                key=lambda j: pool_snaps[j + 1][0] - pool_snaps[j - 1][0],
+                            )
+                            pool_snaps.pop(evict_i)
+                            pool_wrs.pop(evict_i)
+                            if pool_cur_idx == evict_i:
+                                pool_cur_idx = -1
+                            elif pool_cur_idx > evict_i:
+                                pool_cur_idx -= 1
+                        else:
+                            pool_snaps = pool_snaps[-args.pool_size:]
+                            pool_wrs = pool_wrs[-args.pool_size:]
+                            pool_cur_idx = max(-1, pool_cur_idx - 1)
+                pwr = 100.0 * pwr_f
                 pool_str = f" | pool(n={len(pool_snaps)},s{pool_cur_iter}:{pwr:.0f}%/{cstats['pool_games']}g)"
 
             eg_str = ""
@@ -3810,6 +4020,11 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             exp3_str = ""
             if team_exp3 is not None:
                 exp3_str = f" | exp3(Neff={team_exp3.effective_n():,.0f},g={team_exp3.gamma:.2f})"
+            if mut_exp3 is not None:
+                if args.mut_exp3_above_median and mut_exp3.rounds < args.mut_exp3_warmup_rounds:
+                    exp3_str += f" | mut_exp3(warm={mut_exp3.rounds}/{args.mut_exp3_warmup_rounds})"
+                else:
+                    exp3_str += f" | mut_exp3(top={col.mut_active_n}/{mut_exp3.k},Neff={mut_exp3.effective_n():,.0f})"
 
             avg = {k: v / max(opt_steps, 1) for k, v in sums.items()}
 
@@ -3819,7 +4034,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             kl_ctrl = max(kl_iter, 0.5 * kl_step)
             use_kl_cd = args.lr_schedule == "adaptive" and args.desired_kl_end > 0.0
             cur_dkl = effective_desired_kl(
-                it, args.desired_kl, args.desired_kl_end, args.cooldown_from, args.cooldown_iters,
+                it, args.desired_kl, args.desired_kl_end, eff_cooldown_from, args.cooldown_iters,
             )
             if in_opt_warmup and opt_steps > 0:
                 opt_warmup_done += 1
@@ -3889,15 +4104,53 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                         f"ece_iso {cal['ece_iso']:.4f} | skill {cal['skill']:.4f}",
                     )
 
+            cd_last = bool(args.stop_after_cooldown and eff_cooldown_from > 0 and it >= eff_cooldown_from + args.cooldown_iters - 1)
+            if eval_opps and args.eval_every > 0 and (it % args.eval_every == 0 or cd_last):
+                ev_sum = run_eval_suite(
+                    ema, eval_opps, iteration=it, games=args.eval_games,
+                    tables=args.tables, teams=teams, shares=shares, threads=n_threads,
+                    device=device, amp=amp, eval_jsonl=eval_jsonl, out_dir=out_dir,
+                )
+                if args.lr_schedule == "eval_plateau" and ev_sum and not cd_last:
+                    bench_cur = _eval_summary_metric(ev_sum, args.eval_lr_metric)
+                    if best_bench < 0.0:
+                        best_bench = bench_cur
+                        eval_no_improve = 0
+                        log(out_dir, f"eval_plateau anchor iter {it}: {args.eval_lr_metric}={100.0*bench_cur:.2f}% | lr={adaptive_lr:.2e}")
+                    elif bench_cur >= best_bench + float(args.eval_lr_min_delta):
+                        best_bench = bench_cur
+                        eval_no_improve = 0
+                        log(out_dir, f"eval_plateau NEW BEST iter {it}: {args.eval_lr_metric}={100.0*bench_cur:.2f}% | holding lr={adaptive_lr:.2e}")
+                    else:
+                        eval_no_improve += 1
+                        big_drop = (best_bench - bench_cur) >= float(args.eval_lr_drop_thresh)
+                        if eval_no_improve >= int(args.eval_lr_patience) or big_drop:
+                            old_lr = adaptive_lr
+                            adaptive_lr = max(float(args.lr_floor), adaptive_lr * float(args.eval_lr_factor))
+                            eval_no_improve = 0
+                            reason = "drop" if big_drop else "plateau"
+                            log(
+                                out_dir,
+                                f"eval_plateau LR step ({reason}) iter {it}: {args.eval_lr_metric}={100.0*bench_cur:.2f}% "
+                                f"(best={100.0*best_bench:.2f}%) | lr {old_lr:.2e} -> {adaptive_lr:.2e}",
+                            )
+                        else:
+                            log(
+                                out_dir,
+                                f"eval_plateau hold iter {it}: {args.eval_lr_metric}={100.0*bench_cur:.2f}% "
+                                f"(best={100.0*best_bench:.2f}%, wait {eval_no_improve}/{args.eval_lr_patience}) | lr={adaptive_lr:.2e}",
+                            )
+
             state = {
                 "iteration": it, "seen": seen, "games": total_games,
                 "sched_step": sched_step, "adaptive_lr": adaptive_lr,
                 "kl_low_streak": kl_low_streak, "kl_high_streak": kl_high_streak,
                 "opt_warmup_total": opt_warmup_total, "opt_warmup_done": opt_warmup_done,
+                "best_bench": best_bench, "eval_no_improve": eval_no_improve,
+                "cooldown_from_active": eff_cooldown_from,
             }
-            cd_last = bool(args.stop_after_cooldown and args.cooldown_from > 0 and it >= args.cooldown_from + args.cooldown_iters - 1)
             save_every_cur = args.cooldown_save_every if in_cd else args.save_every
-            save_ckpt = (it % save_every_cur == 0 or it == args.iterations or cd_last)
+            save_ckpt = (it % save_every_cur == 0 or it == target_iterations or cd_last)
             if save_ckpt:
                 atomic_save({"cfg": asdict(cfg), "model": ema.state_dict(), "state": state}, out_dir / f"ema_{it}.pt")
             if it % 20 == 0 or save_ckpt:
@@ -3910,18 +4163,13 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 }
                 if team_exp3 is not None:
                     payload["team_exp3"] = {"log_w": team_exp3.log_w.cpu(), "rounds": team_exp3.rounds}
+                if mut_exp3 is not None:
+                    payload["mut_exp3"] = {"log_w": mut_exp3.log_w.cpu(), "rounds": mut_exp3.rounds}
                 if ref_model is not None:
                     payload["ref_model"] = ref_model.state_dict()
                 atomic_save(payload, latest_path)
                 if save_ckpt:
                     atomic_save(payload, out_dir / f"latest_{it}.pt")
-
-            if eval_opps and args.eval_every > 0 and (it % args.eval_every == 0 or cd_last):
-                run_eval_suite(
-                    ema, eval_opps, iteration=it, games=args.eval_games,
-                    tables=args.tables, teams=teams, shares=shares, threads=n_threads,
-                    device=device, amp=amp, eval_jsonl=eval_jsonl, out_dir=out_dir,
-                )
 
             if cd_last:
                 log(out_dir, f"cooldown complete at iter {it}; stopping cleanly.")
@@ -3933,6 +4181,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 "iteration": last_done_it, "seen": seen, "games": total_games,
                 "adaptive_lr": adaptive_lr, "kl_low_streak": kl_low_streak, "kl_high_streak": kl_high_streak,
                 "opt_warmup_total": opt_warmup_total, "opt_warmup_done": opt_warmup_done,
+                "best_bench": best_bench, "eval_no_improve": eval_no_improve,
+                "cooldown_from_active": eff_cooldown_from,
             }
             payload = {
                 "cfg": asdict(cfg), "model": model.state_dict(), "ema": ema.state_dict(),
@@ -3940,6 +4190,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             }
             if team_exp3 is not None:
                 payload["team_exp3"] = {"log_w": team_exp3.log_w.cpu(), "rounds": team_exp3.rounds}
+            if mut_exp3 is not None:
+                payload["mut_exp3"] = {"log_w": mut_exp3.log_w.cpu(), "rounds": mut_exp3.rounds}
             if ref_model is not None:
                 payload["ref_model"] = ref_model.state_dict()
             atomic_save(payload, latest_path)
@@ -3957,6 +4209,7 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "teams_a", "teams_b", "teams_c", "shares",
         "team_exp3", "team_exp3_gamma", "team_exp3_floor", "team_exp3_tau",
         "mutated_teams", "mutated_frac", "random_teams", "random_frac",
+        "mut_exp3", "mut_exp3_above_median", "mut_exp3_warmup_rounds",
         "diverse_auto_generate", "diverse_n_mutated", "diverse_n_random",
     },
     "arch": {
@@ -3979,6 +4232,7 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "midgame_min_turn", "midgame_min_alive", "midgame_max_alive",
         "optimizer", "weight_decay", "muon_lr_ratio", "max_grad_norm",
         "lr_schedule", "start_step", "schedule_decisions", "lr_coef", "lr_decay", "lr_init", "lr_ceil", "lr_floor", "lr_warmup_iters",
+        "eval_lr_factor", "eval_lr_patience", "eval_lr_min_delta", "eval_lr_drop_thresh", "eval_lr_metric",
         "desired_kl", "desired_kl_end", "kl_lr_factor", "kl_high_mult", "kl_low_mult",
         "kl_up_patience", "kl_down_patience", "kl_probe_rows",
         "magnet_kind", "magnet_coef", "magnet_decay", "magnet_ceil", "magnet_floor", "magnet_fixed",
@@ -3987,7 +4241,7 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "gamma", "td_lambda", "gae_lambda", "timeout_loss", "adv_winsor", "adv_target_rms",
         "adv_filt_mode", "val_unfiltered", "q_spread_keep", "q_spread_floor", "q_spread_warmup",
         "ht_top_frac", "ht_low_frac", "adv_filt_rate", "adv_filt_thresh",
-        "pool_frac", "pool_size", "pool_every", "pool_switch_every",
+        "pool_frac", "pool_size", "pool_every", "pool_switch_every", "pool_stratified", "pool_pfsp",
         "ema", "iterations", "save_every", "log_grad_split_every", "val_cal_every",
         "cooldown_from", "cooldown_iters", "cooldown_save_every", "stop_after_cooldown", "swa_last",
     },
@@ -4039,6 +4293,7 @@ def load_v13_config(path: str | Path, mode: str) -> tuple[dict, dict]:
         "teams_a", "teams_b", "teams_c", "shares",
         "team_exp3", "team_exp3_gamma", "team_exp3_floor", "team_exp3_tau",
         "mutated_teams", "mutated_frac", "random_teams", "random_frac",
+        "mut_exp3", "mut_exp3_above_median", "mut_exp3_warmup_rounds",
         "diverse_auto_generate", "diverse_n_mutated", "diverse_n_random",
     ):
         if k in tm:
@@ -4193,7 +4448,12 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--microbatch", type=int, default=4096)
     ap.add_argument("--max-grad-norm", type=float, default=0.267)
 
-    ap.add_argument("--lr-schedule", choices=["oak", "wsd", "adaptive"], default="oak")
+    ap.add_argument("--lr-schedule", choices=["oak", "wsd", "adaptive", "eval_plateau"], default="oak")
+    ap.add_argument("--eval-lr-factor", type=float, default=0.65)
+    ap.add_argument("--eval-lr-patience", type=int, default=1)
+    ap.add_argument("--eval-lr-min-delta", type=float, default=0.002)
+    ap.add_argument("--eval-lr-drop-thresh", type=float, default=0.008)
+    ap.add_argument("--eval-lr-metric", choices=["all_mean", "top3_mean", "t0_mean"], default="all_mean")
     ap.add_argument("--start-step", type=float, default=50.0)
     ap.add_argument("--schedule-decisions", type=float, default=5e6)
     ap.add_argument("--lr-coef", type=float, default=0.003)
@@ -4256,18 +4516,23 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--adv-filt-rate", type=float, default=0.50)
     ap.add_argument("--adv-filt-thresh", type=float, default=0.0)
 
-    # Optional light recent opponent pool (default 0.0 = 100% latest SP exact oak)
+    # Optional historical own-run opponent pool (default 0.0 = 100% latest SP exact oak)
     ap.add_argument("--pool-frac", type=float, default=0.0)
     ap.add_argument("--pool-size", type=int, default=8)
     ap.add_argument("--pool-every", type=int, default=50)
     ap.add_argument("--pool-switch-every", type=int, default=2)
+    ap.add_argument("--pool-stratified", action="store_true", default=False)
+    ap.add_argument("--pool-pfsp", action="store_true", default=False)
 
-    # TeamExp3
+    # TeamExp3 (OU + optional above-median Exp3 on mutated OU pool)
     ap.add_argument("--team-exp3", action="store_true", default=True)
     ap.add_argument("--no-team-exp3", action="store_false", dest="team_exp3")
     ap.add_argument("--team-exp3-gamma", type=float, default=0.20)
     ap.add_argument("--team-exp3-floor", type=float, default=0.08)
     ap.add_argument("--team-exp3-tau", type=float, default=200000.0)
+    ap.add_argument("--mut-exp3", action="store_true", default=False)
+    ap.add_argument("--mut-exp3-above-median", action="store_true", default=False)
+    ap.add_argument("--mut-exp3-warmup-rounds", type=int, default=16000)
 
     # EMA, cooldown, logging, evals, runtime
     ap.add_argument("--ema", type=float, default=0.98)
