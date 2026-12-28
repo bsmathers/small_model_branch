@@ -1273,6 +1273,17 @@ class OakCollector:
         for e in self.envs:
             e.close()
 
+    def on_pool_switch(self) -> None:
+        """Reset opponent GRU state and mark in-flight pool games dirty so carry-over finishes don't pollute PFSP."""
+        if self.h_opp is not None:
+            for ho in self.h_opp:
+                ho.zero_()
+        if self._has_run:
+            for i, raw in enumerate(self.obs):
+                # Freshly reset slots (first=1) start 100% clean vs the new opponent; mid-game slots are carry-overs.
+                in_flight = ~(raw["first"][0::2].bool())
+                self._pool_dirty[i].copy_(in_flight)
+
     def _sync_team_weights(self) -> None:
         if self.team_exp3 is not None:
             probs = self.team_exp3.probs()
@@ -2040,6 +2051,8 @@ class CompleteGameCollector:
         self._pending_eg: list[tuple[dict[str, torch.Tensor], torch.Tensor] | None] = [None] * len(self.envs)
         self.h = [torch.zeros((e.rows, self.hist_d), dtype=torch.float32, device=device) for e in self.envs] if self.hist_d > 0 else None
         self.h_opp = [torch.zeros((e.rows, self.hist_d), dtype=torch.float32, device=device) for e in self.envs] if self.hist_d > 0 else None
+        self._pool_dirty = [torch.zeros(g1 - g0, dtype=torch.bool) for (g0, g1) in self.gm]
+        self._has_run = False
         self._plr_rng = np.random.default_rng(int(seed) + 314159)
         if self.midgame_reset_frac > 0.0:
             self.plr_archives = [
@@ -2063,6 +2076,17 @@ class CompleteGameCollector:
             w.close()
         for e in self.envs:
             e.close()
+
+    def on_pool_switch(self) -> None:
+        """Reset opponent GRU state and mark in-flight pool games dirty so carry-over finishes don't pollute PFSP."""
+        if self.h_opp is not None:
+            for ho in self.h_opp:
+                ho.zero_()
+        if self._has_run:
+            for i, raw in enumerate(self.obs):
+                # Freshly reset slots (first=1) start 100% clean vs the new opponent; mid-game slots are carry-overs.
+                in_flight = ~(raw["first"][0::2].bool())
+                self._pool_dirty[i].copy_(in_flight)
 
     def _sync_team_weights(self) -> None:
         if self.team_exp3 is not None:
@@ -2148,9 +2172,14 @@ class CompleteGameCollector:
             if pg > 0 and n_end > 0:
                 pe = ended_h[:pg]
                 if bool(pe.any()):
-                    po = out_h[:pg][pe].float()  # learner is P1 -> +1 win, 0 draw, -1 loss
-                    pool_wins += float((0.5 * (po + 1.0)).sum())
-                    pool_games += int(pe.sum())
+                    dirty_i = self._pool_dirty[i][:pg]
+                    clean_pe = pe & (~dirty_i)
+                    if bool(clean_pe.any()):
+                        po = out_h[:pg][clean_pe].float()  # learner is P1 -> +1 win, 0 draw, -1 loss
+                        pool_wins += float((0.5 * (po + 1.0)).sum())
+                        pool_games += int(clean_pe.sum())
+                    # Ended games auto-reset to turn 0, so the next game in each ended slot is 100% clean.
+                    dirty_i[pe] = False
             if self.team_exp3 is not None and i in self.exp3_env_indices and n_end > 0:
                 # Keep TeamExp3 unbiased by updating strictly on symmetric self-play games (g >= pg)
                 ended_sp = ended_h.clone()
@@ -2319,6 +2348,7 @@ class CompleteGameCollector:
         for i in range(len(self.envs)):
             if self._pending[i]:
                 _finish_pending(i)
+        self._has_run = True
 
         if self.team_exp3 is not None and team_out_list:
             self.team_exp3.update(
@@ -2415,6 +2445,17 @@ class DistillCollectorV13:
             w.close()
         for e in self.envs:
             e.close()
+
+    def on_pool_switch(self) -> None:
+        """Reset opponent GRU state and mark in-flight pool games dirty so carry-over finishes don't pollute PFSP."""
+        if self.h_opp is not None:
+            for ho in self.h_opp:
+                ho.zero_()
+        if self._has_run:
+            for i, raw in enumerate(self.obs):
+                # Freshly reset slots (first=1) start 100% clean vs the new opponent; mid-game slots are carry-overs.
+                in_flight = ~(raw["first"][0::2].bool())
+                self._pool_dirty[i].copy_(in_flight)
 
     @torch.no_grad()
     def run(
@@ -2967,6 +3008,7 @@ def _seed_historical_pool(
     max_iter: int,
     max_snaps: int,
     stratified: bool = False,
+    stats_out: dict[str, int] | None = None,
 ) -> list[tuple[int, dict]]:
     """Load up to `max_snaps` historical own-run `ema_<iter>.pt` checkpoints from `out_dir`.
 
@@ -2974,6 +3016,8 @@ def _seed_historical_pool(
     historical snapshots + most recent snapshots) instead of only the last `max_snaps` files.
     Strictly own-run historical self-play snapshots (`iter <= max_iter`) — NEVER loads test baselines.
     """
+    if stats_out is not None:
+        stats_out["fnt_migrated"] = 0
     if max_snaps <= 0 or not out_dir.is_dir():
         return []
     found: list[tuple[int, Path]] = []
@@ -2998,13 +3042,23 @@ def _seed_historical_pool(
     else:
         chosen = found[-max_snaps:]
     store_bf16 = max_snaps > 12
+    pool_wants_fnt_fix = bool(getattr(getattr(pool_model, "cfg", None), "status_fnt_fix", False))
     snaps: list[tuple[int, dict]] = []
+    n_fnt_migrated = 0
     for it_n, p in chosen:
         try:
             ck = torch.load(p, map_location="cpu", weights_only=False)
             sd = ck.get("ema") or ck.get("model")
             if not isinstance(sd, dict):
                 continue
+            old_fnt_fix = bool((ck.get("cfg") or {}).get("status_fnt_fix", False))
+            if pool_wants_fnt_fix and not old_fnt_fix and "status_emb.weight" in sd:
+                sd = dict(sd)
+                w = sd["status_emb.weight"].detach().clone()
+                if w.shape[0] > 15:
+                    w[15].copy_(w[7])
+                    n_fnt_migrated += 1
+                sd["status_emb.weight"] = w
             pool_model.load_state_dict(sd, strict=True)
             snaps.append((
                 it_n,
@@ -3015,6 +3069,8 @@ def _seed_historical_pool(
             ))
         except Exception:
             continue
+    if stats_out is not None:
+        stats_out["fnt_migrated"] = n_fnt_migrated
     return snaps
 
 
@@ -3301,10 +3357,12 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     pool_cur_iter = -1
     pool_cur_idx = -1
     if pool_model is not None:
+        pool_seed_stats: dict[str, int] = {}
         pool_snaps = _seed_historical_pool(
             out_dir, pool_model, max_iter=start_it, max_snaps=args.pool_size,
-            stratified=bool(args.pool_stratified),
+            stratified=bool(args.pool_stratified), stats_out=pool_seed_stats,
         )
+        pool_fnt_mig = int(pool_seed_stats.get("fnt_migrated", 0))
         if not pool_snaps:
             pool_snaps.append((start_it, {k: v.detach().cpu().clone() for k, v in ema.state_dict().items()}))
         pool_wrs = [0.50] * len(pool_snaps)
@@ -3312,9 +3370,10 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         pool_model.load_state_dict(pool_snaps[pool_cur_idx][1])
         pool_cur_iter = pool_snaps[pool_cur_idx][0]
         p_mode = ("stratified" if args.pool_stratified else "recent") + ("+pfsp" if args.pool_pfsp else "")
+        mig_s = f", migrated_fnt={pool_fnt_mig}" if pool_fnt_mig > 0 else ""
         log(
             out_dir,
-            f"pool({p_mode}): seeded {len(pool_snaps)} historical own-run snapshots (iters={[x[0] for x in pool_snaps]}; zero test baselines)",
+            f"pool({p_mode}): seeded {len(pool_snaps)} historical own-run snapshots (iters={[x[0] for x in pool_snaps]}{mig_s}; zero test baselines)",
         )
 
     eval_opps = _load_eval_opponents(args.eval_opponent or [], device, out_dir=out_dir) if args.eval_opponent else []
@@ -3415,6 +3474,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
 
             # Historical own-run opponent pool rotation (uniform or PFSP weighted by (1 - wr)^2 + 0.05)
             if pool_model is not None and pool_snaps and it % max(args.pool_switch_every, 1) == 0:
+                prev_pool_iter = pool_cur_iter
                 if args.pool_pfsp and len(pool_wrs) == len(pool_snaps):
                     w_pf = torch.tensor([(max(0.0, 1.0 - wr) ** 2) + 0.05 for wr in pool_wrs], dtype=torch.float32, device=device)
                     pick_i = int(torch.multinomial(w_pf / w_pf.sum(), 1, generator=gen).item())
@@ -3422,7 +3482,10 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     pick_i = int(torch.randint(len(pool_snaps), (1,), generator=gen, device=device).item())
                 pool_cur_idx = pick_i
                 pool_cur_iter, sd_pick = pool_snaps[pick_i]
-                pool_model.load_state_dict(sd_pick)
+                if pool_cur_iter != prev_pool_iter:
+                    pool_model.load_state_dict(sd_pick)
+                    if hasattr(col, "on_pool_switch"):
+                        col.on_pool_switch()
 
             t0 = time.perf_counter()
             t0_w = time.time()
@@ -3977,9 +4040,12 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             # Optional historical own-run pool snapshot update (+ PFSP winrate tracking)
             pool_str = ""
             if pool_model is not None:
-                pwr_f = (cstats["pool_wins"] / max(cstats["pool_games"], 1)) if cstats["pool_games"] > 0 else 0.5
-                if cstats["pool_games"] > 0 and 0 <= pool_cur_idx < len(pool_wrs):
-                    pool_wrs[pool_cur_idx] = 0.75 * pool_wrs[pool_cur_idx] + 0.25 * float(pwr_f)
+                n_pg = int(cstats["pool_games"])
+                pwr_f = (cstats["pool_wins"] / n_pg) if n_pg > 0 else 0.5
+                if n_pg > 0 and 0 <= pool_cur_idx < len(pool_wrs):
+                    # Scale EMA step down on low-count switch iters so small samples don't swing PFSP
+                    alpha_wr = 0.25 * min(1.0, n_pg / 500.0)
+                    pool_wrs[pool_cur_idx] = (1.0 - alpha_wr) * pool_wrs[pool_cur_idx] + alpha_wr * float(pwr_f)
                 if it % max(args.pool_every, 1) == 0:
                     store_bf16 = args.pool_size > 12
                     sd_new = {
@@ -4005,8 +4071,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                             pool_snaps = pool_snaps[-args.pool_size:]
                             pool_wrs = pool_wrs[-args.pool_size:]
                             pool_cur_idx = max(-1, pool_cur_idx - 1)
-                pwr = 100.0 * pwr_f
-                pool_str = f" | pool(n={len(pool_snaps)},s{pool_cur_iter}:{pwr:.0f}%/{cstats['pool_games']}g)"
+                wr_s = f"{100.0 * pwr_f:.0f}%" if n_pg > 0 else "--"
+                pool_str = f" | pool(n={len(pool_snaps)},s{pool_cur_iter}:{wr_s}/{n_pg}g)"
 
             eg_str = ""
             if args.ovo_per_step > 0 and args.eg_rescore > 0:

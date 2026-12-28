@@ -3,7 +3,7 @@
 # Resumes directly from /root/work/v13_oak_v4_midgame/rl/latest.pt and runs:
 #   - 1000-iter cooldown (`cooldown_from = -1` auto-anchors to current iter + 1) -> auto-SWA(10) at end
 #   - Deeper own-run historical opponent pool (`pool_size = 32`, stratified across the entire run + PFSP,
-#     `pool_frac = 0.25`, `pool_switch_every = 1`; strictly own-run `ema_*.pt` checkpoints, zero test baselines)
+#     `pool_frac = 0.25`, `pool_switch_every = 5`; strictly own-run `ema_*.pt` checkpoints, zero test baselines)
 #   - Benchmark-driven monotonically decreasing LR (`lr_schedule = "eval_plateau"`, `7.56e-6 -> 5e-7`,
 #     stepping down by x0.65 whenever eval benchmark plateaus or drops, with smooth final settle before SWA)
 #   - Trained ONLY on OU teams (80%, Exp3) + above-median Exp3 mutated OU teams (20%, `mut_exp3_above_median = true`);
@@ -181,7 +181,7 @@ adv_filt_thresh = 0.01
 pool_frac = 0.25
 pool_size = 32
 pool_every = 50
-pool_switch_every = 1
+pool_switch_every = 5
 pool_stratified = true
 pool_pfsp = true
 
