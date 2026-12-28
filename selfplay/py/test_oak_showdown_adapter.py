@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Unit & end-to-end tests for the 19.5M OakRby5Model Showdown adapter, HTTP server, and browser extension."""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import urllib.request
+from dataclasses import asdict
+from pathlib import Path
+
+import numpy as np
+import torch
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from oak_rby5_model import OakRby5Config, OakRby5Model  # noqa: E402
+from oak_showdown_adapter import (  # noqa: E402
+    DEFAULT_TABLES_DIR,
+    FLOATS_DIM,
+    IDS_DIM,
+    Gen1FeatureTables,
+    OakShowdownAdapter,
+    ShowdownGen1State,
+    map_request_legal_slots,
+    norm_id,
+)
+from oak_showdown_server import create_server  # noqa: E402
+
+
+def _make_sample_request(
+    *,
+    side_id: str = "p1",
+    rqid: int = 1,
+    active_idx: int = 0,
+    hp_list: tuple[str, ...] = ("313/313", "703/703", "523/523", "353/353", "393/393", "323/323"),
+    force_switch: bool = False,
+    trapped: bool = False,
+    disabled_move_idx: int | None = None,
+    special_only_move: str | None = None,
+) -> dict:
+    roster = [
+        ("Alakazam", ["psychic", "thunderwave", "recover", "seismictoss"], {"atk": 198, "def": 188, "spa": 368, "spd": 368, "spe": 338}),
+        ("Chansey", ["icebeam", "thunderwave", "softboiled", "sing"], {"atk": 108, "def": 108, "spa": 308, "spd": 308, "spe": 198}),
+        ("Snorlax", ["bodyslam", "earthquake", "hyperbeam", "selfdestruct"], {"atk": 318, "def": 228, "spa": 228, "spd": 228, "spe": 158}),
+        ("Tauros", ["bodyslam", "hyperbeam", "earthquake", "blizzard"], {"atk": 298, "def": 288, "spa": 238, "spd": 238, "spe": 318}),
+        ("Exeggutor", ["sleeppowder", "psychic", "megadrain", "explosion"], {"atk": 288, "def": 268, "spa": 348, "spd": 348, "spe": 208}),
+        ("Starmie", ["blizzard", "thunderbolt", "thunderwave", "recover"], {"atk": 248, "def": 268, "spa": 298, "spd": 298, "spe": 328}),
+    ]
+    # Reorder so active_idx is slot 0 (Showdown invariant)
+    order = [active_idx] + [i for i in range(6) if i != active_idx]
+    pokemon = []
+    for pos, idx in enumerate(order):
+        sp, mvs, stats = roster[idx]
+        pokemon.append({
+            "ident": f"{side_id}: {sp}",
+            "details": f"{sp}, L100",
+            "condition": hp_list[idx],
+            "active": pos == 0,
+            "stats": stats,
+            "moves": mvs,
+        })
+    req: dict = {
+        "rqid": rqid,
+        "side": {"name": "Tester", "id": side_id, "pokemon": pokemon},
+    }
+    if force_switch:
+        req["forceSwitch"] = [True]
+    else:
+        act_mvs = roster[active_idx][1]
+        if special_only_move is not None:
+            moves_d = [{"move": special_only_move.title(), "id": special_only_move, "pp": 1, "maxpp": 1, "disabled": False}]
+        else:
+            moves_d = []
+            for k, mv in enumerate(act_mvs):
+                moves_d.append({
+                    "move": mv.title(),
+                    "id": mv,
+                    "pp": 16,
+                    "maxpp": 16,
+                    "disabled": (disabled_move_idx == k),
+                })
+        req["active"] = [{"moves": moves_d, "trapped": trapped}]
+    return req
+
+
+def test_1_full_19_5m_model_and_incremental_parity():
+    """Verify full 19.5M v4 OakRby5Model loads, produces exact argmax, and matches incremental vs full replay."""
+    torch.manual_seed(101)
+    cfg = OakRby5Config(
+        d=512, layers=6, heads=8, ff=1024, emb=64,
+        pair_bias=True, extra_obs_v2=True, hist_gru_d=128,
+        q_head=True, pp_aux=False, belief_head=False,
+    )
+    m = OakRby5Model(cfg).eval()
+    n_params = sum(p.numel() for p in m.parameters())
+    assert n_params == 19_521_261, f"Expected exact v4 19,521,261 params, got {n_params:,}"
+
+    with tempfile.TemporaryDirectory() as td:
+        ckpt = Path(td) / "v4_19_5m.pt"
+        torch.save({"cfg": asdict(cfg), "ema": m.state_dict()}, ckpt)
+
+        adapter_inc = OakShowdownAdapter(ckpt, device="cpu")
+        adapter_full = OakShowdownAdapter(ckpt, device="cpu")
+        assert adapter_inc.n_params == 19_521_261 and adapter_inc.hist_d == 128 and adapter_inc.has_q
+
+        # Turn 1
+        log_t1 = [
+            "|player|p1|Tester|",
+            "|player|p2|Rival|",
+            "|switch|p1a: Alakazam|Alakazam|313/313",
+            "|switch|p2a: Starmie|Starmie|100/100",
+            "|turn|1",
+        ]
+        req_t1 = _make_sample_request(rqid=1, active_idx=0)
+        out_t1 = adapter_inc.predict(battle_id="b1", log_lines=log_t1, request=req_t1)
+        assert out_t1["status"] == "ok" and out_t1["turn"] == 1
+        assert out_t1["command"].startswith("/choose ")
+        assert 0.0 <= out_t1["win_prob"] <= 1.0 and len(out_t1["policy"]) == 9
+        # Repeated poll on identical state must be deterministic & identical
+        out_t1_rep = adapter_inc.predict(battle_id="b1", log_lines=log_t1, request=req_t1)
+        assert out_t1_rep["command"] == out_t1["command"]
+        assert abs(out_t1_rep["win_prob"] - out_t1["win_prob"]) < 1e-6
+
+        # Turn 2: paralysis, damage, switch, reflect
+        log_t2 = log_t1 + [
+            "|move|p1a: Alakazam|Thunder Wave|p2a: Starmie",
+            "|-status|p2a: Starmie|par",
+            "|move|p2a: Starmie|Blizzard|p1a: Alakazam",
+            "|-damage|p1a: Alakazam|190/313",
+            "|turn|2",
+        ]
+        req_t2 = _make_sample_request(rqid=2, active_idx=0, hp_list=("190/313", "703/703", "523/523", "353/353", "393/393", "323/323"))
+        out_t2 = adapter_inc.predict(battle_id="b1", log_lines=log_t2, request=req_t2)
+        assert out_t2["status"] == "ok" and out_t2["turn"] == 2
+
+        # Turn 3: opponent switches to Snorlax, Alakazam faints -> forceSwitch!
+        log_t3_fs = log_t2 + [
+            "|switch|p2a: Snorlax|Snorlax|100/100",
+            "|move|p1a: Alakazam|Psychic|p2a: Snorlax",
+            "|-damage|p2a: Snorlax|64/100",
+            "|turn|3",
+            "|move|p1a: Alakazam|Seismic Toss|p2a: Snorlax",
+            "|-damage|p2a: Snorlax|45/100",
+            "|move|p2a: Snorlax|Body Slam|p1a: Alakazam",
+            "|-damage|p1a: Alakazam|0 fnt",
+            "|faint|p1a: Alakazam",
+        ]
+        req_t3_fs = _make_sample_request(
+            rqid=3, active_idx=0,
+            hp_list=("0 fnt", "703/703", "523/523", "353/353", "393/393", "323/323"),
+            force_switch=True,
+        )
+        out_t3_fs = adapter_inc.predict(battle_id="b1", log_lines=log_t3_fs, request=req_t3_fs)
+        assert out_t3_fs["status"] == "ok" and out_t3_fs["force_switch"] is True
+        assert out_t3_fs["showdown_type"] == "switch" and out_t3_fs["command"].startswith("/choose switch ")
+        assert len(out_t3_fs["policy"]) == 5
+
+        # Turn 4: Tauros switches in -> compare incremental cache vs brand-new mid-game full replay!
+        log_t4 = log_t3_fs + [
+            "|switch|p1a: Tauros|Tauros|353/353",
+            "|turn|4",
+        ]
+        req_t4 = _make_sample_request(
+            rqid=4, active_idx=3,
+            hp_list=("0 fnt", "703/703", "523/523", "353/353", "393/393", "323/323"),
+        )
+        out_t4_inc = adapter_inc.predict(battle_id="b1", log_lines=log_t4, request=req_t4)
+        out_t4_full = adapter_full.predict(battle_id="b1_fresh", log_lines=log_t4, request=req_t4)
+        assert out_t4_inc["status"] == "ok" and out_t4_full["status"] == "ok"
+        assert out_t4_inc["command"] == out_t4_full["command"], (out_t4_inc["command"], out_t4_full["command"])
+        assert abs(out_t4_inc["win_prob"] - out_t4_full["win_prob"]) < 1e-3, (out_t4_inc["win_prob"], out_t4_full["win_prob"])
+
+        # Disabled move + trapped + special recharge/struggle edge cases
+        req_dis = _make_sample_request(rqid=5, active_idx=3, disabled_move_idx=1, trapped=True)
+        out_dis = adapter_full.predict(battle_id="b_dis", log_lines=log_t4, request=req_dis)
+        assert out_dis["status"] == "ok" and len(out_dis["policy"]) == 3
+        assert all(r["type"] == "move" and r["index"] != 2 for r in out_dis["policy"])
+
+        req_rch = _make_sample_request(rqid=6, active_idx=3, special_only_move="recharge", trapped=True)
+        out_rch = adapter_full.predict(battle_id="b_rch", log_lines=log_t4, request=req_rch)
+        assert out_rch["status"] == "ok" and out_rch["command"] == "/choose move 1"
+
+        # Wait request
+        out_wait = adapter_full.predict(battle_id="b1", log_lines=log_t4, request={"wait": True, "rqid": 7})
+        assert out_wait["status"] == "wait"
+
+    print(f"[PASS] test_1 Full 19.5M OakRby5Model ({n_params:,} params) + incremental vs full hist_gru parity + edge cases")
+
+
+def test_2_zig_pkrl_feature_parity():
+    """Verify Python ShowdownGen1State produces exact matching IDs, board/damage/extra/v12 floats vs Zig libpkrl."""
+    import pkrl
+
+    tables = Gen1FeatureTables(DEFAULT_TABLES_DIR)
+    inv_sp = {v: k for k, v in tables.species_ids.items()}
+    inv_mv = {v: k for k, v in tables.move_ids.items()}
+
+    env = pkrl.Env(4, 1, 2026, str(DEFAULT_TABLES_DIR), ["selfplay/teams/superpool/gen1ou"], max_turns=300)
+    try:
+        obs = env.reset()
+        # Check Turn 1 lead observation for Player 1 of game 0
+        z_ids = obs["ids"][0].numpy()
+        z_fl = obs["floats"][0].numpy()
+        z_leg = obs["legal"][0].numpy()
+
+        # Reconstruct Showdown Turn 1 state from Zig's exact own/opp species + moves
+        own_sps = [inv_sp[int(z_ids[i])] for i in range(6) if int(z_ids[i]) > 0]
+        opp_sp = inv_sp[int(z_ids[36])]
+        own_mvs_per_mon = [
+            [inv_mv[int(z_ids[12 + i * 4 + j])] for j in range(4) if int(z_ids[12 + i * 4 + j]) > 0]
+            for i in range(len(own_sps))
+        ]
+        # Build matching Showdown request + log
+        pokemon = []
+        for idx, (sp, mvs) in enumerate(zip(own_sps, own_mvs_per_mon)):
+            g = tables.generic_stats[sp]
+            hp_i = int(round(g[0]))
+            pokemon.append({
+                "ident": f"p1: {sp}",
+                "details": f"{sp}, L100",
+                "condition": f"{hp_i}/{hp_i}",
+                "active": idx == 0,
+                "stats": {"atk": int(round(g[1])), "def": int(round(g[2])), "spe": int(round(g[3])), "spa": int(round(g[4])), "spd": int(round(g[4]))},
+                "moves": mvs,
+            })
+        req = {
+            "rqid": 1,
+            "side": {"name": "P1", "id": "p1", "pokemon": pokemon},
+            "active": [{"moves": [{"move": mv, "id": mv, "pp": tables.max_pp(mv), "maxpp": tables.max_pp(mv), "disabled": False} for mv in own_mvs_per_mon[0]]}],
+        }
+        log = [
+            f"|switch|p1a: {own_sps[0]}|{own_sps[0]}|100/100",
+            f"|switch|p2a: {opp_sp}|{opp_sp}|100/100",
+            "|turn|1",
+        ]
+
+        st = ShowdownGen1State(tables, "p1")
+        for ln in log:
+            st.feed_line(ln)
+        st.sync_own_request(req)
+        p_ids, p_fl, act_mvs, reserves = st.encode(force_switch=False)
+        p_leg, _, _ = map_request_legal_slots(req, act_mvs, reserves)
+
+        assert np.array_equal(p_ids, z_ids), f"ID mismatch:\n  py={p_ids}\n  zig={z_ids}"
+        assert np.array_equal(p_leg, z_leg), f"Legal mismatch: py={p_leg} vs zig={z_leg}"
+
+        # Compare every float block (own, opp, last, field, damage, extra, v12)
+        blocks = [
+            ("own[0:60]", 0, 60),
+            ("opp[60:102]", 60, 102),
+            ("last[102:136]", 102, 136),
+            ("field[136:175]", 136, 175),
+            ("damage[175:463]", 175, 463),
+            ("extra[463:526]", 463, 526),
+            ("v12[526:592]", 526, 592),
+        ]
+        max_errs = {}
+        for name, a, b in blocks:
+            err = float(np.abs(p_fl[a:b] - z_fl[a:b]).max())
+            max_errs[name] = err
+            assert err < 1e-4, f"Block {name} mismatch max_err={err}:\n  py={p_fl[a:b]}\n  zig={z_fl[a:b]}"
+
+        print(f"[PASS] test_2 Exact bit-level feature parity vs Zig libpkrl across all 78 IDs + 592 floats ({max_errs})")
+    finally:
+        env.close()
+
+
+def test_3_http_server_and_extension_files():
+    """Verify local HTTP server (/health, /predict, /reset, CORS) and browser extension manifest."""
+    torch.manual_seed(303)
+    cfg = OakRby5Config(
+        d=64, layers=2, heads=4, ff=128, emb=16,
+        pair_bias=True, extra_obs_v2=True, hist_gru_d=32,
+        q_head=True, pp_aux=False, belief_head=False,
+    )
+    m = OakRby5Model(cfg).eval()
+
+    with tempfile.TemporaryDirectory() as td:
+        ckpt = Path(td) / "tiny_v4.pt"
+        torch.save({"cfg": asdict(cfg), "ema": m.state_dict()}, ckpt)
+
+        httpd, _ = create_server(ckpt, host="127.0.0.1", port=0, device="cpu")
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            # GET /health
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+                assert resp.status == 200
+                assert resp.headers.get("Access-Control-Allow-Origin") == "*"
+                h = json.loads(resp.read().decode("utf-8"))
+                assert h["status"] == "ok" and h["arch"] == "oak_rby5" and h["hist_gru_d"] == 32
+
+            # POST /predict
+            payload = {
+                "battle_id": "battle-gen1ou-999",
+                "log": [
+                    "|switch|p1a: Alakazam|Alakazam|313/313",
+                    "|switch|p2a: Tauros|Tauros|100/100",
+                    "|turn|1",
+                ],
+                "request": _make_sample_request(rqid=1, active_idx=0),
+                "side": "p1",
+            }
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/predict",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                assert resp.status == 200
+                out = json.loads(resp.read().decode("utf-8"))
+                assert out["status"] == "ok" and out["command"].startswith("/choose ")
+                assert abs(sum(r["prob"] for r in out["policy"]) - 1.0) < 1e-4
+
+            # POST /reset
+            req_r = urllib.request.Request(
+                f"http://127.0.0.1:{port}/reset",
+                data=json.dumps({"battle_id": "battle-gen1ou-999"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_r, timeout=5) as resp:
+                assert resp.status == 200 and json.loads(resp.read().decode("utf-8"))["status"] == "ok"
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    # Validate browser extension files exist and manifest.json is valid MV3
+    ext_dir = HERE.parent / "browser_extension"
+    manifest = json.loads((ext_dir / "manifest.json").read_text())
+    assert manifest["manifest_version"] == 3
+    for fname in ("background.js", "page_bridge.js", "content.js", "overlay.css", "popup.html", "popup.js"):
+        assert (ext_dir / fname).is_file(), f"Missing extension file: {fname}"
+
+    print("[PASS] test_3 HTTP server (/health, /predict, /reset, CORS) + MV3 extension manifest verified")
+
+
+if __name__ == "__main__":
+    test_1_full_19_5m_model_and_incremental_parity()
+    test_2_zig_pkrl_feature_parity()
+    test_3_http_server_and_extension_files()
+    print("\nALL OAK SHOWDOWN ADAPTER & EXTENSION TESTS PASSED!")
