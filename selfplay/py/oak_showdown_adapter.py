@@ -468,10 +468,11 @@ class ShowdownGen1State:
             if p.get("active") or idx == 0:
                 if self.active[side].species != sp:
                     self.active[side].reset_for_switch(sp, m.status)
-                elif m.status == 2 and self.active[side].brn_drops == 0 and self.active[side].boosts["atk"] <= 0:
-                    self.active[side].brn_drops = 1
-                elif m.status == 4 and self.active[side].par_drops == 0 and self.active[side].boosts["spe"] <= 0:
-                    self.active[side].par_drops = 1
+                elif not self._seen_turn_1:
+                    if m.status == 2 and self.active[side].brn_drops == 0:
+                        self.active[side].brn_drops = 1
+                    elif m.status == 4 and self.active[side].par_drops == 0:
+                        self.active[side].par_drops = 1
                 m.revealed = True
 
         # Sync exact active move PP & Mimic/Transform/Struggle active moves directly from request.active[0].moves
@@ -594,10 +595,11 @@ class ShowdownGen1State:
                         self.active[side].reset_for_switch(sp, m.status)
                         if side == self.foe:
                             used_fallback = True
-                    elif m.status == 2 and self.active[side].brn_drops == 0 and self.active[side].boosts["atk"] <= 0:
-                        self.active[side].brn_drops = 1
-                    elif m.status == 4 and self.active[side].par_drops == 0 and self.active[side].boosts["spe"] <= 0:
-                        self.active[side].par_drops = 1
+                    elif log_empty:
+                        if m.status == 2 and self.active[side].brn_drops == 0:
+                            self.active[side].brn_drops = 1
+                        elif m.status == 4 and self.active[side].par_drops == 0:
+                            self.active[side].par_drops = 1
                     if log_empty or at_queue_end:
                         raw_b = mp.get("boosts") or {}
                         if isinstance(raw_b, dict):
@@ -1903,8 +1905,8 @@ class OakShowdownAdapter:
                 leg_t = np.zeros(SLOTS, dtype=np.uint8)
                 av = state.active[viewer]
                 am = state.sides_mons[viewer].get(av.species)
-                locked_no_sw = bool(av.volatiles & {"mustrecharge", "lockedmove", "bide"})
-                trapped_sw = locked_no_sw or ("binding" in av.volatiles)
+                # When viewer is recharging, thrashing, biding, or locked in their own binding move, the turn is forced.
+                locked_no_sw = bool(av.volatiles & {"mustrecharge", "lockedmove", "bide", "binding"})
                 if not locked_no_sw:
                     for k, mv in enumerate(act_mvs[:4]):
                         if mv == av.disable_move:
@@ -1917,9 +1919,8 @@ class OakShowdownAdapter:
                             if pp_rem <= 0:
                                 continue
                         leg_t[k] = 1
-                    if not trapped_sw:
-                        for k in range(min(5, len(res))):
-                            leg_t[4 + k] = 1
+                    for k in range(min(5, len(res))):
+                        leg_t[4 + k] = 1
                 # Align hist_gru with evaluate.py:233 / CompleteGameBuffer: skip updating h on forced (<=1 option) turns
                 if int(leg_t.sum()) >= 2:
                     _, _, _, h = self._run_model(ids_t, fl_t, leg_t, h)
