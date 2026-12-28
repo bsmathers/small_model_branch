@@ -16,6 +16,8 @@ Strict S_4 x S_5 x S_6 permutation equivariance:
 """
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -569,3 +571,504 @@ def solve_regularized_nash_1ply(
     p1 = p1 / p1.sum(dim=-1, keepdim=True).clamp_min(1e-8)
     p2 = p2 / p2.sum(dim=-1, keepdim=True).clamp_min(1e-8)
     return p1, p2
+
+
+# --------------------------------------------------------------------------- #
+# Option 2: Stochastic Afterstate + Latent-Variable JEPA (Stochastic MuZero +
+#           LeCun Latent-Variable JEPA + Contrastive Action-InfoNCE)
+# --------------------------------------------------------------------------- #
+
+class StochasticActionJepaHead(nn.Module):
+    """Stochastic Afterstate + Discrete Chance-Variable JEPA head for online PPO (`OakNano`/`OakPerceiver`).
+
+    Decomposes a stochastic 2-player turn into:
+      1. Public afterstate `z_after = afterstate(z_t, u_mine)` (100% public at test time).
+      2. Discrete chance latent `c_t in {0..K_c-1}` absorbing opponent response + Gen 1 RNG:
+         - Training posterior `q(c_t | z_after, delta_true, u_opp)` sees realized outcome & opp action.
+         - Public prior `p(c_t | z_after)` predicts the outcome distribution at test time.
+      3. Chance-conditioned delta transition `z_{t+1}, delta_hat = chance_dyn(z_after, code_emb[c_t])`.
+      4. Exact probability-marginalized 1-ply expected value `sum_k p(c_k | z_after) * softmax(V(z_{t+1}(c_k)))`.
+    """
+
+    def __init__(
+        self,
+        d_latent: int,
+        d_act: int | None = None,
+        *,
+        proj_dim: int = 128,
+        n_codes: int = 8,
+        d_code: int = 32,
+        hidden_mult: float = 2.0,
+        rms_eps: float = 1e-6,
+        val_refine: bool = False,
+    ):
+        super().__init__()
+        self.d_latent = int(d_latent)
+        self.d_act = int(d_latent if d_act is None else d_act)
+        self.proj_dim = int(proj_dim)
+        self.n_codes = int(n_codes)
+        self.d_code = int(d_code)
+        self.val_refine = bool(val_refine)
+        self.is_stochastic = True
+
+        self.afterstate = _SwiGLUResidualTransition(
+            self.d_latent, self.d_act, hidden_mult=hidden_mult, rms_eps=rms_eps, init_std=0.02,
+        )
+        self.chance_prior = nn.Sequential(
+            RMSNorm(self.d_latent, eps=rms_eps),
+            nn.Linear(self.d_latent, self.d_latent),
+            nn.SiLU(),
+            nn.Linear(self.d_latent, self.n_codes),
+        )
+        post_in = 2 * self.d_latent + self.d_act
+        self.chance_post = nn.Sequential(
+            RMSNorm(post_in, eps=rms_eps),
+            nn.Linear(post_in, self.d_latent),
+            nn.SiLU(),
+            nn.Linear(self.d_latent, self.n_codes),
+        )
+        self.code_emb = nn.Parameter(torch.randn(self.n_codes, self.d_code) * 0.1)
+        self.chance_dyn = _SwiGLUResidualTransition(
+            self.d_latent, self.d_code, hidden_mult=min(hidden_mult, 1.5), rms_eps=rms_eps, init_std=0.02,
+        )
+
+        # Delta-space InfoNCE projector + asymmetric predictor
+        self.projector = nn.Sequential(
+            nn.Linear(self.d_latent, self.proj_dim, bias=False),
+            nn.LayerNorm(self.proj_dim),
+            nn.SiLU(),
+            nn.Linear(self.proj_dim, self.proj_dim, bias=False),
+        )
+        d_pred = max(32, self.proj_dim // 2)
+        self.predictor = nn.Sequential(
+            nn.Linear(self.proj_dim, d_pred, bias=False),
+            nn.LayerNorm(d_pred),
+            nn.SiLU(),
+            nn.Linear(d_pred, self.proj_dim, bias=False),
+        )
+
+        if self.val_refine:
+            self.val_refine_gate = nn.Parameter(torch.zeros(()))
+        else:
+            self.register_parameter("val_refine_gate", None)
+
+    def _cast_in(self, x: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
+        return x.to(dt) if not torch.is_autocast_enabled() else x
+
+    def predict_afterstate(self, z: torch.Tensor, u_act: torch.Tensor) -> torch.Tensor:
+        return self.afterstate(z, u_act)
+
+    def prior_logits(self, z_after: torch.Tensor) -> torch.Tensor:
+        dt = self.chance_prior[1].weight.dtype
+        return self.chance_prior(self._cast_in(z_after, dt)).float()
+
+    def posterior_logits(
+        self,
+        z_after: torch.Tensor,
+        delta_true: torch.Tensor,
+        u_opp: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if u_opp is None:
+            u_opp = z_after.new_zeros(*z_after.shape[:-1], self.d_act)
+        dt = self.chance_post[1].weight.dtype
+        inp = torch.cat([z_after, delta_true, u_opp], dim=-1)
+        return self.chance_post(self._cast_in(inp, dt)).float()
+
+    def predict_chance_step(
+        self,
+        z_after: torch.Tensor,
+        c_weights: torch.Tensor,
+        *,
+        return_delta: bool = False,
+    ):
+        ce = self.code_emb.to(c_weights.dtype)
+        c_vec = torch.matmul(c_weights, ce)
+        return self.chance_dyn(z_after, c_vec, return_delta=return_delta)
+
+    def project(self, z: torch.Tensor) -> torch.Tensor:
+        dt = self.projector[0].weight.dtype
+        return self.projector(self._cast_in(z, dt))
+
+    def predict_proj(self, z: torch.Tensor) -> torch.Tensor:
+        return self.predictor(self.project(z))
+
+    def expected_value_from_afterstate(self, z_after: torch.Tensor, value_head: nn.Module) -> torch.Tensor:
+        """Exact chance-marginalized W/L/D log-probs `[..., 3]` over all `K_c` discrete chance codes."""
+        p_c = torch.softmax(self.prior_logits(z_after), dim=-1)                    # [..., K_c]
+        z_e = z_after.unsqueeze(-2).expand(*z_after.shape[:-1], self.n_codes, self.d_latent)
+        c_shape = (1,) * (z_after.ndim - 1) + (self.n_codes, self.d_code)
+        c_e = self.code_emb.view(*c_shape).expand(*z_after.shape[:-1], self.n_codes, self.d_code)
+        z_next_k = self.chance_dyn(z_e, c_e)                                       # [..., K_c, d]
+        v_k = value_head(z_next_k).float()                                         # [..., K_c, 3]
+        pr_k = torch.softmax(v_k, dim=-1)
+        pr_exp = (p_c.unsqueeze(-1) * pr_k).sum(dim=-2).clamp_min(1e-6)            # [..., 3]
+        return torch.log(pr_exp)
+
+    def predict_expected_value_all(
+        self,
+        z: torch.Tensor,
+        act_tokens: torch.Tensor,
+        value_head: nn.Module,
+    ) -> torch.Tensor:
+        """Batched 1-ply chance-marginalized W/L/D log-probs `[B, A, 3]` for all 9 actions."""
+        z_exp = z.unsqueeze(1).expand(-1, act_tokens.shape[1], -1)
+        z_after_all = self.afterstate(z_exp, act_tokens)                           # [B, A, d]
+        return self.expected_value_from_afterstate(z_after_all, value_head)
+
+    def refine_value(
+        self,
+        z: torch.Tensor,
+        act_tokens: torch.Tensor,
+        policy_logits: torch.Tensor,
+        legal_u8: torch.Tensor,
+        value_head: nn.Module,
+        v_direct: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Zero-init gated 1-ply chance-marginalized Bellman value refinement."""
+        v_all = self.predict_expected_value_all(z, act_tokens, value_head)         # [B, 9, 3] log-probs
+        if not self.val_refine or self.val_refine_gate is None:
+            return v_direct, v_all
+        legal = legal_u8 > 0
+        lg = policy_logits.detach().float().masked_fill(~legal, -1e4)
+        pi = torch.softmax(lg, dim=-1)
+        pi = torch.where(legal, pi, torch.zeros_like(pi))
+        pi = pi / pi.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+        pr_1ply = (pi.unsqueeze(-1) * torch.exp(v_all)).sum(dim=1).clamp_min(1e-6) # [B, 3]
+        v_1ply = torch.log(pr_1ply)
+        alpha = torch.tanh(self.val_refine_gate).float()
+        v_refined = v_direct + alpha * (v_1ply - F.log_softmax(v_direct, dim=-1))
+        return v_refined, v_all
+
+
+def compute_stochastic_jepa_loss(
+    jepa_head: StochasticActionJepaHead,
+    value_head: nn.Module,
+    cls_t: torch.Tensor,
+    act_tok_t: torch.Tensor,
+    ema_proj_targets: torch.Tensor,
+    ema_delta_raw: torch.Tensor,
+    ema_act_future: torch.Tensor | None,
+    ema_opp_act: torch.Tensor | None,
+    tgt_v_future: torch.Tensor,
+    valid_future: torch.Tensor,
+    *,
+    trunk_scale: float = 0.15,
+    val_equiv_w: float = 0.50,
+    kl_c_w: float = 0.15,
+    code_ent_w: float = 0.10,
+    delta_l1_w: float = 0.25,
+    nce_temp: float = 0.10,
+    nce_max_rows: int = 512,
+    gumbel_tau: float = 1.0,
+    step_decay: float = 0.50,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Compute K-step Stochastic Afterstate + Chance-Code + Action-InfoNCE JEPA loss."""
+    K = int(ema_proj_targets.shape[1])
+    z = grad_scale(cls_t.float(), trunk_scale)
+    u0 = grad_scale(act_tok_t.float(), trunk_scale)
+
+    dyn_sum = cls_t.new_zeros((), dtype=torch.float32)
+    veq_sum = cls_t.new_zeros((), dtype=torch.float32)
+    klc_sum = cls_t.new_zeros((), dtype=torch.float32)
+    ent_sum = cls_t.new_zeros((), dtype=torch.float32)
+    acc_sum = cls_t.new_zeros((), dtype=torch.float32)
+    ppl_sum = cls_t.new_zeros((), dtype=torch.float32)
+    w_sum = cls_t.new_zeros((), dtype=torch.float32)
+    log_kc = math.log(max(2, jepa_head.n_codes))
+
+    for k in range(K):
+        u_k = u0 if k == 0 else ema_act_future[:, k - 1].to(z.dtype)
+        u_opp_k = ema_opp_act[:, k].to(z.dtype) if ema_opp_act is not None else None
+        d_true_k = ema_delta_raw[:, k].to(z.dtype)
+
+        z_after = jepa_head.predict_afterstate(z, u_k)
+        prior_lg = jepa_head.prior_logits(z_after)
+        post_lg = jepa_head.posterior_logits(z_after, d_true_k, u_opp_k)
+
+        # Straight-through Gumbel-Softmax discrete chance code
+        c_post = F.gumbel_softmax(post_lg, tau=gumbel_tau, hard=True, dim=-1)
+        z, delta_hat = jepa_head.predict_chance_step(z_after, c_post, return_delta=True)
+
+        m_k = valid_future[:, k].float()
+        m_den = m_k.sum().clamp_min(1.0)
+        has_k = (m_k.sum() > 0.5).float()
+        wk = (step_decay ** k) * has_k
+
+        # 1. Static-shape Contrastive InfoNCE on turn delta (zero graph breaks / syncs under torch.compile!)
+        B_cur = int(delta_hat.shape[0])
+        stride = max(1, B_cur // max(1, int(nce_max_rows)))
+        d_sub = delta_hat[::stride][:nce_max_rows]
+        t_sub = ema_proj_targets[::stride, k][:nce_max_rows]
+        m_sub = m_k[::stride][:nce_max_rows]
+        M = int(d_sub.shape[0])
+        q_n = F.normalize(jepa_head.predict_proj(d_sub).float(), dim=-1, eps=1e-6)
+        k_n = F.normalize(t_sub.float(), dim=-1, eps=1e-6)
+        sim = torch.matmul(q_n, k_n.T) / max(float(nce_temp), 1e-3)
+        eye = torch.eye(M, dtype=torch.bool, device=z.device)
+        sim = sim.masked_fill((m_sub <= 0.5).unsqueeze(0) & (~eye), -1e4)
+        lbl = torch.arange(M, device=z.device)
+        m_sub_den = m_sub.sum().clamp_min(1.0)
+        nce_rows = F.cross_entropy(sim, lbl, reduction="none") / math.log(max(2, M))
+        nce_k = (nce_rows * m_sub).sum() / m_sub_den
+        acc_k = ((sim.argmax(dim=-1) == lbl).float() * m_sub).sum() / m_sub_den
+
+        l1_rows = F.smooth_l1_loss(delta_hat.float(), d_true_k.float(), reduction="none").mean(dim=-1)
+        dyn_k = nce_k + delta_l1_w * ((l1_rows * m_k).sum() / m_den)
+
+        # 2. DreamerV3 balanced KL(q || p) + batch-marginal codebook entropy floor (zero collapse)
+        q_lp = F.log_softmax(post_lg, dim=-1)
+        q_p = q_lp.exp()
+        p_lp = F.log_softmax(prior_lg, dim=-1)
+        kl_dyn = (q_p.detach() * (q_lp.detach() - p_lp)).sum(dim=-1)
+        kl_rep = (q_p * (q_lp - p_lp.detach())).sum(dim=-1)
+        klc_k = ((0.8 * kl_dyn + 0.2 * kl_rep) * m_k).sum() / m_den
+
+        q_marg = (q_p * m_k[:, None]).sum(dim=0) / m_den
+        h_marg = -(q_marg * torch.log(q_marg.clamp_min(1e-8))).sum()
+        ppl_k = torch.exp(h_marg) * has_k
+        ent_k = (log_kc - h_marg).clamp_min(0.0) * has_k
+
+        # 3. Value equivalence: realized chance branch + prior-marginalized 1-ply expectation
+        v_post = value_head(z).float()
+        ce_post = -(tgt_v_future[:, k].float() * F.log_softmax(v_post, dim=-1)).sum(dim=-1)
+        v_exp_lp = jepa_head.expected_value_from_afterstate(z_after, value_head)
+        ce_exp = -(tgt_v_future[:, k].float() * v_exp_lp).sum(dim=-1)
+        veq_k = (0.5 * (ce_post + ce_exp) * m_k).sum() / m_den
+
+        dyn_sum = dyn_sum + wk * dyn_k
+        veq_sum = veq_sum + wk * veq_k
+        klc_sum = klc_sum + wk * klc_k
+        ent_sum = ent_sum + wk * ent_k
+        acc_sum = acc_sum + wk * acc_k
+        ppl_sum = ppl_sum + wk * ppl_k
+        w_sum = w_sum + wk
+
+    norm_w = w_sum.clamp_min(1.0)
+    dyn_loss = dyn_sum / norm_w
+    veq_loss = veq_sum / norm_w
+    klc_loss = klc_sum / norm_w
+    ent_loss = ent_sum / norm_w
+    acc_avg = acc_sum / norm_w
+    ppl_avg = ppl_sum / norm_w
+
+    total = dyn_loss + val_equiv_w * veq_loss + kl_c_w * klc_loss + code_ent_w * ent_loss
+    metrics = {
+        "jepa_dyn": dyn_loss.detach(),
+        "jepa_veq": veq_loss.detach(),
+        "jepa_cos": acc_avg.detach(),
+        "jepa_ppl": ppl_avg.detach(),
+        "jepa_klc": klc_loss.detach(),
+    }
+    return total, metrics
+
+
+class StochasticAfterstateJepaWorldModel(nn.Module):
+    """Offline 1-ply Stochastic Afterstate + Chance-Code World Model for counterfactual search & ablations.
+
+    Supports both:
+      - 1p public mode (`use_opp_act=False`): public afterstate sees `[z0, active_ctx, u_mine]`, while
+        training posterior sees `[z_after, delta_true, u_opp]` to cleanly separate opp responses + RNG!
+      - 2p joint mode (`use_opp_act=True`): afterstate sees `[z0, active_ctx, u_mine, u_opp]`, while
+        chance codes absorb pure Gen 1 RNG (crits, misses, freezes, damage rolls).
+    """
+
+    def __init__(
+        self,
+        d_latent: int,
+        d_act: int | None = None,
+        *,
+        d_ctx: int = 0,
+        use_opp_act: bool = True,
+        priv_opp_in_post: bool = True,
+        n_codes: int = 16,
+        d_code: int = 32,
+        proj_dim: int = 128,
+        hidden_mult: float = 2.0,
+        rms_eps: float = 1e-6,
+    ):
+        super().__init__()
+        self.d_latent = int(d_latent)
+        self.d_act = int(d_latent if d_act is None else d_act)
+        self.d_ctx = int(d_ctx)
+        self.use_opp_act = bool(use_opp_act)
+        self.priv_opp_in_post = bool(priv_opp_in_post)
+        self.n_codes = int(n_codes)
+        self.d_code = int(d_code)
+        self.proj_dim = int(proj_dim)
+
+        d_cond = self.d_ctx + self.d_act * (2 if self.use_opp_act else 1)
+        self.afterstate = _SwiGLUResidualTransition(
+            self.d_latent, d_cond, hidden_mult=hidden_mult, rms_eps=rms_eps, init_std=0.02,
+        )
+        self.chance_prior = nn.Sequential(
+            RMSNorm(self.d_latent, eps=rms_eps),
+            nn.Linear(self.d_latent, self.d_latent),
+            nn.SiLU(),
+            nn.Linear(self.d_latent, self.n_codes),
+        )
+        post_in = 2 * self.d_latent + (self.d_act if self.priv_opp_in_post else 0)
+        self.chance_post = nn.Sequential(
+            RMSNorm(post_in, eps=rms_eps),
+            nn.Linear(post_in, self.d_latent),
+            nn.SiLU(),
+            nn.Linear(self.d_latent, self.n_codes),
+        )
+        self.code_emb = nn.Parameter(torch.randn(self.n_codes, self.d_code) * 0.1)
+        self.chance_dyn = _SwiGLUResidualTransition(
+            self.d_latent, self.d_code, hidden_mult=min(hidden_mult, 1.5), rms_eps=rms_eps, init_std=0.02,
+        )
+
+        # Zero-init residual value-logit swing per chance outcome (exact v0 at init!)
+        d_dv_in = 2 * self.d_latent + self.d_act * (2 if self.use_opp_act else 1)
+        d_dv_h = max(64, self.d_latent)
+        self.dv_norm = RMSNorm(d_dv_in, eps=rms_eps)
+        self.dv_fc1 = nn.Linear(d_dv_in, d_dv_h)
+        self.dv_fc2 = nn.Linear(d_dv_h, 3)
+        nn.init.zeros_(self.dv_fc2.weight)
+        nn.init.zeros_(self.dv_fc2.bias)
+
+        # Delta-space InfoNCE projector + asymmetric predictor
+        self.projector = nn.Sequential(
+            nn.Linear(self.d_latent, self.proj_dim, bias=False),
+            nn.LayerNorm(self.proj_dim),
+            nn.SiLU(),
+            nn.Linear(self.proj_dim, self.proj_dim, bias=False),
+        )
+        d_pred = max(32, self.proj_dim // 2)
+        self.predictor = nn.Sequential(
+            nn.Linear(self.proj_dim, d_pred, bias=False),
+            nn.LayerNorm(d_pred),
+            nn.SiLU(),
+            nn.Linear(d_pred, self.proj_dim, bias=False),
+        )
+
+    def _build_cond(
+        self,
+        z0: torch.Tensor,
+        u_mine: torch.Tensor,
+        active_ctx: torch.Tensor | None = None,
+        u_opp: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        parts = []
+        if self.d_ctx > 0:
+            if active_ctx is None:
+                active_ctx = z0.new_zeros(*z0.shape[:-1], self.d_ctx)
+            parts.append(active_ctx)
+        parts.append(u_mine)
+        if self.use_opp_act:
+            if u_opp is None:
+                u_opp = u_mine.new_zeros(u_mine.shape)
+            parts.append(u_opp)
+        return torch.cat(parts, dim=-1)
+
+    def _dv_from_delta(
+        self,
+        delta_hat: torch.Tensor,
+        z_after: torch.Tensor,
+        u_mine: torch.Tensor,
+        u_opp: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        parts = [delta_hat.float(), z_after.float(), u_mine.float()]
+        if self.use_opp_act:
+            if u_opp is None:
+                u_opp = u_mine.new_zeros(u_mine.shape)
+            parts.append(u_opp.float())
+        return self.dv_fc2(F.silu(self.dv_fc1(self.dv_norm(torch.cat(parts, dim=-1)))))
+
+    def forward_train(
+        self,
+        z0: torch.Tensor,
+        v0_logits: torch.Tensor,
+        u_mine: torch.Tensor,
+        delta_true: torch.Tensor,
+        *,
+        active_ctx: torch.Tensor | None = None,
+        u_opp: torch.Tensor | None = None,
+        gumbel_tau: float = 1.0,
+    ) -> dict[str, torch.Tensor]:
+        """Training pass: returns posterior chance transition + exact prior-marginalized expected value."""
+        cond = self._build_cond(z0, u_mine, active_ctx=active_ctx, u_opp=u_opp)
+        z_after = self.afterstate(z0, cond)
+        prior_lg = self.chance_prior(z_after).float()
+
+        p_parts = [z_after, delta_true]
+        if self.priv_opp_in_post:
+            p_parts.append(u_opp if u_opp is not None else u_mine.new_zeros(u_mine.shape))
+        post_lg = self.chance_post(torch.cat(p_parts, dim=-1)).float()
+        c_post = F.gumbel_softmax(post_lg, tau=gumbel_tau, hard=True, dim=-1)
+        c_vec = torch.matmul(c_post, self.code_emb.to(c_post.dtype))
+        delta_hat = self.chance_dyn.predict_delta(z_after, c_vec)
+
+        dv_post = self._dv_from_delta(delta_hat, z_after, u_mine, u_opp=u_opp if self.use_opp_act else None)
+        v_post_logits = v0_logits.detach().float() + dv_post
+        pr_post = torch.softmax(v_post_logits, dim=-1)
+        win_post = pr_post[..., 0] + 0.5 * pr_post[..., 2]
+
+        win_exp, v_exp_lp = self._marginalize_prior(
+            z_after, prior_lg, v0_logits, u_mine, u_opp=u_opp if self.use_opp_act else None,
+        )
+        return {
+            "z_after": z_after,
+            "delta_hat": delta_hat,
+            "prior_logits": prior_lg,
+            "post_logits": post_lg,
+            "win_post": win_post,
+            "win_exp": win_exp,
+            "v_exp_lp": v_exp_lp,
+        }
+
+    def _marginalize_prior(
+        self,
+        z_after: torch.Tensor,
+        prior_lg: torch.Tensor,
+        v0_logits: torch.Tensor,
+        u_mine: torch.Tensor,
+        *,
+        u_opp: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact expectation over all `K_c` chance outcomes weighted by public prior `p(c | z_after)`."""
+        p_c = torch.softmax(prior_lg.float(), dim=-1)                              # [..., K_c]
+        lead = z_after.shape[:-1]
+        z_e = z_after.unsqueeze(-2).expand(*lead, self.n_codes, self.d_latent)
+        c_e = self.code_emb.view(*((1,) * len(lead)), self.n_codes, self.d_code).expand(*lead, self.n_codes, self.d_code)
+        delta_k = self.chance_dyn.predict_delta(z_e, c_e)                          # [..., K_c, d]
+        um_e = u_mine.unsqueeze(-2).expand(*lead, self.n_codes, self.d_act)
+        uo_e = u_opp.unsqueeze(-2).expand(*lead, self.n_codes, self.d_act) if (self.use_opp_act and u_opp is not None) else None
+        dv_k = self._dv_from_delta(delta_k, z_e, um_e, u_opp=uo_e)                 # [..., K_c, 3]
+        v_k = v0_logits.detach().float().unsqueeze(-2) + dv_k
+        pr_k = torch.softmax(v_k, dim=-1)
+        pr_exp = (p_c.unsqueeze(-1) * pr_k).sum(dim=-2).clamp_min(1e-6)            # [..., 3]
+        win_exp = pr_exp[..., 0] + 0.5 * pr_exp[..., 2]
+        return win_exp, torch.log(pr_exp)
+
+    def predict_expected(
+        self,
+        z0: torch.Tensor,
+        v0_logits: torch.Tensor,
+        u_mine: torch.Tensor,
+        *,
+        active_ctx: torch.Tensor | None = None,
+        u_opp: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Public inference: returns `(win_exp [...], v_exp_lp [..., 3])` marginalized over all `K_c` codes."""
+        cond = self._build_cond(z0, u_mine, active_ctx=active_ctx, u_opp=u_opp)
+        z_after = self.afterstate(z0, cond)
+        prior_lg = self.chance_prior(z_after).float()
+        return self._marginalize_prior(
+            z_after, prior_lg, v0_logits, u_mine, u_opp=u_opp if self.use_opp_act else None,
+        )
+
+    def predict_all_1p(
+        self,
+        z0: torch.Tensor,
+        v0_logits: torch.Tensor,
+        u_mine_all: torch.Tensor,
+        *,
+        active_ctx: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Strictly-public 1-ply chance-marginalized lookahead over all 9 actions -> `(win [B, 9], v_lp [B, 9, 3])`."""
+        B, A, _ = u_mine_all.shape
+        z_e = z0.unsqueeze(1).expand(B, A, -1)
+        v_e = v0_logits.unsqueeze(1).expand(B, A, -1)
+        ctx_e = active_ctx.unsqueeze(1).expand(B, A, -1) if active_ctx is not None else None
+        return self.predict_expected(z_e, v_e, u_mine_all, active_ctx=ctx_e)

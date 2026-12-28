@@ -24,7 +24,7 @@ import torch.nn.functional as F
 from gen1_tables import load_gen1_tables
 from loxias_model import RMSNorm
 from model import split_floats, split_ids
-from oak_jepa import ActionJepaHead
+from oak_jepa import ActionJepaHead, StochasticActionJepaHead
 from oak_rby5_model import NEG_LOGIT, OakSwiGLUBlock
 
 
@@ -65,6 +65,8 @@ class OakTinyConfig:
     jepa_head: bool = False
     jepa_proj_dim: int = 128
     jepa_val_refine: bool = False
+    jepa_stochastic: bool = False
+    jepa_codes: int = 8
 
 
 def _p2_mlp(in_dim: int, d: int) -> nn.Sequential:
@@ -329,11 +331,17 @@ class OakNanoModel(_OakTinyBase):
         self.policy_q = nn.Linear(3 * d, d, bias=False)
         self.key_move = nn.Linear(d, d, bias=False)
         self.key_switch = nn.Linear(d, d, bias=False)
-        self.jepa_head = (
-            ActionJepaHead(d, d, proj_dim=cfg.jepa_proj_dim, rms_eps=cfg.rms_eps, val_refine=cfg.jepa_val_refine)
-            if cfg.jepa_head
-            else None
-        )
+        if cfg.jepa_head and cfg.jepa_stochastic:
+            self.jepa_head = StochasticActionJepaHead(
+                d, d, proj_dim=cfg.jepa_proj_dim, n_codes=cfg.jepa_codes,
+                rms_eps=cfg.rms_eps, val_refine=cfg.jepa_val_refine,
+            )
+        elif cfg.jepa_head:
+            self.jepa_head = ActionJepaHead(
+                d, d, proj_dim=cfg.jepa_proj_dim, rms_eps=cfg.rms_eps, val_refine=cfg.jepa_val_refine,
+            )
+        else:
+            self.jepa_head = None
 
     def _policy_from_tokens(
         self,
@@ -446,11 +454,17 @@ class OakPerceiverModel(_OakTinyBase):
         self.policy_q = nn.Linear(4 * dl, d, bias=False)
         self.key_move = nn.Linear(d, d, bias=False)
         self.key_switch = nn.Linear(d, d, bias=False)
-        self.jepa_head = (
-            ActionJepaHead(dl, d, proj_dim=cfg.jepa_proj_dim, rms_eps=cfg.rms_eps, val_refine=cfg.jepa_val_refine)
-            if cfg.jepa_head
-            else None
-        )
+        if cfg.jepa_head and cfg.jepa_stochastic:
+            self.jepa_head = StochasticActionJepaHead(
+                dl, d, proj_dim=cfg.jepa_proj_dim, n_codes=cfg.jepa_codes,
+                rms_eps=cfg.rms_eps, val_refine=cfg.jepa_val_refine,
+            )
+        elif cfg.jepa_head:
+            self.jepa_head = ActionJepaHead(
+                dl, d, proj_dim=cfg.jepa_proj_dim, rms_eps=cfg.rms_eps, val_refine=cfg.jepa_val_refine,
+            )
+        else:
+            self.jepa_head = None
 
     def _encode_to_latents(self, ids: torch.Tensor, floats: torch.Tensor, legal_u8: torch.Tensor):
         x, opp_act_norm = self._encode_tokens(ids, floats, legal_u8)

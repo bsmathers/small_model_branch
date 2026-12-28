@@ -55,6 +55,7 @@ from oak_jepa import (  # noqa: E402
     ActionJepaHead,
     DeltaJepaWorldModel,
     JointActionJepaWorldModel,
+    StochasticAfterstateJepaWorldModel,
     encode_root_latents,
     solve_regularized_nash_1ply,
 )
@@ -727,10 +728,205 @@ def train_delta_jepa_world_models(
     return wm_2p, wm_1p, report
 
 
+def train_stochastic_jepa_world_models(
+    data: dict[str, torch.Tensor],
+    device: torch.device,
+    *,
+    epochs: int = 40,
+    batch_size: int = 256,
+    lr: float = 1.5e-3,
+    jepa_w: float = 0.50,
+    gap_w: float = 3.0,
+    n_codes: int = 16,
+    kl_c_w: float = 0.15,
+    code_ent_w: float = 0.10,
+    delta_l1_w: float = 0.25,
+    realized_v_w: float = 0.50,
+    nce_temp: float = 0.10,
+    mc_rollouts: int = 16,
+    seed: int = 42,
+) -> tuple[StochasticAfterstateJepaWorldModel, StochasticAfterstateJepaWorldModel, dict]:
+    """Train 1p & 2p Stochastic Afterstate + Chance-Code + Action-InfoNCE JEPA world models."""
+    if "v0_logits" not in data:
+        raise ValueError("Dataset is missing 'v0_logits'; re-collect without --load-dataset or pass --no-delta.")
+    torch.manual_seed(seed)
+    N = int(data["z0"].shape[0])
+    d_lat = int(data["z0"].shape[-1])
+    d_act = int(data["u_mine_a"].shape[-1])
+    d_ctx = int(data["active_ctx"].shape[-1]) if "active_ctx" in data else 0
+    log_kc = math.log(max(2, int(n_codes)))
+
+    perm = torch.randperm(N)
+    n_val = min(max(1, N // 3), max(16, int(round(0.15 * N))))
+    val_idx = perm[:n_val]
+    tr_idx = perm[n_val:]
+
+    base_val = _sibling_metrics(
+        data["base_v1_a"][val_idx].numpy(),
+        data["base_v1_b"][val_idx].numpy(),
+        data["y_a"][val_idx].numpy(),
+        data["y_b"][val_idx].numpy(),
+        data["var_y"][val_idx].numpy(),
+        mc_rollouts,
+    )
+
+    wm_2p = StochasticAfterstateJepaWorldModel(
+        d_lat, d_act, d_ctx=d_ctx, use_opp_act=True, priv_opp_in_post=True,
+        n_codes=n_codes, proj_dim=d_lat,
+    ).to(device)
+    wm_2p_ema = copy.deepcopy(wm_2p).eval().requires_grad_(False)
+    opt_2p = torch.optim.AdamW(wm_2p.parameters(), lr=lr, weight_decay=1e-3)
+    sched_2p = torch.optim.lr_scheduler.CosineAnnealingLR(opt_2p, T_max=max(1, epochs), eta_min=lr * 0.05)
+
+    wm_1p = StochasticAfterstateJepaWorldModel(
+        d_lat, d_act, d_ctx=d_ctx, use_opp_act=False, priv_opp_in_post=True,
+        n_codes=n_codes, proj_dim=d_lat,
+    ).to(device)
+    wm_1p_ema = copy.deepcopy(wm_1p).eval().requires_grad_(False)
+    opt_1p = torch.optim.AdamW(wm_1p.parameters(), lr=lr, weight_decay=1e-3)
+    sched_1p = torch.optim.lr_scheduler.CosineAnnealingLR(opt_1p, T_max=max(1, epochs), eta_min=lr * 0.05)
+
+    dev_d = {k: v.to(device) for k, v in data.items()}
+    best_2p_sd = best_1p_sd = None
+    best_2p_loss = best_1p_loss = float("inf")
+    best_m2: dict[str, float] = {}
+    best_m1: dict[str, float] = {}
+
+    def _step_wm(
+        wm: StochasticAfterstateJepaWorldModel,
+        wm_ema: StochasticAfterstateJepaWorldModel,
+        opt: torch.optim.Optimizer,
+        b: torch.Tensor,
+    ) -> None:
+        z0 = dev_d["z0"][b]
+        v0 = dev_d["v0_logits"][b]
+        ctx = dev_d["active_ctx"][b] if d_ctx > 0 else None
+        uma, umb, uo = dev_d["u_mine_a"][b], dev_d["u_mine_b"][b], dev_d["u_opp"][b]
+        da_true = dev_d["z1_a"][b] - z0
+        db_true = dev_d["z1_b"][b] - z0
+        ya, yb = dev_d["y_a"][b], dev_d["y_b"][b]
+        bv_a, bv_b = dev_d["base_v1_a"][b], dev_d["base_v1_b"][b]
+
+        opt.zero_grad(set_to_none=True)
+        oa = wm.forward_train(z0, v0, uma, da_true, active_ctx=ctx, u_opp=uo)
+        ob = wm.forward_train(z0, v0, umb, db_true, active_ctx=ctx, u_opp=uo)
+
+        # 1. Contrastive InfoNCE over BOTH siblings (sibling b is a hard same-root negative for sibling a!)
+        d_hat_2b = torch.cat([oa["delta_hat"], ob["delta_hat"]], dim=0)
+        d_true_2b = torch.cat([da_true, db_true], dim=0)
+        with torch.no_grad():
+            k_n = F.normalize(wm_ema.projector(d_true_2b).float(), dim=-1, eps=1e-6)
+        q_n = F.normalize(wm.predictor(wm.projector(d_hat_2b)).float(), dim=-1, eps=1e-6)
+        M = int(q_n.shape[0])
+        sim = torch.matmul(q_n, k_n.T) / max(float(nce_temp), 1e-3)
+        lbl = torch.arange(M, device=device)
+        nce_l = F.cross_entropy(sim, lbl) / math.log(max(2, M))
+        l1_l = F.smooth_l1_loss(d_hat_2b.float(), d_true_2b.float())
+
+        # 2. DreamerV3 balanced KL(q || p) + batch-marginal codebook entropy floor
+        post_2b = torch.cat([oa["post_logits"], ob["post_logits"]], dim=0)
+        prior_2b = torch.cat([oa["prior_logits"], ob["prior_logits"]], dim=0)
+        q_lp = F.log_softmax(post_2b, dim=-1)
+        q_p = q_lp.exp()
+        p_lp = F.log_softmax(prior_2b, dim=-1)
+        kl_dyn = (q_p.detach() * (q_lp.detach() - p_lp)).sum(dim=-1).mean()
+        kl_rep = (q_p * (q_lp - p_lp.detach())).sum(dim=-1).mean()
+        kl_c = 0.8 * kl_dyn + 0.2 * kl_rep
+        q_marg = q_p.mean(dim=0)
+        h_marg = -(q_marg * torch.log(q_marg.clamp_min(1e-8))).sum()
+        ent_pen = (log_kc - h_marg).clamp_min(0.0)
+
+        # 3. Ground posterior chance codes in realized leaf value + train prior-marginalized value & sibling gap
+        bce_real = 0.5 * (_bce_prob(oa["win_post"], bv_a).mean() + _bce_prob(ob["win_post"], bv_b).mean())
+        pa, pb = oa["win_exp"], ob["win_exp"]
+        bce_exp = 0.5 * (_bce_prob(pa, ya).mean() + _bce_prob(pb, yb).mean())
+        gap = (((pa - pb) - (ya - yb)) ** 2).mean()
+
+        loss = (
+            bce_exp
+            + gap_w * gap
+            + realized_v_w * bce_real
+            + jepa_w * (nce_l + delta_l1_w * l1_l + kl_c_w * kl_c + code_ent_w * ent_pen)
+        )
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(wm.parameters(), 1.0)
+        opt.step()
+        with torch.no_grad():
+            for pe, p in zip(wm_ema.parameters(), wm.parameters()):
+                pe.mul_(0.98).add_(p, alpha=0.02)
+
+    @torch.no_grad()
+    def _eval_wm(wm: StochasticAfterstateJepaWorldModel, wm_ema: StochasticAfterstateJepaWorldModel) -> dict[str, float]:
+        z0 = dev_d["z0"][val_idx]
+        v0 = dev_d["v0_logits"][val_idx]
+        ctx = dev_d["active_ctx"][val_idx] if d_ctx > 0 else None
+        uma, umb, uo = dev_d["u_mine_a"][val_idx], dev_d["u_mine_b"][val_idx], dev_d["u_opp"][val_idx]
+        da_true = dev_d["z1_a"][val_idx] - z0
+        db_true = dev_d["z1_b"][val_idx] - z0
+        ya_np, yb_np = data["y_a"][val_idx].numpy(), data["y_b"][val_idx].numpy()
+        vy_np = data["var_y"][val_idx].numpy()
+
+        oa = wm.forward_train(z0, v0, uma, da_true, active_ctx=ctx, u_opp=uo)
+        ob = wm.forward_train(z0, v0, umb, db_true, active_ctx=ctx, u_opp=uo)
+        pa, pb = oa["win_exp"].cpu().numpy(), ob["win_exp"].cpu().numpy()
+        m = _sibling_metrics(pa, pb, ya_np, yb_np, vy_np, mc_rollouts)
+
+        d_hat_2b = torch.cat([oa["delta_hat"], ob["delta_hat"]], dim=0)
+        d_true_2b = torch.cat([da_true, db_true], dim=0)
+        q_n = F.normalize(wm.predictor(wm.projector(d_hat_2b)).float(), dim=-1, eps=1e-6)
+        k_n = F.normalize(wm_ema.projector(d_true_2b).float(), dim=-1, eps=1e-6)
+        M = int(q_n.shape[0])
+        sim = torch.matmul(q_n, k_n.T)
+        lbl = torch.arange(M, device=device)
+        m["nce_acc"] = float((sim.argmax(dim=-1) == lbl).float().mean().item())
+        m["raw_dcos"] = float(F.cosine_similarity(d_hat_2b.float(), d_true_2b.float(), dim=-1, eps=1e-6).mean().item())
+        q_p = torch.softmax(torch.cat([oa["post_logits"], ob["post_logits"]], dim=0), dim=-1)
+        q_marg = q_p.mean(dim=0)
+        m["ppl"] = float(torch.exp(-(q_marg * torch.log(q_marg.clamp_min(1e-8))).sum()).item())
+        return m
+
+    for _ep in range(1, epochs + 1):
+        wm_2p.train()
+        wm_1p.train()
+        order = tr_idx[torch.randperm(tr_idx.numel())]
+        for s in range(0, order.numel(), batch_size):
+            b = order[s:s + batch_size]
+            if b.numel() < 8:
+                continue
+            _step_wm(wm_2p, wm_2p_ema, opt_2p, b)
+            _step_wm(wm_1p, wm_1p_ema, opt_1p, b)
+        sched_2p.step()
+        sched_1p.step()
+
+        wm_2p.eval()
+        wm_1p.eval()
+        m2 = _eval_wm(wm_2p, wm_2p_ema)
+        sc2 = m2["leaf_bce"] + gap_w * (m2["gap_mae"] ** 2)
+        if sc2 < best_2p_loss:
+            best_2p_loss = sc2
+            best_2p_sd = copy.deepcopy(wm_2p.state_dict())
+            best_m2 = m2
+
+        m1 = _eval_wm(wm_1p, wm_1p_ema)
+        sc1 = m1["leaf_bce"] + gap_w * (m1["gap_mae"] ** 2)
+        if sc1 < best_1p_loss:
+            best_1p_loss = sc1
+            best_1p_sd = copy.deepcopy(wm_1p.state_dict())
+            best_m1 = m1
+
+    if best_2p_sd is not None:
+        wm_2p.load_state_dict(best_2p_sd)
+    if best_1p_sd is not None:
+        wm_1p.load_state_dict(best_1p_sd)
+
+    report = {"baseline_real_leaf_V": base_val, "stoch_jepa_1p_public": best_m1, "stoch_jepa_2p_joint": best_m2}
+    return wm_2p, wm_1p, report
+
+
 @torch.no_grad()
 def eval_jepa_1p_arena(
     backbone: nn.Module,
-    jepa_1p: ActionJepaHead | DeltaJepaWorldModel,
+    jepa_1p: ActionJepaHead | DeltaJepaWorldModel | StochasticAfterstateJepaWorldModel,
     vhead_1p: nn.Linear | None,
     opp_model: nn.Module,
     device: torch.device,
@@ -745,7 +941,7 @@ def eval_jepa_1p_arena(
 ) -> dict[str, dict]:
     """Paired head-to-head arena: Plain T=0 backbone vs strictly-public 0.05ms JEPA-1ply lookahead."""
     amp = device.type == "cuda"
-    is_delta = isinstance(jepa_1p, DeltaJepaWorldModel)
+    is_delta = isinstance(jepa_1p, (DeltaJepaWorldModel, StochasticAfterstateJepaWorldModel))
     backbone.eval()
     jepa_1p.eval()
     if vhead_1p is not None:
@@ -856,6 +1052,8 @@ def main() -> None:
     ap.add_argument("--beta-prior", type=float, default=0.05, help="Prior regularization beta for JEPA-1ply lookahead")
     ap.add_argument("--delta", action="store_true", default=True, help="Train Delta-JEPA on turn differences (default: True)")
     ap.add_argument("--no-delta", action="store_false", dest="delta", help="Train Standard JEPA on next-state latents")
+    ap.add_argument("--stochastic", action="store_true", default=False, help="Train Stochastic Afterstate + Chance-Code + InfoNCE JEPA")
+    ap.add_argument("--n-codes", type=int, default=16, help="Number of discrete chance codes for --stochastic")
     ap.add_argument("--save-dataset", default="", help="Optional path to save collected CRN counterfactual dataset (.pt)")
     ap.add_argument("--load-dataset", default="", help="Optional path to load cached CRN counterfactual dataset (.pt)")
     ap.add_argument("--tables", default="selfplay/data/tables")
@@ -894,7 +1092,30 @@ def main() -> None:
             torch.save(data, ds_p)
             print(f"Saved counterfactual dataset ({data['z0'].shape[0]} pairs) -> {ds_p}", flush=True)
 
-    if args.delta:
+    if args.stochastic:
+        wm_2p, jepa_1p, report = train_stochastic_jepa_world_models(
+            data, device,
+            epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
+            jepa_w=args.jepa_w, gap_w=args.gap_w, n_codes=args.n_codes,
+            mc_rollouts=args.mc_rollouts, seed=args.seed,
+        )
+        vhead_1p = None
+        mode_lbl = f"STOCHASTIC AFTERSTATE JEPA (K_c={args.n_codes}, InfoNCE)"
+        print("\n" + "=" * 116)
+        print(f"HELD-OUT COUNTERFACTUAL SIBLING-GAP & LATENT WORLD MODEL REPORT [{mode_lbl}]")
+        print("=" * 116)
+        print(f"{'Model':24s} | {'Leaf BCE':>8s} | {'NC-MSE':>8s} | {'Gap MAE':>8s} | {'r(dV,dY)':>8s} | {'SignAcc':>8s} | {'NCE@1':>7s} | {'PPL':>5s} | {'RawDCos':>7s}")
+        print("-" * 116)
+        for name, m in report.items():
+            nce_s = f"{100.0*m['nce_acc']:6.1f}%" if "nce_acc" in m else "   —   "
+            ppl_s = f"{m['ppl']:5.1f}" if "ppl" in m else "  —  "
+            raw_s = f"{m['raw_dcos']:.4f}" if "raw_dcos" in m else "   —   "
+            print(
+                f"{name:24s} | {m['leaf_bce']:8.4f} | {m['nc_mse']:8.5f} | {m['gap_mae']:8.4f} | "
+                f"{m['gap_corr']:+8.3f} | {100.0*m['sign_acc']:7.1f}% | {nce_s:>7s} | {ppl_s:>5s} | {raw_s:>7s}"
+            )
+        print("=" * 116)
+    elif args.delta:
         wm_2p, jepa_1p, report = train_delta_jepa_world_models(
             data, device,
             epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
@@ -902,6 +1123,19 @@ def main() -> None:
         )
         vhead_1p = None
         cos_hdr = "DeltaCos"
+        print("\n" + "=" * 106)
+        print("HELD-OUT COUNTERFACTUAL SIBLING-GAP & LATENT WORLD MODEL REPORT [DELTA-JEPA (TURN DIFFERENCE)]")
+        print("=" * 106)
+        print(f"{'Model':24s} | {'Leaf BCE':>8s} | {'NC-MSE':>8s} | {'Gap MAE':>8s} | {'r(dV,dY)':>8s} | {'SignAcc':>8s} | {cos_hdr:>8s} | {'RawDCos':>7s}")
+        print("-" * 106)
+        for name, m in report.items():
+            cos_s = f"{m['lat_cos']:.4f}" if "lat_cos" in m else "   —    "
+            raw_s = f"{m['raw_dcos']:.4f}" if "raw_dcos" in m else "   —   "
+            print(
+                f"{name:24s} | {m['leaf_bce']:8.4f} | {m['nc_mse']:8.5f} | {m['gap_mae']:8.4f} | "
+                f"{m['gap_corr']:+8.3f} | {100.0*m['sign_acc']:7.1f}% | {cos_s:>8s} | {raw_s:>7s}"
+            )
+        print("=" * 106)
     else:
         wm_2p, jepa_1p, vhead_1p, report = train_jepa_world_models(
             data, backbone, device,
@@ -909,21 +1143,19 @@ def main() -> None:
             jepa_w=args.jepa_w, gap_w=args.gap_w, mc_rollouts=args.mc_rollouts, seed=args.seed,
         )
         cos_hdr = "LatCos"
-
-    print("\n" + "=" * 106)
-    mode_lbl = "DELTA-JEPA (TURN DIFFERENCE)" if args.delta else "STANDARD JEPA (NEXT STATE)"
-    print(f"HELD-OUT COUNTERFACTUAL SIBLING-GAP & LATENT WORLD MODEL REPORT [{mode_lbl}]")
-    print("=" * 106)
-    print(f"{'Model':24s} | {'Leaf BCE':>8s} | {'NC-MSE':>8s} | {'Gap MAE':>8s} | {'r(dV,dY)':>8s} | {'SignAcc':>8s} | {cos_hdr:>8s} | {'RawDCos':>7s}")
-    print("-" * 106)
-    for name, m in report.items():
-        cos_s = f"{m['lat_cos']:.4f}" if "lat_cos" in m else "   —    "
-        raw_s = f"{m['raw_dcos']:.4f}" if "raw_dcos" in m else "   —   "
-        print(
-            f"{name:24s} | {m['leaf_bce']:8.4f} | {m['nc_mse']:8.5f} | {m['gap_mae']:8.4f} | "
-            f"{m['gap_corr']:+8.3f} | {100.0*m['sign_acc']:7.1f}% | {cos_s:>8s} | {raw_s:>7s}"
-        )
-    print("=" * 106)
+        print("\n" + "=" * 106)
+        print("HELD-OUT COUNTERFACTUAL SIBLING-GAP & LATENT WORLD MODEL REPORT [STANDARD JEPA (NEXT STATE)]")
+        print("=" * 106)
+        print(f"{'Model':24s} | {'Leaf BCE':>8s} | {'NC-MSE':>8s} | {'Gap MAE':>8s} | {'r(dV,dY)':>8s} | {'SignAcc':>8s} | {cos_hdr:>8s} | {'RawDCos':>7s}")
+        print("-" * 106)
+        for name, m in report.items():
+            cos_s = f"{m['lat_cos']:.4f}" if "lat_cos" in m else "   —    "
+            raw_s = f"{m['raw_dcos']:.4f}" if "raw_dcos" in m else "   —   "
+            print(
+                f"{name:24s} | {m['leaf_bce']:8.4f} | {m['nc_mse']:8.5f} | {m['gap_mae']:8.4f} | "
+                f"{m['gap_corr']:+8.3f} | {100.0*m['sign_acc']:7.1f}% | {cos_s:>8s} | {raw_s:>7s}"
+            )
+        print("=" * 106)
 
     arena = {}
     if args.eval_games > 0:
@@ -943,6 +1175,8 @@ def main() -> None:
     out_p.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "backbone_ckpt": str(args.ckpt),
+        "stochastic": bool(args.stochastic),
+        "n_codes": int(args.n_codes) if args.stochastic else 0,
         "delta": bool(args.delta),
         "d_latent": int(wm_2p.d_latent),
         "d_act": int(wm_2p.d_act),

@@ -20,7 +20,10 @@ from oak_jepa import (  # noqa: E402
     ActionJepaHead,
     DeltaJepaWorldModel,
     JointActionJepaWorldModel,
+    StochasticActionJepaHead,
+    StochasticAfterstateJepaWorldModel,
     compute_jepa_multistep_loss,
+    compute_stochastic_jepa_loss,
     encode_root_latents,
     solve_regularized_nash_1ply,
 )
@@ -316,9 +319,132 @@ def test_4_delta_jepa_world_model_and_multistep():
     print(f"[PASS] test_4 Delta-JEPA world model, S_4 equivariance, delta_mode=True loss (ratio={ratio:.4f}), oak_nano_delta_jepa.toml")
 
 
+def test_5_stochastic_afterstate_jepa():
+    """Verify Option 2 Stochastic Afterstate + Chance-Code + Action-InfoNCE JEPA (online head, offline WM, S_4, config)."""
+    torch.manual_seed(55)
+    B, K = 16, 2
+    ids, floats, legal = _make_realistic_obs(B=B, seed=55)
+
+    # 1. Online StochasticActionJepaHead on OakNano: warm-start init parity, S_4 move equivariance, exact trunk_scale ratio
+    cfg_plain = OakTinyConfig(arch="oak_nano", d=64, layers=2, heads=4, ff=128)
+    cfg_stoch = OakTinyConfig(
+        arch="oak_nano", d=64, layers=2, heads=4, ff=128,
+        jepa_head=True, jepa_proj_dim=64, jepa_val_refine=True, jepa_stochastic=True, jepa_codes=8,
+    )
+    m_plain = build_oak_tiny_model(cfg_plain).eval()
+    m_st = build_oak_tiny_model(cfg_stoch).eval()
+    assert isinstance(m_st.jepa_head, StochasticActionJepaHead)
+
+    st = load_init_weights(m_st, m_plain.state_dict(), shrink_alpha=1.0, perturb_beta=0.0)
+    assert st["new"] > 0 and st["skipped"] == 0, st
+    with torch.no_grad():
+        lp_p, vp_p = m_plain(ids, floats, legal, hard_mask=False)
+        lp_s, vp_s = m_st(ids, floats, legal, hard_mask=False)
+        assert (lp_p - lp_s).abs().max().item() < 1e-5
+        assert (vp_p - vp_s).abs().max().item() < 1e-5
+
+        # Activate val_refine_gate and verify strict S_4 move equivariance
+        m_st.jepa_head.val_refine_gate.fill_(0.4)
+        _, vp0, _, aux0 = m_st(ids, floats, legal, return_aux=True, hard_mask=False)
+        fv0 = m_st.forward_value(ids, floats, legal)
+        assert (vp0 - fv0).abs().max().item() < 1e-5
+
+        perm_mv = [1, 3, 0, 2]
+        ids_m, fl_m, leg_m = _permute_moves(ids, floats, legal, perm_mv)
+        _, vp1, _, aux1 = m_st(ids_m, fl_m, leg_m, return_aux=True, hard_mask=False)
+        assert (vp0 - vp1).abs().max().item() < 1e-4
+        assert (aux0["jepa_v_all"][:, perm_mv] - aux1["jepa_v_all"][:, :4]).abs().max().item() < 1e-4
+
+    # 2. Online compute_stochastic_jepa_loss + PPO flat_rl_step_v13 + exact trunk_scale ratio + bf16 inputs
+    m_st.train()
+    act = legal.float().argmax(dim=-1)
+    _, slp, _ = _safe_policy_probs(torch.randn(B, 9), legal > 0)
+    adv = torch.randn(B)
+    tgt_v = F.softmax(torch.randn(B, 3), dim=-1)
+    q_tgt = torch.full((B,), 0.5)
+    row_w = torch.ones(B)
+    with torch.no_grad():
+        _, _, _, aux_e = m_st(ids, floats, legal, return_aux=True, hard_mask=False)
+        cls_e = aux_e["cls"]
+        u_e = aux_e["act_tokens"][torch.arange(B), act.long()]
+        d_raw = torch.stack([cls_e.roll(-1, dims=0) - cls_e, cls_e.roll(-2, dims=0) - cls_e.roll(-1, dims=0)], dim=1)
+        d_proj = m_st.jepa_head.project(d_raw)
+    ema_act = u_e.roll(-1, dims=0).unsqueeze(1)
+    ema_opp = torch.stack([u_e.roll(3, dims=0), u_e.roll(4, dims=0)], dim=1)
+    tgt_vf = torch.stack([tgt_v.roll(-1, dims=0), tgt_v.roll(-2, dims=0)], dim=1)
+    valid_f = torch.ones((B, K), dtype=torch.bool)
+    valid_f[-1, :] = False
+    valid_f[-2, 1] = False
+
+    torch.manual_seed(99)
+    gs15 = measure_trunk_grad_split(
+        m_st, ids, floats, legal, act, slp, adv, tgt_v, q_tgt, None, None, None, None, None,
+        amp=False, clip=0.2, kl_coef=0.1, magnet_t=torch.tensor(0.005), q_coef=0.0, pp_w=0.0, bel_w=0.0,
+        jepa_w=0.5, jepa_trunk_scale=0.15,
+        jepa_ema_proj=d_proj.bfloat16(), jepa_ema_act=ema_act.bfloat16(),
+        jepa_ema_delta=d_raw.bfloat16(), jepa_ema_opp_act=ema_opp.bfloat16(),
+        jepa_tgt_v=tgt_vf, jepa_valid=valid_f,
+    )
+    torch.manual_seed(99)
+    gs100 = measure_trunk_grad_split(
+        m_st, ids, floats, legal, act, slp, adv, tgt_v, q_tgt, None, None, None, None, None,
+        amp=False, clip=0.2, kl_coef=0.1, magnet_t=torch.tensor(0.005), q_coef=0.0, pp_w=0.0, bel_w=0.0,
+        jepa_w=0.5, jepa_trunk_scale=1.0,
+        jepa_ema_proj=d_proj.bfloat16(), jepa_ema_act=ema_act.bfloat16(),
+        jepa_ema_delta=d_raw.bfloat16(), jepa_ema_opp_act=ema_opp.bfloat16(),
+        jepa_tgt_v=tgt_vf, jepa_valid=valid_f,
+    )
+    ratio = gs15["jepa"] / max(gs100["jepa"], 1e-12)
+    assert abs(ratio - 0.15) < 1e-3 and gs15["jepa"] > 0.0, (ratio, gs15)
+
+    m_st.zero_grad(set_to_none=True)
+    loss_s, met_s = flat_rl_step_v13(
+        m_st, ids, floats, legal, act, slp, adv, tgt_v, q_tgt, row_w,
+        None, None, None, None, None,
+        amp=False, clip=0.2, policy_coef=1.0, vf_coef=2.0, kl_coef=0.1, magnet_t=torch.tensor(0.005),
+        q_coef=0.0, pp_w=0.0, bel_w=0.0, val_row_w=row_w,
+        jepa_w=0.5, jepa_trunk_scale=0.15, jepa_pol_w=0.05,
+        jepa_ema_proj=d_proj.bfloat16(), jepa_ema_act=ema_act.bfloat16(),
+        jepa_ema_delta=d_raw.bfloat16(), jepa_ema_opp_act=ema_opp.bfloat16(),
+        jepa_tgt_v=tgt_vf, jepa_valid=valid_f,
+    )
+    loss_s.backward()
+    assert torch.isfinite(loss_s) and met_s["jepa"].item() > 0.0 and met_s["jepa_ppl"].item() >= 1.0
+    assert m_st.jepa_head.code_emb.grad is not None and m_st.jepa_head.code_emb.grad.abs().sum().item() > 0.0
+
+    # 3. Offline StochasticAfterstateJepaWorldModel: zero-init parity + 1p/2p + S_4 equivariance
+    m_st.eval()
+    z0, u_all, _, v0, ctx0 = encode_root_latents(m_st, ids, floats, legal, amp=False, return_ctx=True)
+    wm1 = StochasticAfterstateJepaWorldModel(64, 64, d_ctx=128, use_opp_act=False, n_codes=8, proj_dim=64).eval()
+    wm2 = StochasticAfterstateJepaWorldModel(64, 64, d_ctx=128, use_opp_act=True, n_codes=8, proj_dim=64).eval()
+    w0_exp = torch.softmax(v0, dim=-1)
+    w0_s = w0_exp[:, 0] + 0.5 * w0_exp[:, 2]
+    w1_init, _ = wm1.predict_expected(z0, v0, u_all[:, 0], active_ctx=ctx0)
+    assert (w1_init - w0_s).abs().max().item() < 1e-5, "Zero-init dv_fc2 must preserve root win prob!"
+
+    with torch.no_grad():
+        wm1.dv_fc2.weight.normal_(0.0, 0.05)
+        wm2.dv_fc2.weight.normal_(0.0, 0.05)
+    w1_all, _ = wm1.predict_all_1p(z0, v0, u_all, active_ctx=ctx0)
+    z0_m, u_all_m, _, v0_m, ctx0_m = encode_root_latents(m_st, ids_m, fl_m, leg_m, amp=False, return_ctx=True)
+    w1_all_m, _ = wm1.predict_all_1p(z0_m, v0_m, u_all_m, active_ctx=ctx0_m)
+    assert (w1_all[:, perm_mv] - w1_all_m[:, :4]).abs().max().item() < 1e-4
+    out2 = wm2.forward_train(z0, v0, u_all[:, 0], z0.roll(-1, dims=0) - z0, active_ctx=ctx0, u_opp=u_all[:, 1])
+    assert out2["delta_hat"].shape == (B, 64) and out2["prior_logits"].shape == (B, 8)
+
+    # 4. Strict TOML parsing of oak_nano_stoch_jepa.toml
+    sj_cfg = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "oak_nano_stoch_jepa.toml"))
+    assert os.path.isfile(sj_cfg), f"missing config: {sj_cfg}"
+    asj = parse_args_with_config(["/tmp/oak_nano_stoch_jepa_test", "--config", sj_cfg, "--mode", "rl"])
+    assert asj.arch == "oak_nano" and asj.jepa_head is True and asj.jepa_stochastic is True and asj.jepa_codes == 8
+
+    print(f"[PASS] test_5 Stochastic Afterstate JEPA (ratio={ratio:.4f}, ppl={met_s['jepa_ppl'].item():.2f}, S_4 equivariant, oak_nano_stoch_jepa.toml)")
+
+
 if __name__ == "__main__":
     test_1_jepa_tiny_models_and_equivariance()
     test_2_multistep_jepa_loss_and_grad_budget()
     test_3_joint_action_world_model_and_nash_solver()
     test_4_delta_jepa_world_model_and_multistep()
+    test_5_stochastic_afterstate_jepa()
     print("\nALL OAK JEPA TESTS PASSED!")
