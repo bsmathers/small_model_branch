@@ -3712,9 +3712,9 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     else:
                         f_ref_slp = torch.zeros_like(f_slp, dtype=torch.float16)
                         for rs in range(0, f_ids.shape[0], ub_r_rows):
-                            re = min(f_ids.shape[0], rs + ub_r_rows)
-                            rfn = ref_pol_fn if (re - rs) == ub_r_rows else _ref_pol_slp_flat
-                            f_ref_slp[rs:re] = rfn(ref_model, f_ids[rs:re], f_fl[rs:re], f_leg[rs:re], amp)
+                            r_end = min(f_ids.shape[0], rs + ub_r_rows)
+                            rfn = ref_pol_fn if (r_end - rs) == ub_r_rows else _ref_pol_slp_flat
+                            f_ref_slp[rs:r_end] = rfn(ref_model, f_ids[rs:r_end], f_fl[rs:r_end], f_leg[rs:r_end], amp)
 
             # Precompute stop-gradient EMA JEPA targets (Standard / Delta / Stochastic Afterstate JEPA) once per iter
             is_stoch_jepa = bool(use_jepa_iter and getattr(model.jepa_head, "is_stochastic", False))
@@ -3753,24 +3753,24 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 ema.eval()
                 with torch.no_grad():
                     for rs in range(0, n_dec, ub_r_rows):
-                        re = min(n_dec, rs + ub_r_rows)
+                        r_end = min(n_dec, rs + ub_r_rows)
                         if val_unfilt:
-                            ids_j, fl_j, leg_j, act_j = f_ids[rs:re], f_fl[rs:re], f_leg[rs:re], f_act[rs:re]
+                            ids_j, fl_j, leg_j, act_j = f_ids[rs:r_end], f_fl[rs:r_end], f_leg[rs:r_end], f_act[rs:r_end]
                         else:
-                            ids_j = cg_data["ids"][rs:re].to(device, non_blocking=True)
-                            fl_j = cg_data["floats"][rs:re].to(device, non_blocking=True)
-                            leg_j = cg_data["legal"][rs:re].to(device, non_blocking=True)
-                            act_j = cg_data["action"][rs:re].to(device, non_blocking=True)
+                            ids_j = cg_data["ids"][rs:r_end].to(device, non_blocking=True)
+                            fl_j = cg_data["floats"][rs:r_end].to(device, non_blocking=True)
+                            leg_j = cg_data["legal"][rs:r_end].to(device, non_blocking=True)
+                            act_j = cg_data["action"][rs:r_end].to(device, non_blocking=True)
                         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
                             _, _, _, aux_e = ema(ids_j, fl_j.bfloat16() if amp else fl_j.float(), leg_j, return_aux=True, hard_mask=False)
                             if jepa_ema_cls_all is not None:
-                                jepa_ema_cls_all[rs:re] = aux_e["cls"].bfloat16()
+                                jepa_ema_cls_all[rs:r_end] = aux_e["cls"].bfloat16()
                             else:
                                 proj_e = ema.jepa_head.project(aux_e["cls"])
-                                jepa_ema_proj_all[rs:re] = proj_e.bfloat16()
+                                jepa_ema_proj_all[rs:r_end] = proj_e.bfloat16()
                         if jepa_ema_act_all is not None:
-                            bi_j = torch.arange(re - rs, device=device)
-                            jepa_ema_act_all[rs:re] = aux_e["act_tokens"][bi_j, act_j.long()].bfloat16()
+                            bi_j = torch.arange(r_end - rs, device=device)
+                            jepa_ema_act_all[rs:r_end] = aux_e["act_tokens"][bi_j, act_j.long()].bfloat16()
 
             def _gather_jepa_batch(sl_idx: torch.Tensor):
                 if jepa_ema_proj_all is None and jepa_ema_cls_all is None:
