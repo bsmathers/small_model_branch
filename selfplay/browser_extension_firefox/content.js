@@ -103,7 +103,12 @@
       const safeReq = safeCloneFromPage(pageWin, req);
 
       let log = [];
-      const rawLog = (b && b.log && b.log.length ? b.log : null) || (room.log && room.log.length ? room.log : null);
+      // Live play.pokemonshowdown.com stores protocol lines in `room.battle.stepQueue`
+      // (`room.battle.log` is a function!).
+      const rawLog =
+        (b && b.stepQueue && typeof b.stepQueue !== "function" && b.stepQueue.length ? b.stepQueue : null) ||
+        (b && b.log && typeof b.log !== "function" && b.log.length ? b.log : null) ||
+        (room.log && typeof room.log !== "function" && room.log.length ? room.log : null);
       if (rawLog) {
         const clonedLog = safeCloneFromPage(pageWin, rawLog);
         if (Array.isArray(clonedLog)) {
@@ -116,8 +121,8 @@
 
       const side =
         (safeReq && safeReq.side && safeReq.side.id) ||
-        (room.side && room.side.id) ||
-        (b.mySide && b.mySide.id) ||
+        (typeof room.side === "string" && room.side ? room.side : room.side && room.side.id) ||
+        (b.mySide && (b.mySide.sideid || b.mySide.id)) ||
         null;
       const waiting = Boolean(
         (safeReq && safeReq.wait) ||

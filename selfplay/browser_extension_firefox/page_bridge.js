@@ -29,11 +29,11 @@
 
   function extractLog(room) {
     const b = room.battle;
+    // Live play.pokemonshowdown.com stores protocol lines in `room.battle.stepQueue`
+    // (`room.battle.log` is a method, NOT an array!).
+    if (b && Array.isArray(b.stepQueue) && b.stepQueue.length) return b.stepQueue.slice();
     if (b && Array.isArray(b.log) && b.log.length) return b.log.slice();
     if (Array.isArray(room.log) && room.log.length) return room.log.slice();
-    if (b && b.log && typeof b.log === "object" && typeof b.log.length === "number") {
-      return Array.from(b.log);
-    }
     return [];
   }
 
@@ -59,8 +59,8 @@
     const log = extractLog(room);
     const side =
       (safeReq && safeReq.side && safeReq.side.id) ||
-      (room.side && room.side.id) ||
-      (b.mySide && b.mySide.id) ||
+      (typeof room.side === "string" && room.side ? room.side : room.side && room.side.id) ||
+      (b.mySide && (b.mySide.sideid || b.mySide.id)) ||
       null;
     const waiting = Boolean(
       (safeReq && safeReq.wait) ||
