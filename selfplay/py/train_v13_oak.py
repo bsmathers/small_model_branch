@@ -4170,6 +4170,17 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 atomic_save(payload, latest_path)
                 if save_ckpt:
                     atomic_save(payload, out_dir / f"latest_{it}.pt")
+                    # Rotate full optimizer snapshots (keep newest 3 latest_<iter>.pt; keep all ema_*.pt & latest.pt)
+                    lat_files = sorted(
+                        (int(m.group(1)), p)
+                        for p in out_dir.iterdir()
+                        if (m := re.match(r"^latest_(\d+)\.pt$", p.name))
+                    )
+                    for _, old_p in lat_files[:-3]:
+                        try:
+                            old_p.unlink()
+                        except OSError:
+                            pass
 
             if cd_last:
                 log(out_dir, f"cooldown complete at iter {it}; stopping cleanly.")
