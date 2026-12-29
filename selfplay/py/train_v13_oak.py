@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import faulthandler
+import itertools
 import json
 import math
 import os
@@ -3315,7 +3316,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     if eff_cooldown_from < 0:
         eff_cooldown_from = saved_cd_from if saved_cd_from > 0 else (start_it + 1)
     target_iterations = int(args.iterations)
-    if eff_cooldown_from > 0 and args.stop_after_cooldown:
+    if target_iterations > 0 and eff_cooldown_from > 0 and args.stop_after_cooldown:
         target_iterations = max(target_iterations, eff_cooldown_from + int(args.cooldown_iters) - 1)
 
     mut_exp3_env_idx = -1
@@ -3485,7 +3486,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 eval_no_improve = 0
                 log(out_dir, f"eval_plateau anchor at iter {start_it}: {args.eval_lr_metric}={100.0*best_bench:.2f}% | lr={adaptive_lr:.2e}")
 
-        for it in range(start_it + 1, target_iterations + 1):
+        it_iter = itertools.count(start_it + 1) if target_iterations <= 0 else range(start_it + 1, target_iterations + 1)
+        for it in it_iter:
             if stop_flag["stop"]:
                 break
 
@@ -4243,7 +4245,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 "cooldown_completed": completed_cd,
             }
             save_every_cur = args.cooldown_save_every if in_cd else args.save_every
-            save_ckpt = (it % save_every_cur == 0 or it == target_iterations or cd_last)
+            save_ckpt = (it % save_every_cur == 0 or (target_iterations > 0 and it == target_iterations) or cd_last)
             if save_ckpt:
                 atomic_save({"cfg": asdict(cfg), "model": ema.state_dict(), "state": state}, out_dir / f"ema_{it}.pt")
             if it % 20 == 0 or save_ckpt:

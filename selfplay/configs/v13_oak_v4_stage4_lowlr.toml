@@ -5,8 +5,8 @@
 #       * `eval_lr_metric = "top3_mean"` (v13p + v11 + base, immune to weak-opponent noise)
 #       * `eval_lr_patience = 3` (soaks >=300 iters per plateau before stepping down by x0.70)
 #       * `eval_lr_min_delta = 0.0015`, `eval_lr_drop_thresh = 0.012` (~2.7 sigma on 12k-game top3_mean)
-#       * 500-iter window (`cooldown_from = -1`, `cooldown_iters = 500`, `stop_after_cooldown = true`):
-#         final 10% (50 iters) ramps smoothly to `5.0e-8`, then auto-builds SWA(10) + 4,000-game eval
+#       * 500-iter cooldown ramp (`cooldown_from = -1`, `cooldown_iters = 500`) with NO iteration cap
+#         (`iterations = 0`, `stop_after_cooldown = false`): runs indefinitely until you stop it
 #   - Pure PPO at low LR (`rnad_eta = 0.0`) backed by the 32-snap stratified PFSP own-run pool (`pool_frac = 0.25`)
 #   - Trained strictly on OU teams (80%, Exp3) + above-median Exp3 mutated OU teams (20%); `random_frac = 0.0`
 
@@ -187,16 +187,16 @@ pool_stratified = true
 pool_pfsp = true
 
 ema = 0.985
-iterations = 10000
+iterations = 0
 save_every = 50
 log_grad_split_every = 50
 val_cal_every = 100
 
-# 500-iter low-LR refinement window (auto-anchored at start_it + 1) -> auto-SWA(10) on completion
+# 500-iter cooldown ramp (auto-anchored at start_it + 1) with NO iteration cap (runs forever until stopped)
 cooldown_from = -1
 cooldown_iters = 500
 cooldown_save_every = 50
-stop_after_cooldown = true
+stop_after_cooldown = false
 swa_last = 10
 
 [eval]
