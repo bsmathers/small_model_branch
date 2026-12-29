@@ -1,12 +1,11 @@
 # v13_oak_v4_stage4_lowlr: Extended Low-LR Step-Plateau Refinement + SWA for v13_oak_v4_midgame.
 #
-# Resumes directly from /root/work/v13_oak_v4_midgame/rl/latest.pt (after Stage 3 banks swa.pt at ~iter 6100):
-#   - Slow benchmark-driven step-plateau schedule (`lr_schedule = "eval_plateau"`, `8.0e-7 -> 5.0e-8`):
-#       * `eval_lr_metric = "top3_mean"` (v13p + v11 + base, immune to weak-opponent noise)
-#       * `eval_lr_patience = 3` (soaks >=300 iters per plateau before stepping down by x0.70)
-#       * `eval_lr_min_delta = 0.0015`, `eval_lr_drop_thresh = 0.012` (~2.7 sigma on 12k-game top3_mean)
-#       * 500-iter cooldown ramp (`cooldown_from = -1`, `cooldown_iters = 500`) with NO iteration cap
-#         (`iterations = 0`, `stop_after_cooldown = false`): runs indefinitely until you stop it
+# Resumes directly from /root/work/v13_oak_v4_midgame/rl/latest.pt:
+#   - Simple eval-driven LR schedule (`lr_schedule = "eval_plateau"`, `8.0e-7 -> 5.0e-8`, `step = 0.70`, `patience = 5`):
+#       * Tracks best-known `top3_mean` (`v13p` + `v11` + `base`) every 100 iters
+#       * If eval > best: update best, reset patience = 0
+#       * Otherwise: patience += 1; if patience >= 5 OR (best - eval) >= 1.2%, LR *= 0.70 (clamped at 5.0e-8)
+#       * No global iteration cap (`iterations = 0`) and no cooldown_iters (`cooldown_from = 0`, `cooldown_iters = 0`)
 #   - Pure PPO at low LR (`rnad_eta = 0.0`) backed by the 32-snap stratified PFSP own-run pool (`pool_frac = 0.25`)
 #   - Trained strictly on OU teams (80%, Exp3) + above-median Exp3 mutated OU teams (20%); `random_frac = 0.0`
 
@@ -117,15 +116,15 @@ weight_decay = 1.0e-4
 muon_lr_ratio = 0.5
 max_grad_norm = 0.267
 
-# Slow benchmark-driven low-LR step-plateau schedule (8.0e-7 -> 5.0e-8)
+# Simple eval-driven step-down LR schedule (8.0e-7 -> 5.0e-8, x0.70, patience=5, drop=1.2%)
 lr_schedule = "eval_plateau"
 lr_init = 8.0e-7
 lr_ceil = 8.0e-7
 lr_floor = 5.0e-8
 lr_warmup_iters = 0
 eval_lr_factor = 0.70
-eval_lr_patience = 3
-eval_lr_min_delta = 0.0015
+eval_lr_patience = 5
+eval_lr_min_delta = 0.0
 eval_lr_drop_thresh = 0.012
 eval_lr_metric = "top3_mean"
 
@@ -192,9 +191,9 @@ save_every = 50
 log_grad_split_every = 50
 val_cal_every = 100
 
-# 500-iter cooldown ramp (auto-anchored at start_it + 1) with NO iteration cap (runs forever until stopped)
-cooldown_from = -1
-cooldown_iters = 500
+# No global iteration cap and no cooldown_iters (runs indefinitely until stopped)
+cooldown_from = 0
+cooldown_iters = 0
 cooldown_save_every = 50
 stop_after_cooldown = false
 swa_last = 10

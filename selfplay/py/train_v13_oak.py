@@ -4207,7 +4207,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                         best_bench = bench_cur
                         eval_no_improve = 0
                         log(out_dir, f"eval_plateau anchor iter {it}: {args.eval_lr_metric}={100.0*bench_cur:.2f}% | lr={adaptive_lr:.2e}")
-                    elif bench_cur >= best_bench + float(args.eval_lr_min_delta):
+                    elif (bench_cur > best_bench) if float(args.eval_lr_min_delta) <= 0.0 else (bench_cur >= best_bench + float(args.eval_lr_min_delta)):
                         best_bench = bench_cur
                         eval_no_improve = 0
                         log(out_dir, f"eval_plateau NEW BEST iter {it}: {args.eval_lr_metric}={100.0*bench_cur:.2f}% | holding lr={adaptive_lr:.2e}")
