@@ -5,7 +5,8 @@
 #       * `eval_lr_metric = "top3_mean"` (v13p + v11 + base, immune to weak-opponent noise)
 #       * `eval_lr_patience = 3` (soaks >=300 iters per plateau before stepping down by x0.70)
 #       * `eval_lr_min_delta = 0.0015`, `eval_lr_drop_thresh = 0.012` (~2.7 sigma on 12k-game top3_mean)
-#       * Smooth final 10% tail settle to `5.0e-8` -> auto-SWA(12) + 4,000-game final eval
+#       * Uncapped duration (`stop_after_cooldown = false`, `cooldown_from = 0`): runs open-ended until stopped,
+#         stepping LR strictly on eval plateaus down to `5.0e-8` (run `launch_v13_vast.sh swa` whenever ready)
 #   - Pure PPO at low LR (`rnad_eta = 0.0`) backed by the 32-snap stratified PFSP own-run pool (`pool_frac = 0.25`)
 #   - Trained strictly on OU teams (80%, Exp3) + above-median Exp3 mutated OU teams (20%); `random_frac = 0.0`
 
@@ -186,16 +187,16 @@ pool_stratified = true
 pool_pfsp = true
 
 ema = 0.985
-iterations = 10000
+iterations = 100000
 save_every = 50
 log_grad_split_every = 50
 val_cal_every = 100
 
-# 2000-iter low-LR refinement window (auto-anchored at start_it + 1) -> auto-SWA(12) on completion
-cooldown_from = -1
-cooldown_iters = 2000
+# Uncapped open-ended low-LR refinement (no artificial cooldown stop or tail cap; run `swa` when ready)
+cooldown_from = 0
+cooldown_iters = 0
 cooldown_save_every = 50
-stop_after_cooldown = true
+stop_after_cooldown = false
 swa_last = 12
 
 [eval]
