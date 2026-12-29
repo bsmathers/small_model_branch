@@ -2762,6 +2762,7 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
     gen = torch.Generator(device=device).manual_seed(args.seed + 1000 + start_it)
     stop_flag = {"stop": False}
     last_done_it = start_it
+    completed_cd = False
 
     def _on_sig(signum, _frame):
         stop_flag["stop"] = True
@@ -3199,12 +3200,32 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         best_bench = float(st.get("best_bench", -1.0))
         eval_no_improve = int(st.get("eval_no_improve", 0))
         saved_cd_from = int(st.get("cooldown_from_active", 0))
+        saved_cd_iters = int(st.get("cooldown_iters_active", 0))
+        saved_cd_done = bool(st.get("cooldown_completed", False))
+        saved_eval_metric = str(st.get("eval_lr_metric", "all_mean"))
+        new_eval_stage = (
+            args.lr_schedule == "eval_plateau"
+            and (
+                saved_cd_done
+                or saved_eval_metric != str(args.eval_lr_metric)
+                or (saved_cd_from > 0 and saved_cd_iters > 0 and start_it >= saved_cd_from + saved_cd_iters - 1)
+            )
+        )
+        if new_eval_stage:
+            # Transitioning cleanly into a new eval_plateau stage (e.g. Stage 3 -> Stage 4):
+            # re-anchor best_bench on the new metric, start at lr_init, and open a fresh cooldown window.
+            best_bench = -1.0
+            eval_no_improve = 0
+            saved_cd_from = 0
+            if float(args.lr_init) > 0.0:
+                adaptive_lr = max(float(args.lr_floor), min(float(args.lr_ceil), float(args.lr_init)))
         if not opt_loaded and opt_warmup_total <= 0:
             opt_warmup_total = 50
             opt_warmup_done = 0
         resumed = True
         warm_note = f", opt_warmup={opt_warmup_done}/{opt_warmup_total}" if opt_warmup_done < opt_warmup_total else ""
-        log(out_dir, f"resumed v13 RL at iter {start_it} ({seen:,} dec, {total_games:,} games, adapt_lr={adaptive_lr:.2e}{warm_note})")
+        stage_note = f", new_eval_stage(metric={args.eval_lr_metric})" if new_eval_stage else ""
+        log(out_dir, f"resumed v13 RL at iter {start_it} ({seen:,} dec, {total_games:,} games, adapt_lr={adaptive_lr:.2e}{warm_note}{stage_note})")
     elif args.init:
         ck = torch.load(args.init, map_location="cpu", weights_only=False)
         sd = ck.get("ema") or ck["model"]
@@ -3443,6 +3464,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     gpu_mon = GpuMonitor(device) if device.type == "cuda" else None
     stop_flag = {"stop": False}
     last_done_it = start_it
+    completed_cd = False
 
     def _on_sig(signum, _frame):
         stop_flag["stop"] = True
@@ -4207,13 +4229,18 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                                 f"(best={100.0*best_bench:.2f}%, wait {eval_no_improve}/{args.eval_lr_patience}) | lr={adaptive_lr:.2e}",
                             )
 
+            if cd_last:
+                completed_cd = True
             state = {
                 "iteration": it, "seen": seen, "games": total_games,
                 "sched_step": sched_step, "adaptive_lr": adaptive_lr,
                 "kl_low_streak": kl_low_streak, "kl_high_streak": kl_high_streak,
                 "opt_warmup_total": opt_warmup_total, "opt_warmup_done": opt_warmup_done,
                 "best_bench": best_bench, "eval_no_improve": eval_no_improve,
+                "eval_lr_metric": str(args.eval_lr_metric),
                 "cooldown_from_active": eff_cooldown_from,
+                "cooldown_iters_active": int(args.cooldown_iters),
+                "cooldown_completed": completed_cd,
             }
             save_every_cur = args.cooldown_save_every if in_cd else args.save_every
             save_ckpt = (it % save_every_cur == 0 or it == target_iterations or cd_last)
@@ -4259,7 +4286,10 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 "adaptive_lr": adaptive_lr, "kl_low_streak": kl_low_streak, "kl_high_streak": kl_high_streak,
                 "opt_warmup_total": opt_warmup_total, "opt_warmup_done": opt_warmup_done,
                 "best_bench": best_bench, "eval_no_improve": eval_no_improve,
+                "eval_lr_metric": str(args.eval_lr_metric),
                 "cooldown_from_active": eff_cooldown_from,
+                "cooldown_iters_active": int(args.cooldown_iters),
+                "cooldown_completed": completed_cd,
             }
             payload = {
                 "cfg": asdict(cfg), "model": model.state_dict(), "ema": ema.state_dict(),
