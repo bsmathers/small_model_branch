@@ -582,16 +582,22 @@ class OakRby5Model(nn.Module):
         opp_is_gnd = ((opp_act_ty[:, 0:1] == 4) | (opp_act_ty[:, 1:2] == 4)).to(dt)
         opp_is_gho = ((opp_act_ty[:, 0:1] == 7) | (opp_act_ty[:, 1:2] == 7)).to(dt)
         opp_is_fir = ((opp_act_ty[:, 0:1] == 8) | (opp_act_ty[:, 1:2] == 8)).to(dt)
+        opp_is_elec = ((opp_act_ty[:, 0:1] == 11) | (opp_act_ty[:, 1:2] == 11)).to(dt)
         opp_is_ice = ((opp_act_ty[:, 0:1] == 13) | (opp_act_ty[:, 1:2] == 13)).to(dt)
         opp_slp_cl = f["extra"][:, 57:58]
         opp_frz_cl = f["extra"][:, 59:60]
         is_status_para = (bp_mv <= 1.0) & (act_mv_ex[..., 2] > 0.5)
         is_norm_para = (bp_mv > 1.0) & (mv_t_idx == 0) & (act_mv_ex[..., 2] > 0.05)
         is_elec_para = (bp_mv > 1.0) & (mv_t_idx == 11) & (act_mv_ex[..., 2] > 0.05)
+        is_gho_para = (bp_mv > 1.0) & (mv_t_idx == 7) & (act_mv_ex[..., 2] > 0.05)
         can_para_m = torch.where(
             is_status_para,
             torch.where(mv_t_idx == 11, 1.0 - opp_is_gnd, torch.ones_like(eff_mv)),
-            torch.where(is_norm_para, (1.0 - opp_is_norm) * (1.0 - opp_is_gho), torch.where(is_elec_para, 1.0 - opp_is_gnd, torch.ones_like(eff_mv))),
+            torch.where(
+                is_norm_para | is_gho_para,
+                (1.0 - opp_is_norm) * (1.0 - opp_is_gho),
+                torch.where(is_elec_para, (1.0 - opp_is_gnd) * (1.0 - opp_is_elec), torch.ones_like(eff_mv)),
+            ),
         )
         eff_para_p = acc_mv * act_mv_ex[..., 2] * can_para_m * opp_act_nost * live_mv
         eff_sleep_p = acc_mv * act_meta[..., 5] * (1.0 - opp_slp_cl) * opp_act_nost * live_mv
@@ -872,8 +878,11 @@ class OakRby5Model(nn.Module):
             own_ctr_pers = (dmg_vs_act * own_is_ctr_mv[:, 0].to(dt)).amax(dim=-1, keepdim=True) / opp_act_hp
             opp_ctr_act_d = (dm_opp_eff[:, 0] * opp_act_norm[:, :, None]).sum(dim=1)
             opp_ctr_pers = (opp_ctr_act_d * (opp_is_ctr_mv.to(dt) * opp_act_norm[:, :, None]).sum(dim=1)).amax(dim=-1, keepdim=True) / own_act_hp.clamp_min(1e-3)
-            own_ctr_dmg = torch.maximum((opp_last_ctr * 2.0 * own_took_dmg_v2 / opp_act_hp).clamp(0.0, 2.0), own_ctr_pers).clamp(0.0, 2.0)
-            opp_ctr_dmg = torch.maximum((own_last_ctr * 2.0 * opp_took_dmg_v2 / own_act_hp.clamp_min(1e-3)).clamp(0.0, 2.0), opp_ctr_pers).clamp(0.0, 2.0)
+            # Scale raw HP-fraction damage by max_hp ratio so Counter reflects exact 2 * raw_HP_lost / target_HP!
+            own_mhp_f = own_sp_st[:, 0, 0:1].clamp_min(1e-3)
+            opp_mhp_f = opp_act_st[:, 0:1].clamp_min(1e-3)
+            own_ctr_dmg = torch.maximum((opp_last_ctr * 2.0 * own_took_dmg_v2 * (own_mhp_f / opp_mhp_f) / opp_act_hp).clamp(0.0, 2.0), own_ctr_pers).clamp(0.0, 2.0)
+            opp_ctr_dmg = torch.maximum((own_last_ctr * 2.0 * opp_took_dmg_v2 * (opp_mhp_f / own_mhp_f) / own_act_hp.clamp_min(1e-3)).clamp(0.0, 2.0), opp_ctr_pers).clamp(0.0, 2.0)
             field_parts.extend([
                 our_team_rpp, our_team_rec_rpp, foe_team_rpp, foe_team_rec_rpp,
                 (our_team_rpp - foe_team_rpp), (our_team_rec_rpp - foe_team_rec_rpp),

@@ -17,6 +17,7 @@ import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlparse
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -28,28 +29,53 @@ if str(REPO) not in sys.path:
 from oak_showdown_adapter import DEFAULT_TABLES_DIR, OakShowdownAdapter  # noqa: E402
 
 
+def _allowed_cors_origin(origin: str | None) -> str | None:
+    if not origin:
+        return None
+    o = origin.strip()
+    try:
+        p = urlparse(o)
+    except ValueError:
+        return None
+    if p.path or p.params or p.query or p.fragment or p.username or p.password:
+        return None
+    scheme = (p.scheme or "").lower()
+    host = (p.hostname or "").lower()
+    if scheme in ("chrome-extension", "moz-extension"):
+        return o if p.netloc else None
+    if scheme == "http" and host in ("127.0.0.1", "localhost"):
+        return o
+    if scheme in ("http", "https") and (host == "play.pokemonshowdown.com" or host.endswith(".psim.us")):
+        return o
+    return None
+
+
 def make_handler(adapter: OakShowdownAdapter, lock: threading.Lock):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args) -> None:
             # Concise server logging
             sys.stderr.write(f"[oak-server] {self.address_string()} - {fmt % args}\n")
 
+        def _send_cors_headers(self) -> None:
+            allow = _allowed_cors_origin(self.headers.get("Origin"))
+            if allow:
+                self.send_header("Access-Control-Allow-Origin", allow)
+                self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
         def _send_json(self, code: int, payload: dict) -> None:
             raw = json.dumps(payload).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self._send_cors_headers()
             self.end_headers()
             self.wfile.write(raw)
 
         def do_OPTIONS(self) -> None:
             self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self._send_cors_headers()
             self.end_headers()
 
         def do_GET(self) -> None:
@@ -76,12 +102,19 @@ def make_handler(adapter: OakShowdownAdapter, lock: threading.Lock):
             except Exception as e:
                 self._send_json(400, {"status": "error", "message": f"Invalid JSON: {e}"})
                 return
+            if not isinstance(data, dict):
+                self._send_json(400, {"status": "error", "message": "JSON body must be an object"})
+                return
 
             route = self.path.rstrip("/")
             if route == "/reset":
-                with lock:
-                    adapter.reset_battle(data.get("battle_id"))
-                self._send_json(200, {"status": "ok"})
+                try:
+                    with lock:
+                        adapter.reset_battle(data.get("battle_id"))
+                    self._send_json(200, {"status": "ok"})
+                except Exception as e:
+                    traceback.print_exc()
+                    self._send_json(500, {"status": "error", "message": f"{type(e).__name__}: {e}"})
                 return
 
             if route == "/predict":

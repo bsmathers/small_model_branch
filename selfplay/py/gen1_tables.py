@@ -305,9 +305,9 @@ def build_gen1_tables(root: Path = SELFPLAY_DIR, save_path: Path | None = DEFAUL
         mv_info_by_name[key] = info
         base_pp = zig_pp.get(key, 0)
         mv_maxpp[mid] = float(min((base_pp // 5) * 8, 61)) if base_pp > 0 else 0.0
-        # Gen 1 Counter triggers on Normal or Fighting damaging moves (including fixed-dmg Seismic Toss / SonicBoom / Super Fang)
-        is_ctr = (info["type"] in ("Normal", "Fighting")) and (
-            info["bp"] > 0 or key in ("seismictoss", "sonicboom", "superfang", "counter", "bide")
+        # Gen 1 Counter triggers on Normal or Fighting damaging moves (including fixed-dmg Seismic Toss / SonicBoom / Super Fang, never Counter itself)
+        is_ctr = (info["type"] in ("Normal", "Fighting")) and (key != "counter") and (
+            info["bp"] > 0 or key in ("seismictoss", "sonicboom", "superfang", "bide")
         )
         mv_counterable[mid] = 1.0 if is_ctr else 0.0
         prio = 1.0 if key == "quickattack" else (-1.0 if key == "counter" else 0.0)

@@ -20,11 +20,12 @@
   let settings = { ...DEFAULT_SETTINGS };
   let lastPred = null;
   let lastSnap = null;
-  let lastAutoRqid = null;
+  const lastAutoByBattle = Object.create(null);
   let minimized = false;
   let inFlightKey = null;
   let bridgeSeen = false;
   let lastDirectSig = "";
+  let lastActiveBattleId = null;
 
   chrome.storage.local.get(DEFAULT_SETTINGS, (res) => {
     settings = { ...DEFAULT_SETTINGS, ...(res || {}) };
@@ -50,24 +51,66 @@
     return null;
   }
 
-  function findActiveBattleRoomDirect(pageWin) {
+  function isGen1SinglesBattleDirect(room) {
+    try {
+      if (!room || !room.battle) return false;
+      const b = room.battle;
+      const id = String(room.id || b.id || "").toLowerCase();
+      const tier = String(b.tier || "").toLowerCase();
+      const gt = String(b.gameType || "").toLowerCase();
+      if ((gt && gt !== "singles") || /doubles|triples|multi|freeforall/.test(tier) || /doubles|triples|multi/.test(id)) {
+        return false;
+      }
+      if (Number(b.gen) === 1) return true;
+      if (/^battle-gen1(?![0-9])/.test(id)) return true;
+      if (/\[gen 1\]/.test(tier)) return true;
+    } catch (_e) {}
+    return false;
+  }
+
+  function hasLiveRequestDirect(room) {
+    try {
+      const b = room && room.battle;
+      if (!b || b.ended) return false;
+      return Boolean(room.request || b.request);
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function findActiveBattleRoomDirect(pageWin, preferId = null) {
     try {
       const app = pageWin && pageWin.app;
       if (!app) return null;
-      if (app.curRoom && app.curRoom.battle) return app.curRoom;
-      if (app.curSideRoom && app.curSideRoom.battle) return app.curSideRoom;
-      if (app.rooms) {
-        let fallback = null;
-        const keys = Object.keys(app.rooms);
-        for (let i = 0; i < keys.length; i++) {
-          const r = app.rooms[keys[i]];
-          if (!r || !r.battle) continue;
-          if (!fallback) fallback = r;
-          const el = r.el || (r.$el && r.$el[0]);
-          if (el && el.offsetParent !== null) return r;
-        }
-        if (fallback) return fallback;
+      if (preferId && app.rooms && app.rooms[preferId] && isGen1SinglesBattleDirect(app.rooms[preferId])) {
+        return app.rooms[preferId];
       }
+      const candidates = [];
+      const seen = new Set();
+      const add = (r) => {
+        if (!r || seen.has(r) || !isGen1SinglesBattleDirect(r)) return;
+        seen.add(r);
+        candidates.push(r);
+      };
+      add(app.curRoom);
+      add(app.curSideRoom);
+      if (app.rooms) {
+        const keys = Object.keys(app.rooms);
+        for (let i = 0; i < keys.length; i++) add(app.rooms[keys[i]]);
+      }
+      if (!candidates.length) return null;
+      const visibleLive = candidates.find((r) => {
+        const el = r.el || (r.$el && r.$el[0]);
+        return hasLiveRequestDirect(r) && el && el.offsetParent !== null;
+      });
+      if (visibleLive) return visibleLive;
+      const anyLive = candidates.find((r) => hasLiveRequestDirect(r));
+      if (anyLive) return anyLive;
+      const visibleAny = candidates.find((r) => {
+        const el = r.el || (r.$el && r.$el[0]);
+        return el && el.offsetParent !== null;
+      });
+      return visibleAny || candidates[0];
     } catch (_e) {}
     return null;
   }
@@ -107,8 +150,7 @@
         try {
           if (p.boosts) {
             for (const bk of ["atk", "def", "spa", "spd", "spe"]) {
-              const bv = Number(p.boosts[bk] || 0);
-              if (bv) boosts[bk] = bv;
+              boosts[bk] = Number(p.boosts[bk] || 0);
             }
           }
         } catch (_e) {}
@@ -241,35 +283,39 @@
     }
   }
 
+  function getBattleRoomContainer(battleId) {
+    if (!battleId) return null;
+    return document.getElementById("room-" + battleId) || null;
+  }
+
   function executeChoiceDirect(choice) {
-    const { showdown_type, showdown_index, command, name } = choice || {};
-    // Click native Showdown button directly in the DOM (works in both Firefox & Chrome content scripts!)
-    if (showdown_type === "move" && showdown_index >= 1) {
-      const btns = document.querySelectorAll(`button[name="chooseMove"][value="${showdown_index}"]`);
-      for (const btn of btns) {
-        if (!btn.disabled && btn.offsetParent !== null) {
+    const { showdown_type, showdown_index, command, name, battle_id } = choice || {};
+    // Strictly scope DOM clicks to the target battle's room container (#room-<battle_id>) so multi-battle tabs never cross-fire!
+    const root = getBattleRoomContainer(battle_id);
+    if (root) {
+      if (showdown_type === "move" && showdown_index >= 1) {
+        const btn = root.querySelector(`button[name="chooseMove"][value="${showdown_index}"]`);
+        if (btn && !btn.disabled && btn.offsetParent !== null) {
           btn.click();
           return true;
         }
-      }
-    } else if (showdown_type === "switch" && showdown_index >= 2) {
-      const zeroIdx = showdown_index - 1;
-      const btns = document.querySelectorAll(`button[name="chooseSwitch"][value="${zeroIdx}"]`);
-      for (const btn of btns) {
-        if (!btn.disabled && btn.offsetParent !== null) {
+      } else if (showdown_type === "switch" && showdown_index >= 2) {
+        const zeroIdx = showdown_index - 1;
+        const btn = root.querySelector(`button[name="chooseSwitch"][value="${zeroIdx}"]`);
+        if (btn && !btn.disabled && btn.offsetParent !== null) {
           btn.click();
           return true;
         }
-      }
-      const targetNorm = String(name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-      if (targetNorm) {
-        const allSw = document.querySelectorAll('button[name="chooseSwitch"]');
-        for (const b of allSw) {
-          if (b.disabled || b.offsetParent === null) continue;
-          const txt = (b.textContent || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-          if (txt.includes(targetNorm)) {
-            b.click();
-            return true;
+        const targetNorm = String(name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+        if (targetNorm) {
+          const allSw = root.querySelectorAll('button[name="chooseSwitch"]');
+          for (const b of allSw) {
+            if (b.disabled || b.offsetParent === null) continue;
+            const txt = (b.textContent || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+            if (txt === targetNorm) {
+              b.click();
+              return true;
+            }
           }
         }
       }
@@ -278,8 +324,8 @@
     const pageWin = getPageWindow();
     if (pageWin && command) {
       try {
-        const room = findActiveBattleRoomDirect(pageWin);
-        if (room && typeof room.send === "function") {
+        const room = findActiveBattleRoomDirect(pageWin, battle_id || null);
+        if (room && (!battle_id || String(room.id || "") === String(battle_id)) && typeof room.send === "function") {
           room.send(command);
           return true;
         }
@@ -319,7 +365,7 @@
           </div>
         </div>
         <div class="oak-actions">
-          <button id="oak-btn-play" class="oak-play-btn">Play Best Move</button>
+          <button id="oak-btn-play" class="oak-play-btn">Play Move</button>
           <label class="oak-auto-label">
             <input type="checkbox" id="oak-chk-auto" />
             <span>Auto</span>
@@ -382,6 +428,7 @@
     const pol = pred.policy || [];
     const chosenRow = pol.find((r) => r.chosen) || pol[0];
     const choice = {
+      battle_id: pred.battle_id || (lastSnap && lastSnap.battle_id) || null,
       showdown_type: pred.showdown_type,
       showdown_index: pred.showdown_index,
       command: pred.command,
@@ -401,23 +448,19 @@
   function applyButtonHighlight(pred) {
     clearButtonHighlight();
     if (!settings.enabled || !settings.highlightButtons || !pred || pred.status !== "ok") return;
+    const root = getBattleRoomContainer(pred.battle_id || (lastSnap && lastSnap.battle_id));
+    if (!root) return;
     if (pred.showdown_type === "move" && pred.showdown_index >= 1) {
-      document
-        .querySelectorAll(`button[name="chooseMove"][value="${pred.showdown_index}"]`)
-        .forEach((btn) => {
-          if (!btn.disabled && btn.offsetParent !== null) {
-            btn.classList.add("oak-recommended-btn");
-          }
-        });
+      const btn = root.querySelector(`button[name="chooseMove"][value="${pred.showdown_index}"]`);
+      if (btn && !btn.disabled && btn.offsetParent !== null) {
+        btn.classList.add("oak-recommended-btn");
+      }
     } else if (pred.showdown_type === "switch" && pred.showdown_index >= 2) {
       const zeroIdx = pred.showdown_index - 1;
-      document
-        .querySelectorAll(`button[name="chooseSwitch"][value="${zeroIdx}"]`)
-        .forEach((btn) => {
-          if (!btn.disabled && btn.offsetParent !== null) {
-            btn.classList.add("oak-recommended-btn");
-          }
-        });
+      const btn = root.querySelector(`button[name="chooseSwitch"][value="${zeroIdx}"]`);
+      if (btn && !btn.disabled && btn.offsetParent !== null) {
+        btn.classList.add("oak-recommended-btn");
+      }
     }
   }
 
@@ -585,13 +628,29 @@
     if (!settings.enabled) return;
 
     if (!snap || !snap.active || snap.ended) {
+      if (snap && snap.ended && snap.battle_id && lastActiveBattleId === snap.battle_id) {
+        chrome.runtime.sendMessage({ type: "OAK_RESET", battle_id: snap.battle_id }, () => {});
+        delete lastAutoByBattle[snap.battle_id];
+        lastActiveBattleId = null;
+      }
+      inFlightKey = null;
       lastPred = null;
       clearButtonHighlight();
       renderHud();
       return;
     }
 
+    if (lastActiveBattleId && lastActiveBattleId !== snap.battle_id) {
+      inFlightKey = null;
+      lastPred = null;
+      clearButtonHighlight();
+      renderHud();
+    }
+    lastActiveBattleId = snap.battle_id;
+
     if (snap.waiting || !snap.request) {
+      // Clear inFlightKey so clicking Showdown's "Cancel" re-queries and restores highlights cleanly!
+      inFlightKey = null;
       lastPred = {
         status: snap.request ? "wait" : "no_request",
         message: snap.request ? "Waiting for opponent..." : `Spectating / waiting for request (${snap.battle_id})...`,
@@ -619,29 +678,51 @@
         },
       },
       (resp) => {
+        // Drop stale / out-of-order responses if battle state moved on while request was in flight
+        if (reqKey !== inFlightKey) return;
+        if (!lastSnap || !lastSnap.active || lastSnap.ended || lastSnap.waiting || lastSnap.battle_id !== snap.battle_id || lastSnap.rqid !== snap.rqid) {
+          return;
+        }
         if (chrome.runtime.lastError) {
           renderHud(`Extension error: ${chrome.runtime.lastError.message}`);
           inFlightKey = null;
           return;
         }
         if (!resp || !resp.ok) {
-          renderHud(`Server offline (${settings.serverUrl}). Start oak_showdown_server.py`);
+          const srvMsg = resp && resp.data && resp.data.message ? `Server error: ${resp.data.message}` : `Server offline (${settings.serverUrl}). Start oak_showdown_server.py`;
+          renderHud(srvMsg);
           inFlightKey = null;
           return;
         }
-        lastPred = resp.data;
+        const pred = resp.data;
+        lastPred = pred;
         renderHud();
-        applyButtonHighlight(lastPred);
+        applyButtonHighlight(pred);
 
+        const hasWarn = Boolean(pred && pred.state_summary && pred.state_summary.warning);
         if (
           settings.autoPlay &&
-          lastPred &&
-          lastPred.status === "ok" &&
+          pred &&
+          pred.status === "ok" &&
+          !hasWarn &&
           snap.rqid != null &&
-          snap.rqid !== lastAutoRqid
+          lastAutoByBattle[snap.battle_id] !== snap.rqid
         ) {
-          lastAutoRqid = snap.rqid;
-          setTimeout(() => sendExecuteChoice(lastPred), 150);
+          lastAutoByBattle[snap.battle_id] = snap.rqid;
+          setTimeout(() => {
+            if (
+              settings.autoPlay &&
+              lastSnap &&
+              lastSnap.active &&
+              !lastSnap.ended &&
+              !lastSnap.waiting &&
+              lastSnap.battle_id === snap.battle_id &&
+              lastSnap.rqid === snap.rqid &&
+              lastPred === pred
+            ) {
+              sendExecuteChoice(pred);
+            }
+          }, 150);
         }
       }
     );
@@ -664,7 +745,7 @@
       if (!snap) return;
       const lb = snap.live_battle || {};
       const sig = snap.active
-        ? `${snap.battle_id}|${snap.log.length}|${snap.rqid}|${snap.turn}|${snap.waiting}|${snap.ended}|${lb.at_queue_end ? 1 : 0}|${lb.p2 ? lb.p2.active_species : ""}`
+        ? `${snap.battle_id}|${snap.log.length}|${snap.rqid}|${snap.turn}|${snap.waiting}|${snap.ended}|${lb.at_queue_end ? 1 : 0}|${lb.p1 ? lb.p1.active_species : ""}|${lb.p2 ? lb.p2.active_species : ""}`
         : `INACTIVE|${snap.hasApp}|${snap.roomId}|${snap.readError || ""}`;
       if (sig !== lastDirectSig) {
         lastDirectSig = sig;

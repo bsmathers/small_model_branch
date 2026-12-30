@@ -242,8 +242,11 @@ fn recordPublicHistory(before: *const Battle, after: *const Battle, c0: pkmn.Cho
             acted[s] = 1.0;
             if (isRecoveryMove(acts[s])) rec_mv[s] = 1.0 else if (isStatusOrSetupMove(acts[s])) status_mv[s] = 1.0;
         }
-        if (ord_b != 0) {
-            const slot = ord_b - 1;
+        // Track the Pokemon active at end of turn (`ord_a`, catching switch-in damage/status/KOs),
+        // falling back to `ord_b` only if no mon is active after the update.
+        const track_ord = if (ord_a != 0) ord_a else ord_b;
+        if (track_ord != 0) {
+            const slot = track_ord - 1;
             const mb = &sb.pokemon[slot];
             const ma = &sa.pokemon[slot];
             const pb = @as(i32, @intCast(events.publicPct(mb.hp, mb.stats.hp)));
@@ -253,7 +256,8 @@ fn recordPublicHistory(before: *const Battle, after: *const Battle, c0: pkmn.Cho
                 progress = true;
                 ev_flag = 1.0;
             }
-            if (mb.status != ma.status) {
+            // Compare public status category (not raw sleep countdown bits) so sleeping turns don't trigger progress.
+            if (events.statusCategory(mb.status) != events.statusCategory(ma.status)) {
                 progress = true;
                 ev_flag = 1.0;
             }
@@ -616,7 +620,49 @@ const EndgameSnap = struct {
     turns_since_progress: u16 = 0,
     hist: [2][V12_HIST][V12_HIST_DIM]f32 = std.mem.zeroes([2][V12_HIST][V12_HIST_DIM]f32),
     hist_len: u8 = 0,
+    parent_node: [2]?rnative.Node = .{ null, null },
+    last: [2][2]rnative.Act = .{ .{ .{}, .{} }, .{ .{}, .{} } },
+    sent: [2]rnative.Option = .{ .{}, .{} },
 };
+
+fn captureSnap(game: *const Game) EndgameSnap {
+    var snap = EndgameSnap{
+        .battle = game.battle,
+        .result = game.result,
+        .knowledge = game.knowledge,
+        .elapsed = game.elapsed,
+        .public_damage = game.public_damage,
+        .public_binding = game.public_binding,
+        .public_brn_drops = game.public_brn_drops,
+        .public_par_drops = game.public_par_drops,
+        .turns_since_progress = game.turns_since_progress,
+        .hist = game.hist,
+        .hist_len = game.hist_len,
+    };
+    for (0..2) |p| {
+        const pl = &game.players[p];
+        snap.last[p] = pl.last;
+        snap.sent[p] = pl.sent;
+        if (pl.parent != NONE) {
+            var pn = pl.nodes[pl.parent];
+            pn.game.prev_node = null;
+            snap.parent_node[p] = pn;
+        }
+    }
+    return snap;
+}
+
+fn restoreSnapPlayers(game: *Game, snap: *const EndgameSnap) void {
+    game.players = .{ .{}, .{} };
+    for (0..2) |p| {
+        if (snap.parent_node[p]) |pn| {
+            game.players[p].nodes[0] = pn;
+            game.players[p].nodes[0].game.prev_node = null;
+            game.players[p].current = 0;
+            game.players[p].anchor = 0;
+        }
+    }
+}
 
 const SnapShard = struct {
     items: [SNAP_PER_SHARD]EndgameSnap = undefined,
@@ -644,11 +690,15 @@ fn updatePublicBinding(before: *const Battle, after: *const Battle, c0: pkmn.Cho
         const fb = &before.sides[q];
         const fa = &after.sides[q];
         if (sb.order[0] == 0 or sa.order[0] == 0 or sb.order[0] != sa.order[0]) continue;
-        if (fb.order[0] == 0 or fa.order[0] == 0 or fb.order[0] != fa.order[0]) continue;
+        if (fa.order[0] == 0) continue;
         if (sa.pokemon[sa.order[0] - 1].hp == 0 or fa.pokemon[fa.order[0] - 1].hp == 0) continue;
         const act = rnative.actOf(before, after, s, cs[s]);
         if (!isTrappingMove(act.executed)) continue;
-        if (sb.active.volatiles.Binding) {
+        const foe_switched = fb.order[0] == 0 or fb.order[0] != fa.order[0];
+        if (foe_switched) {
+            // Trapped opponent switched out and trapper re-wrapped the incoming Pokemon (fresh 2-5 turn bind).
+            out[s] = if (sa.active.volatiles.Binding) 1 else 0;
+        } else if (sb.active.volatiles.Binding) {
             const next = prev[s] +| 1;
             out[s] = if (next >= 5) 0 else next;
         } else {
@@ -671,6 +721,7 @@ fn publicTrapProb(uses: u8) f32 {
 /// Public Gen 1 Burn/Paralysis stat-reapplication drop counts (0..8 for /2 burn Atk, 0..4 for /4 para Spe).
 /// Uses ONLY public fields (order[0], hp==0, status, boosts, executed move) so zero hidden info can leak.
 fn updatePublicStatusDrops(
+    env: *const Env,
     before: *const Battle,
     after: *const Battle,
     c0: pkmn.Choice,
@@ -684,11 +735,13 @@ fn updatePublicStatusDrops(
         rnative.actOf(before, after, 1, cs[1]).executed,
     };
     const haze = acts[0] == .Haze or acts[1] == .Haze;
+    const prev_par = par.*;
     var foe_boosted: [2]bool = .{ false, false };
     for (0..2) |q| {
         const qb = &before.sides[q];
         const qa = &after.sides[q];
-        if (qb.order[0] == 0 or qa.order[0] == 0 or acts[q] == .Rage) continue;
+        // Rage and Transform never call statusModify on the opponent.
+        if (qb.order[0] == 0 or qa.order[0] == 0 or acts[q] == .Rage or acts[q] == .Transform or qb.active.volatiles.Rage) continue;
         const q_same = qb.order[0] == qa.order[0];
         const ba = qa.active.boosts;
         const bb = if (q_same) qb.active.boosts else pkmn.gen1.Boosts{};
@@ -712,23 +765,45 @@ fn updatePublicStatusDrops(
         const has_brn = pkmn.gen1.Status.is(ma.status, .BRN);
         const has_par = pkmn.gen1.Status.is(ma.status, .PAR);
         const same = sb.order[0] == sa.order[0] and sb.order[0] != 0;
+        var had_brn = false;
+        var had_par = false;
         var bd: u8 = 0;
         var pd: u8 = 0;
-        if (!same or haze) {
+        if (haze) {
+            // In Gen 1 (mechanics.zig:2049), Haze resets active stats to stored stats WITHOUT calling statusModify!
+            bd = 0;
+            pd = 0;
+        } else if (!same) {
             bd = if (has_brn) 1 else 0;
             pd = if (has_par) 1 else 0;
         } else {
             const mb = &sb.pokemon[sb.order[0] - 1];
-            const had_brn = pkmn.gen1.Status.is(mb.status, .BRN);
-            const had_par = pkmn.gen1.Status.is(mb.status, .PAR);
+            had_brn = pkmn.gen1.Status.is(mb.status, .BRN);
+            had_par = pkmn.gen1.Status.is(mb.status, .PAR);
             bd = if (!has_brn) 0 else if (!had_brn or brn[s] == 0) 1 else brn[s];
             pd = if (!has_par) 0 else if (!had_par or par[s] == 0) 1 else par[s];
         }
         const ba = sa.active.boosts;
         const bb = if (same and !haze) sb.active.boosts else pkmn.gen1.Boosts{};
         // Own Atk/Spe boost recomputes that stat from unmodified base (wiping burn/para drop on that stat).
-        if (ba.atk > bb.atk) bd = 0;
-        if (ba.spe > bb.spe) pd = 0;
+        // If `s` was NOT burned/paralyzed at turn start and boosted BEFORE receiving BRN/PAR later in the turn
+        // (e.g. faster Agility + slower Thunder Wave), the newly applied status drop persists (`bd=1`/`pd=1`).
+        const s_faster_pub = blk: {
+            const qb = &before.sides[q];
+            if (!same or qb.order[0] == 0) break :blk false;
+            const ps = movePriority(acts[s]);
+            const pq = movePriority(acts[q]);
+            if (ps != pq) break :blk ps > pq;
+            var spe_s = boostedStat(env.std_spe[@intFromEnum(sb.active.species)], sb.active.boosts.spe);
+            var k_s: u8 = 0;
+            while (k_s < prev_par[s]) : (k_s += 1) spe_s = @max(1, spe_s / 4);
+            var spe_q = boostedStat(env.std_spe[@intFromEnum(qb.active.species)], qb.active.boosts.spe);
+            var k_q: u8 = 0;
+            while (k_q < prev_par[q]) : (k_q += 1) spe_q = @max(1, spe_q / 4);
+            break :blk spe_s > spe_q;
+        };
+        if (ba.atk > bb.atk and (had_brn or !has_brn or !s_faster_pub)) bd = 0;
+        if (ba.spe > bb.spe and (had_par or !has_par or !s_faster_pub)) pd = 0;
         // Unboosts on `s`: lowering Atk/Spe recomputes that stat then applies statusModify once;
         // lowering any OTHER stat on `s` re-applies statusModify onto the existing burned Atk / paralyzed Spe.
         const unboost_not_atk = (ba.def < bb.def) or (ba.spe < bb.spe) or (ba.spc < bb.spc) or (ba.accuracy < bb.accuracy);
@@ -822,10 +897,16 @@ fn publicLastDamageFor(env: *const Env, before: *const Battle, after: *const Bat
     const atk_own = isDamagingMove(act_own);
     const atk_foe = isDamagingMove(act_foe);
     if (!atk_own and !atk_foe and own_drop == 0 and foe_pct == 0) return previous;
-    if (atk_foe and !atk_own and (act_foe == .SeismicToss or act_foe == .NightShade)) return 100;
+    if (atk_foe and !atk_own and (act_foe == .SeismicToss or act_foe == .NightShade)) {
+        const tgt_same = own_a.order[0] != 0 and own_a.order[0] == own_b.order[0];
+        if (tgt_same and own_b.active.volatiles.Substitute) return 100;
+        const own_hp_b: u16 = if (own_a.order[0] != 0) own_b.pokemon[own_a.order[0] - 1].hp else 100;
+        return @min(100, own_hp_b);
+    }
     if (own_drop > 0 and foe_pct == 0) {
         if (atk_foe or own_b.active.volatiles.Confusion) return own_drop;
-        return 0;
+        // Creating a Substitute or taking passive Burn/Poison/Leech Seed damage does NOT zero Gen 1 last_damage.
+        return previous;
     }
     if (foe_pct > 0 and own_drop == 0) {
         const top = env.std_hp[@intFromEnum(foe_species)];
@@ -848,7 +929,8 @@ fn publicLastDamageFor(env: *const Env, before: *const Battle, after: *const Bat
         const top = env.std_hp[@intFromEnum(foe_species)];
         return @intCast(@max(1, foe_pct * top / 100));
     }
-    return 0;
+    // after.last_damage != 0 (verified above), e.g. Recover/Rest after hit or Substitute absorbed hit: preserve previous.
+    return previous;
 }
 
 pub const Env = struct {
@@ -1139,19 +1221,7 @@ pub export fn pkrl_snap_save(env: *Env, n: u32, snap_ids: [*]const u32, game_ids
             return -1;
         }
         const game = &env.games[gid];
-        env.snaps[sid] = .{
-            .battle = game.battle,
-            .result = game.result,
-            .knowledge = game.knowledge,
-            .elapsed = game.elapsed,
-            .public_damage = game.public_damage,
-            .public_binding = game.public_binding,
-            .public_brn_drops = game.public_brn_drops,
-            .public_par_drops = game.public_par_drops,
-            .turns_since_progress = game.turns_since_progress,
-            .hist = game.hist,
-            .hist_len = game.hist_len,
-        };
+        env.snaps[sid] = captureSnap(game);
     }
     return 0;
 }
@@ -1186,18 +1256,19 @@ pub export fn pkrl_snap_restore(env: *Env, n: u32, game_ids: [*]const u32, snap_
         game.hist_len = snap.hist_len;
         game.team_ids = .{ -1, -1 };
         game.team_probs = .{ 0.0, 0.0 };
-        game.players = .{ .{}, .{} };
+        restoreSnapPlayers(game, snap);
         for (0..2) |p| {
             const r = 2 * gid + p;
             bufs.valid[r] = 0;
             bufs.forced[r] = 0;
             bufs.first[r] = 0;
             bufs.n_events[r] = 0;
+            observePlayer(&job, game, p, snap.last[p], snap.sent, r, false) catch |e| {
+                fail("pkrl_snap_restore: {s}", .{@errorName(e)});
+                return -1;
+            };
         }
-        observeBoth(&job, game, gid, .{ .{}, .{} }, .{ .{}, .{} }) catch |e| {
-            fail("pkrl_snap_restore: {s}", .{@errorName(e)});
-            return -1;
-        };
+        bufs.turn[gid] = @intCast(@min(game.battle.turn, 65535));
     }
     return 0;
 }
@@ -1244,6 +1315,15 @@ pub export fn pkrl_set_team_weights(env: *Env, weights: [*]const f32, n: u32) i3
         return -1;
     }
     const count: usize = @intCast(n);
+    var sum: f64 = 0.0;
+    for (0..count) |i| {
+        const w: f64 = @max(0.0, @as(f64, weights[i]));
+        sum += w;
+    }
+    if (!(sum > 0.0) or !std.math.isFinite(sum)) {
+        fail("pkrl_set_team_weights: non-positive weight sum", .{});
+        return -1;
+    }
     if (env.team_cdf.len != count) {
         if (env.team_cdf.len > 0) env.allocator.free(env.team_cdf);
         if (env.team_probs.len > 0) env.allocator.free(env.team_probs);
@@ -1260,15 +1340,6 @@ pub export fn pkrl_set_team_weights(env: *Env, weights: [*]const f32, n: u32) i3
             fail("pkrl_set_team_weights: OutOfMemory", .{});
             return -1;
         };
-    }
-    var sum: f64 = 0.0;
-    for (0..count) |i| {
-        const w: f64 = @max(0.0, @as(f64, weights[i]));
-        sum += w;
-    }
-    if (!(sum > 0.0) or !std.math.isFinite(sum)) {
-        fail("pkrl_set_team_weights: non-positive weight sum", .{});
-        return -1;
     }
     var acc: f64 = 0.0;
     for (0..count) |i| {
@@ -1594,7 +1665,8 @@ fn stepGame(job: *Job, g: usize) !void {
         }
     }
     const before = game.battle;
-    const result = if (env.skip_events or env.tree_compact_f16) blk: {
+    // Live games must only suppress protocol events when `env.skip_events` is set (never on `tree_compact_f16`).
+    const result = if (env.skip_events) blk: {
         var options = pkmn.battle.options(pkmn.protocol.NULL, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
         break :blk game.battle.update(c[0], c[1], &options) catch {
             job.stats.engine_errors += 1;
@@ -1615,7 +1687,7 @@ fn stepGame(job: *Job, g: usize) !void {
     game.result = result;
     for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.public_binding = updatePublicBinding(&before, &game.battle, c[0], c[1], game.public_binding);
-    updatePublicStatusDrops(&before, &game.battle, c[0], c[1], &game.public_brn_drops, &game.public_par_drops);
+    updatePublicStatusDrops(env, &before, &game.battle, c[0], c[1], &game.public_brn_drops, &game.public_par_drops);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
     recordPublicHistory(&before, &game.battle, c[0], c[1], game);
     if (result.type != .None) {
@@ -1631,32 +1703,20 @@ fn stepGame(job: *Job, g: usize) !void {
         try finish(job, game, g, 0, true);
         return;
     }
-    // v6.5: record reachable mid/endgame snapshots into this thread's lock-free ring buffer
+    const last = [2]rnative.Act{ rnative.actOf(&before, &game.battle, 0, c[0]), rnative.actOf(&before, &game.battle, 1, c[1]) };
+    const sent = [2]rnative.Option{ rnative.optionOf(&before, 0, c[0]), rnative.optionOf(&before, 1, c[1]) };
+    try observeBoth(job, game, g, last, sent);
+    // v6.5: record reachable mid/endgame snapshots into this thread's lock-free ring buffer (after observeBoth so pl.parent/last/sent are synced)
     if (env.scenario_frac > 0 and !env.paired and job.tid < env.snap_shards.len) {
         const a0 = eg1v1.aliveCount(&game.battle.sides[0]);
         const a1 = eg1v1.aliveCount(&game.battle.sides[1]);
         if (a0 >= 1 and a1 >= 1 and a0 + a1 <= 6 and game.battle.turn >= 6 and game.rng.random().uintLessThan(u32, 16) == 0) {
             const sh = &env.snap_shards[job.tid];
-            sh.items[sh.head] = .{
-                .battle = game.battle,
-                .result = result,
-                .knowledge = game.knowledge,
-                .elapsed = game.elapsed,
-                .public_damage = game.public_damage,
-                .public_binding = game.public_binding,
-                .public_brn_drops = game.public_brn_drops,
-                .public_par_drops = game.public_par_drops,
-                .turns_since_progress = game.turns_since_progress,
-                .hist = game.hist,
-                .hist_len = game.hist_len,
-            };
+            sh.items[sh.head] = captureSnap(game);
             sh.head = (sh.head + 1) % SNAP_PER_SHARD;
             if (sh.count < SNAP_PER_SHARD) sh.count += 1;
         }
     }
-    const last = [2]rnative.Act{ rnative.actOf(&before, &game.battle, 0, c[0]), rnative.actOf(&before, &game.battle, 1, c[1]) };
-    const sent = [2]rnative.Option{ rnative.optionOf(&before, 0, c[0]), rnative.optionOf(&before, 1, c[1]) };
-    try observeBoth(job, game, g, last, sent);
 }
 
 fn finish(job: *Job, game: *Game, g: usize, outcome: i8, cut: bool) !void {
@@ -1749,8 +1809,9 @@ fn startGame(job: *Job, game: *Game, g: usize) !void {
             game.hist_len = snap.hist_len;
             game.team_ids = .{ -1, -1 };
             game.team_probs = .{ 0.0, 0.0 };
-            game.players = .{ .{}, .{} };
-            try observeBoth(job, game, g, .{ .{}, .{} }, .{ .{}, .{} });
+            restoreSnapPlayers(game, &snap);
+            for (0..2) |p| try observePlayer(job, game, p, snap.last[p], snap.sent, 2 * g + p, false);
+            job.bufs.turn[g] = @intCast(@min(game.battle.turn, 65535));
             return;
         }
     }
@@ -2136,14 +2197,27 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
         if (s == active) {
             const a = &side.active;
             if (!a.volatiles.Transform) {
+                // Preserve any Mimic-copied move slot (which differs from stored mon.moves when !Transform).
+                var mimic_slot: ?usize = null;
+                var mimic_mv: pkmn.gen1.MoveSlot = undefined;
+                for (a.moves, 0..) |amv, j| {
+                    if (amv.id != .None and amv.id != mon.moves[j].id and mon.moves[j].id == .Mimic) {
+                        mimic_slot = j;
+                        mimic_mv = amv;
+                        break;
+                    }
+                }
                 a.moves = mon.moves;
+                if (mimic_slot) |ms| a.moves[ms] = mimic_mv;
                 a.stats.hp = mon.stats.hp;
                 a.stats.atk = boostedStat(mon.stats.atk, a.boosts.atk);
                 a.stats.def = boostedStat(mon.stats.def, a.boosts.def);
                 a.stats.spe = boostedStat(mon.stats.spe, a.boosts.spe);
                 a.stats.spc = boostedStat(mon.stats.spc, a.boosts.spc);
-                if (pkmn.gen1.Status.is(mon.status, .BRN)) a.stats.atk = @max(1, a.stats.atk / 2);
-                if (pkmn.gen1.Status.is(mon.status, .PAR)) a.stats.spe = @max(1, a.stats.spe / 4);
+                var bd: u8 = 0;
+                while (bd < game.public_brn_drops[q]) : (bd += 1) a.stats.atk = @max(1, a.stats.atk / 2);
+                var pd: u8 = 0;
+                while (pd < game.public_par_drops[q]) : (pd += 1) a.stats.spe = @max(1, a.stats.spe / 4);
             }
             if (a.volatiles.Substitute) a.volatiles.substitute = 1 + rs.uintLessThan(u8, @as(u8, @intCast(@max(1, @min(255, mon.stats.hp / 4)))));
             if (a.volatiles.Bide) a.volatiles.state = 0;
@@ -2370,14 +2444,27 @@ fn determinizeSideBelief(
         if (s == active) {
             const a = &side.active;
             if (!a.volatiles.Transform) {
+                // Preserve any Mimic-copied move slot (which differs from stored mon.moves when !Transform).
+                var mimic_slot: ?usize = null;
+                var mimic_mv: pkmn.gen1.MoveSlot = undefined;
+                for (a.moves, 0..) |amv, j| {
+                    if (amv.id != .None and amv.id != mon.moves[j].id and mon.moves[j].id == .Mimic) {
+                        mimic_slot = j;
+                        mimic_mv = amv;
+                        break;
+                    }
+                }
                 a.moves = mon.moves;
+                if (mimic_slot) |ms| a.moves[ms] = mimic_mv;
                 a.stats.hp = mon.stats.hp;
                 a.stats.atk = boostedStat(mon.stats.atk, a.boosts.atk);
                 a.stats.def = boostedStat(mon.stats.def, a.boosts.def);
                 a.stats.spe = boostedStat(mon.stats.spe, a.boosts.spe);
                 a.stats.spc = boostedStat(mon.stats.spc, a.boosts.spc);
-                if (pkmn.gen1.Status.is(mon.status, .BRN)) a.stats.atk = @max(1, a.stats.atk / 2);
-                if (pkmn.gen1.Status.is(mon.status, .PAR)) a.stats.spe = @max(1, a.stats.spe / 4);
+                var bd: u8 = 0;
+                while (bd < game.public_brn_drops[q]) : (bd += 1) a.stats.atk = @max(1, a.stats.atk / 2);
+                var pd: u8 = 0;
+                while (pd < game.public_par_drops[q]) : (pd += 1) a.stats.spe = @max(1, a.stats.spe / 4);
             }
             if (a.volatiles.Substitute) a.volatiles.substitute = 1 + rs.uintLessThan(u8, @as(u8, @intCast(@max(1, @min(255, mon.stats.hp / 4)))));
             if (a.volatiles.Bide) a.volatiles.state = 0;
@@ -2518,6 +2605,17 @@ const DurationTicks = struct {
         }
     }
     pub fn sleep(self: DurationTicks, player: anytype, obs: Obs) Error!void {
+        if (obs == .None) {
+            // Rest sleep (EXT): track public turn count (0 -> 1 on sleep turn 1, 0 on wake) so model distinguishes Rest turn 0 vs 1.
+            const s = side(player);
+            const k = self.count(.sleep, player);
+            if (pkmn.gen1.Status.duration(self.battle.sides[s].stored().status) == 0) {
+                k.* = 0;
+            } else {
+                k.* +|= 1;
+            }
+            return;
+        }
         self.tickOn(.sleep, player, obs);
     }
     pub fn confusion(self: DurationTicks, player: anytype, obs: Obs) Error!void {
@@ -2580,6 +2678,7 @@ fn observeOnly(job: *Job, game: *Game, q: usize, i: usize, write: bool, skip_dmg
         try rnative.observeDamage(env.tables, parent, pl.sent, &node.snap, &node, &slots, &input, &damage);
     input.field[28] = publicTrapProb(game.public_binding[1 - q]);
     if (!ok) return false;
+    if (pl.current != NONE) pl.nodes[pl.current] = node;
     pl.slot_choice = @splat(NONE);
     var legal: [SLOTS]u8 = @splat(0);
     var mapped: usize = 0;
@@ -2749,19 +2848,28 @@ fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8
     }
     if (seed != 0) game.battle.rng = @TypeOf(game.battle.rng).init(seed);
     const before = game.battle;
-    var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
-    var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
-    const result = game.battle.update(c[0], c[1], &options) catch {
-        bufs.ended[i] = 1;
-        return;
+    const result = if (env.skip_events) blk: {
+        var options = pkmn.battle.options(pkmn.protocol.NULL, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
+        break :blk game.battle.update(c[0], c[1], &options) catch {
+            bufs.ended[i] = 1;
+            return;
+        };
+    } else blk: {
+        var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
+        var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
+        const r = game.battle.update(c[0], c[1], &options) catch {
+            bufs.ended[i] = 1;
+            return;
+        };
+        readLog(job, &game, writer.buffer[0..writer.pos]);
+        break :blk r;
     };
     game.result = result;
     for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.public_binding = updatePublicBinding(&before, &game.battle, c[0], c[1], game.public_binding);
-    updatePublicStatusDrops(&before, &game.battle, c[0], c[1], &game.public_brn_drops, &game.public_par_drops);
+    updatePublicStatusDrops(env, &before, &game.battle, c[0], c[1], &game.public_brn_drops, &game.public_par_drops);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
     recordPublicHistory(&before, &game.battle, c[0], c[1], &game);
-    readLog(job, &game, writer.buffer[0..writer.pos]);
     bufs.turn[i] = @intCast(@min(game.battle.turn, 65535));
     if (result.type != .None) {
         bufs.ended[i] = 1;
@@ -2772,7 +2880,7 @@ fn branchOne(job: *Job, i: usize, g: usize, p: usize, own_slot: u8, opp_slot: u8
         };
         return;
     }
-    if (game.battle.turn > env.max_turns) {
+    if (game.battle.turn -| game.start_turn > env.max_turns) {
         bufs.ended[i] = 1;
         return;
     }
@@ -2932,6 +3040,7 @@ fn treeRoot(tj: *TreeJob, i: usize) !void {
     }
     bufs.ended[i] = 0;
     bufs.outcome[i] = 0;
+    bufs.turn[i] = @intCast(@min(game.battle.turn, 65535));
     for (0..2) |q| {
         const r = 2 * i + q;
         bufs.valid[r] = 0;
@@ -2951,6 +3060,7 @@ fn treeStep(tj: *TreeJob, i: usize) !void {
     }
     bufs.ended[i] = 0;
     bufs.outcome[i] = 0;
+    bufs.turn[i] = @intCast(@min(game.battle.turn, 65535));
     for (0..2) |q| {
         const r = 2 * i + q;
         bufs.valid[r] = 0;
@@ -2973,7 +3083,8 @@ fn treeStep(tj: *TreeJob, i: usize) !void {
     }
     if (tj.seeds[i] != 0) game.battle.rng = @TypeOf(game.battle.rng).init(tj.seeds[i]);
     const before = game.battle;
-    const result = if (env.skip_events or env.tree_compact_f16) blk: {
+    // Live games must only suppress protocol events when `env.skip_events` is set (never on `tree_compact_f16`).
+    const result = if (env.skip_events) blk: {
         var options = pkmn.battle.options(pkmn.protocol.NULL, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
         break :blk game.battle.update(c[0], c[1], &options) catch {
             bufs.ended[i] = 1;
@@ -2994,10 +3105,11 @@ fn treeStep(tj: *TreeJob, i: usize) !void {
     game.result = result;
     for (0..2) |side| game.public_damage[side] = publicLastDamageFor(env, &before, &game.battle, c[0], c[1], side, game.public_damage[side]);
     game.public_binding = updatePublicBinding(&before, &game.battle, c[0], c[1], game.public_binding);
-    updatePublicStatusDrops(&before, &game.battle, c[0], c[1], &game.public_brn_drops, &game.public_par_drops);
+    updatePublicStatusDrops(env, &before, &game.battle, c[0], c[1], &game.public_brn_drops, &game.public_par_drops);
     game.knowledge = know.Knowledge.merge(game.knowledge, know.Knowledge.afterTransition(&before, &game.battle, c[0], c[1]));
     recordPublicHistory(&before, &game.battle, c[0], c[1], game);
-    if (result.type != .None or game.battle.turn > env.max_turns) {
+    bufs.turn[i] = @intCast(@min(game.battle.turn, 65535));
+    if (result.type != .None or game.battle.turn -| game.start_turn > env.max_turns) {
         bufs.ended[i] = 1;
         bufs.outcome[i] = switch (result.type) {
             .Win => 1,

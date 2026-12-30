@@ -911,7 +911,7 @@ fn counterFraction(tables: *const Tables, user: usize, ex: *const Extras, own_hp
     const d = ex.last_damage orelse return 0.0;
     const target = 1 - user;
     const moved = ex.last_move[target];
-    if (moved == .None or !tables.has_move[@intFromEnum(moved)]) return 0.0;
+    if (moved == .None or moved == .Counter or !tables.has_move[@intFromEnum(moved)]) return 0.0;
     const power = tables.move_power[@intFromEnum(moved)];
     if (power <= 0 or !tables.type_is_counterable[tables.move_type[@intFromEnum(moved)]]) return 0.0;
     if (ex.counter_selected[target] and ex.cant[target] == null) return 0.0;
@@ -1135,8 +1135,8 @@ fn boostedStat(stat: f64, boost0: i64) f64 {
     return x;
 }
 
-/// A Pokemon whose battle stats are estimated from `stats` (max HP, atk, def, spe, spc): its boosts (UMon), then the burn
-/// (Attack halved) and paralysis (Speed quartered) drops when `active` (in Gen 1 a Pokemon switching in has neither).
+/// A Pokemon whose battle stats are estimated from `stats` (max HP, atk, def, spe, spc): boosts (UMon) when `in_battle`,
+/// plus Gen 1 burn (Attack halved) and paralysis (Speed quartered) drops on ALL Pokemon (Gen 1 `switchIn` always applies statusModify).
 pub fn estimatedFighter(u: *const UMon, stats: [5]f64, in_battle: bool, reflect: bool, lightscreen: bool) Fighter {
     var f = Fighter{ .u = u, .hp = stats[0], .atk = stats[1], .def = stats[2], .spe = stats[3], .spc = stats[4], .reflect = reflect, .lightscreen = lightscreen };
     if (in_battle) {
@@ -1144,9 +1144,9 @@ pub fn estimatedFighter(u: *const UMon, stats: [5]f64, in_battle: bool, reflect:
         f.def = boostedStat(f.def, u.def);
         f.spe = boostedStat(f.spe, u.spe);
         f.spc = boostedStat(f.spc, u.spa);
-        if (u.status == .brn) f.atk = @max(1.0, @floor(f.atk / 2.0));
-        if (u.status == .par) f.spe = @max(1.0, @floor(f.spe / 4.0));
     }
+    if (u.status == .brn) f.atk = @max(1.0, @floor(f.atk / 2.0));
+    if (u.status == .par) f.spe = @max(1.0, @floor(f.spe / 4.0));
     return f;
 }
 
@@ -1231,6 +1231,9 @@ fn damageMatrix(tables: *const Tables, snap: *const Snap, ordered: []const UMon,
             own[i].spc = @floatFromInt(st[3]);
             own[i].reflect = ex.effects[0].has(.reflect);
             own[i].lightscreen = ex.effects[0].has(.lightscreen);
+        } else {
+            if (a.status == .brn) own[i].atk = @max(1.0, @floor(own[i].atk / 2.0));
+            if (a.status == .par) own[i].spe = @max(1.0, @floor(own[i].spe / 4.0));
         }
     }
     for (revealed_sorted, 0..) |*d, j| {

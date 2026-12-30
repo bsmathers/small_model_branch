@@ -46,13 +46,13 @@ pub const Solver = struct {
         var depth: u8 = 1;
         while (depth <= 8) : (depth += 1) {
             if (self.nodes >= self.budget) break;
-            const before = self.nodes;
-            const v = self.search(battle, result, depth);
-            // Keep the deepest completed (or substantially explored) iteration.
-            if (self.nodes < self.budget or depth == 1 or self.nodes - before > self.budget / 3) {
+            if (self.search(battle, result, depth)) |v| {
                 best_val = v;
+                if (v <= 0.001 or v >= 0.999) break;
+            } else {
+                // Budget exhausted mid-iteration: keep the deepest COMPLETED iteration's value (never clobber with heuristic!).
+                break;
             }
-            if (v <= 0.001 or v >= 0.999) break;
         }
         return std.math.clamp(best_val, 0.0, 1.0);
     }
@@ -85,6 +85,7 @@ pub const Solver = struct {
         const key = stateHash(battle);
         var options = pkmn.battle.options(pkmn.protocol.NULL, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
 
+        sol.val = heuristic(battle);
         var depth: u8 = 1;
         while (depth <= 8) : (depth += 1) {
             if (self.nodes >= self.budget) break;
@@ -113,14 +114,19 @@ pub const Solver = struct {
                             ran += 1;
                             continue;
                         };
-                        sum += self.search(&next, r, depth - 1);
-                        ran += 1;
+                        if (self.search(&next, r, depth - 1)) |cv| {
+                            sum += cv;
+                            ran += 1;
+                        } else {
+                            aborted = true;
+                            break;
+                        }
                     }
-                    mat[a][b] = if (ran > 0) sum / @as(f32, @floatFromInt(ran)) else heuristic(battle);
                     if (aborted) break :outer;
+                    mat[a][b] = if (ran > 0) sum / @as(f32, @floatFromInt(ran)) else heuristic(battle);
                 }
             }
-            if (aborted and depth > 1) break;
+            if (aborted) break;
             const ms = solveMatrixFull(&mat, n1, n2);
             sol.val = ms.val;
             sol.p1 = ms.p1;
@@ -132,9 +138,10 @@ pub const Solver = struct {
         return sol;
     }
 
-    fn search(self: *Solver, battle: *const Battle, result: pkmn.Result, depth: u8) f32 {
+    fn search(self: *Solver, battle: *const Battle, result: pkmn.Result, depth: u8) ?f32 {
         if (result.type != .None) return terminalValue(result);
-        if (depth == 0 or self.nodes >= self.budget) return heuristic(battle);
+        if (depth == 0) return heuristic(battle);
+        if (self.nodes >= self.budget) return null;
 
         const key = stateHash(battle);
         const slot = &self.tt[@as(usize, @intCast(key & TT_MASK))];
@@ -154,20 +161,13 @@ pub const Solver = struct {
         const samples: u32 = if (depth == 1) 3 else 2;
         var options = pkmn.battle.options(pkmn.protocol.NULL, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
 
-        var aborted = false;
-        outer: for (0..n1) |a| {
+        for (0..n1) |a| {
             for (0..n2) |b| {
-                if (self.nodes >= self.budget) {
-                    aborted = true;
-                    break :outer;
-                }
+                if (self.nodes >= self.budget) return null;
                 var sum: f32 = 0;
                 var ran: u32 = 0;
                 for (0..samples) |s| {
-                    if (self.nodes >= self.budget) {
-                        aborted = true;
-                        break;
-                    }
+                    if (self.nodes >= self.budget) return null;
                     var next = battle.*;
                     // Common random numbers across (a, b) at same (key, depth, s) lowers matrix variance.
                     const roll_seed = mix64(self.seed ^ key ^ (@as(u64, depth) << 48) ^ (@as(u64, s) << 32) ^ 0x9E3779B97F4A7C15);
@@ -178,19 +178,15 @@ pub const Solver = struct {
                         ran += 1;
                         continue;
                     };
-                    sum += self.search(&next, r, depth - 1);
+                    const cv = self.search(&next, r, depth - 1) orelse return null;
+                    sum += cv;
                     ran += 1;
                 }
                 mat[a][b] = if (ran > 0) sum / @as(f32, @floatFromInt(ran)) else heuristic(battle);
-                if (aborted) break :outer;
             }
         }
-        if (aborted and depth > 1) return heuristic(battle);
-
         const val = solveMatrix(&mat, n1, n2);
-        if (!aborted and self.nodes < self.budget) {
-            slot.* = .{ .key = key, .val = val, .depth = depth, .valid = true };
-        }
+        slot.* = .{ .key = key, .val = val, .depth = depth, .valid = true };
         return val;
     }
 };

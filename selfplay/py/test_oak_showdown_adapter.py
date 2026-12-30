@@ -291,12 +291,37 @@ def test_3_http_server_and_extension_files():
         th = threading.Thread(target=httpd.serve_forever, daemon=True)
         th.start()
         try:
-            # GET /health
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+            # GET /health (trusted Showdown origin gets CORS; arbitrary external origin is blocked)
+            req_h = urllib.request.Request(
+                f"http://127.0.0.1:{port}/health",
+                headers={"Origin": "https://play.pokemonshowdown.com"},
+            )
+            with urllib.request.urlopen(req_h, timeout=5) as resp:
                 assert resp.status == 200
-                assert resp.headers.get("Access-Control-Allow-Origin") == "*"
+                assert resp.headers.get("Access-Control-Allow-Origin") == "https://play.pokemonshowdown.com"
                 h = json.loads(resp.read().decode("utf-8"))
                 assert h["status"] == "ok" and h["arch"] == "oak_rby5" and h["hist_gru_d"] == 32
+
+            for bad_origin in ("https://evil.example", "http://localhost.evil.com", "https://evil.com/.psim.us"):
+                req_evil = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/health",
+                    headers={"Origin": bad_origin},
+                )
+                with urllib.request.urlopen(req_evil, timeout=5) as resp:
+                    assert resp.headers.get("Access-Control-Allow-Origin") is None, f"CORS bypass for {bad_origin}"
+
+            # Non-dict JSON body on /reset must return 400 cleanly (not unhandled AttributeError)
+            try:
+                req_bad = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/reset",
+                    data=b"null",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                urllib.request.urlopen(req_bad, timeout=5)
+                raise AssertionError("Expected HTTP 400 for non-object JSON body")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400
 
             # POST /predict
             payload = {
@@ -445,7 +470,7 @@ def test_4_status_boost_split_and_live_battle_regressions():
     st_cl.feed_line("|move|p1a: Cloyster|Blizzard|p2a: Starmie")
     assert "binding" not in st_cl.active["p1"].volatiles and st_cl.active["p1"].attack_ticks == 0
 
-    # 5. Rest sleep must keep sleep_elapsed == 0 (matching env.zig DurationTicks .None branch)
+    # 5. Rest sleep now tracks turn 0 vs turn 1 (matching fixed env.zig DurationTicks.sleep -> OakRby5Model bucket 14)
     st_rest = ShowdownGen1State(tables, "p1")
     for ln in [
         "|switch|p1a: Snorlax|Snorlax|523/523",
@@ -458,7 +483,7 @@ def test_4_status_boost_split_and_live_battle_regressions():
     ]:
         st_rest.feed_line(ln)
     assert st_rest.sides_mons["p1"]["snorlax"].rest_sleep is True
-    assert st_rest.sides_mons["p1"]["snorlax"].sleep_elapsed == 0
+    assert st_rest.sides_mons["p1"]["snorlax"].sleep_elapsed == 1
 
     # 6. Temperature=1.0 with min_prob=0.1 masking: never picks actions <0.1, renormalizes to 1.0, stable per rqid
     torch.manual_seed(404)
@@ -512,7 +537,7 @@ def test_5_bugfix_regressions():
     assert b_old == [0, 6, 2, 3, 4, 5, 5, 7], b_old
     assert b_fix == [0, 6, 2, 3, 4, 5, 5, 15], b_fix
 
-    # 2. Gen 1 persistent Counter (last_damage survives across non-damaging turns; cleared on miss or Substitute hit)
+    # 2. Gen 1 persistent Counter (survives Soft-Boiled/Reflect/Substitute; cleared on Amnesia or miss)
     st_ctr = ShowdownGen1State(tables, "p1")
     for ln in [
         "|switch|p1a: Chansey|Chansey|703/703",
@@ -524,16 +549,17 @@ def test_5_bugfix_regressions():
         "|-heal|p1a: Chansey|703/703",
         "|turn|2",
         "|move|p1a: Chansey|Soft-Boiled|p1a: Chansey",
-        "|move|p2a: Snorlax|Amnesia|p2a: Snorlax",
-        "|-boost|p2a: Snorlax|spa|2",
-        "|-boost|p2a: Snorlax|spd|2",
+        "|move|p2a: Snorlax|Reflect|p2a: Snorlax",
+        "|-start|p2a: Snorlax|Reflect",
         "|turn|3",
+        "|move|p1a: Chansey|Substitute|p1a: Chansey",
+        "|-start|p1a: Chansey|Substitute",
+        "|-damage|p1a: Chansey|528/703",
     ]:
         st_ctr.feed_line(ln)
-    assert st_ctr.last_damage_side == "p1" and st_ctr.last_damage_pct > 40.0, (st_ctr.last_damage_side, st_ctr.last_damage_pct)
-    # Missing a damaging move zeroes last_damage
-    st_ctr.feed_line("|move|p2a: Snorlax|Body Slam|p1a: Chansey|[miss]")
-    st_ctr.feed_line("|-miss|p2a: Snorlax|p1a: Chansey")
+    assert st_ctr.last_damage_side == "p1" and abs(st_ctr.last_damage_pct - (350.0 / 703.0 * 100.0)) < 1.0, (st_ctr.last_damage_side, st_ctr.last_damage_pct)
+    # Non-SKIP_LASTDAMAGE status move (Amnesia) zeroes last_damage per Gen 1 mechanics.zig:777-780
+    st_ctr.feed_line("|move|p2a: Snorlax|Amnesia|p2a: Snorlax")
     assert st_ctr.last_damage_side is None and st_ctr.last_damage_pct == 0.0
 
     # 3. Mimic & Struggle active move overrides (even when stored moves has len 4 and switches exist!)
@@ -627,10 +653,194 @@ def test_5_bugfix_regressions():
     print("[PASS] test_5 Toxic->psn, status_fnt_fix, persistent Counter, Mimic/Struggle, Sub-break HB, Haze/stat-reapply, and hist_gru forced-skip verified")
 
 
+def test_6_audit_regressions():
+    """Regression tests for all newly fixed adapter bugs: real `[from] Clamp`, `|split|` empty line,
+    Hyper Beam `-immune`, Ditto Transform stats & switch-out `types_override` reset, stale `at_queue_end` guard,
+    double-KO & opponent-faint ring buffer split, and `hist_gru` forced gating on Binding/Bide."""
+    tables = Gen1FeatureTables(DEFAULT_TABLES_DIR)
+
+    # 1. Real Showdown `[from] Clamp` (without `move: `) must NOT deduct PP and MUST increment attack_ticks & expire on hit #5
+    st_cl = ShowdownGen1State(tables, "p2")
+    for ln in [
+        "|switch|p1a: Cloyster|Cloyster|100/100",
+        "|switch|p2a: Starmie|Starmie|100/100",
+        "|turn|1",
+        "|move|p1a: Cloyster|Clamp|p2a: Starmie",
+        "|-damage|p2a: Starmie|94/100",
+        "|turn|2",
+        "|move|p1a: Cloyster|Clamp|p2a: Starmie|[from] Clamp",
+        "|-damage|p2a: Starmie|88/100",
+        "|turn|3",
+        "|move|p1a: Cloyster|Clamp|p2a: Starmie|[from]Clamp",
+        "|-damage|p2a: Starmie|82/100",
+    ]:
+        st_cl.feed_line(ln)
+    assert st_cl.sides_mons["p1"]["cloyster"].move_used.get("clamp") == 1
+    assert st_cl.active["p1"].attack_ticks == 2
+    assert abs(st_cl._trap_probability(1) - 2.0 / 5.0) < 1e-6  # stateless-safe trap probability (p1=foe -> idx 1)!
+    st_cl.feed_line("|turn|4")
+    st_cl.feed_line("|move|p1a: Cloyster|Clamp|p2a: Starmie|[from] Clamp")
+    st_cl.feed_line("|turn|5")
+    st_cl.feed_line("|move|p1a: Cloyster|Clamp|p2a: Starmie|[from] Clamp")
+    assert "binding" not in st_cl.active["p1"].volatiles and st_cl.active["p1"].attack_ticks == 0
+
+    # 2. `|split|` with empty public line must NOT eat the next protocol line!
+    from oak_showdown_adapter import normalize_log_lines
+    norm = normalize_log_lines(["|split|p1", "|-damage|p1a: Chansey|500/703", "", "|turn|2"], "p2")
+    assert norm == ["|turn|2"], norm
+
+    # 3. Hyper Beam hitting Ghost (`|-immune|`) must NOT set `mustrecharge`
+    st_hb = ShowdownGen1State(tables, "p1")
+    for ln in [
+        "|switch|p1a: Tauros|Tauros|353/353",
+        "|switch|p2a: Gengar|Gengar|100/100",
+        "|turn|1",
+        "|move|p1a: Tauros|Hyper Beam|p2a: Gengar",
+        "|-immune|p2a: Gengar",
+    ]:
+        st_hb.feed_line(ln)
+    assert "mustrecharge" not in st_hb.active["p1"].volatiles
+
+    # 4. Ditto Transform copies target stats & types, clears types_override on switch-out, and haze sets 0 drops
+    st_tr = ShowdownGen1State(tables, "p1")
+    for ln in [
+        "|switch|p1a: Ditto|Ditto|299/299",
+        "|switch|p2a: Alakazam|Alakazam|100/100",
+        "|turn|1",
+        "|move|p1a: Ditto|Transform|p2a: Alakazam",
+        "|-transform|p1a: Ditto|p2a: Alakazam",
+    ]:
+        st_tr.feed_line(ln)
+    assert st_tr._active_battle_stats("p1", st_tr.sides_mons["p1"]["ditto"])[3] == 338.0  # Alakazam's Speed, not Ditto's!
+    assert st_tr.sides_mons["p1"]["ditto"].types_override == ("psychic",)
+    st_tr.feed_line("|switch|p1a: Tauros|Tauros|353/353")
+    assert st_tr.sides_mons["p1"]["ditto"].types_override is None
+
+    # 5. Stale `live_battle` with `at_queue_end=True` and `live_turn < self.turn` must NOT clobber newer stepQueue state
+    st_lb = ShowdownGen1State(tables, "p1")
+    for ln in [
+        "|switch|p1a: Alakazam|Alakazam|313/313",
+        "|switch|p2a: Starmie|Starmie|100/100",
+        "|turn|4",
+        "|switch|p2a: Snorlax|Snorlax|100/100",
+        "|turn|5",
+    ]:
+        st_lb.feed_line(ln)
+    stale_lb = {"turn": 4, "at_queue_end": True, "p2": {"active_species": "Starmie", "pokemon": [{"species": "Starmie", "hp": 100, "maxhp": 100}]}}
+    st_lb.sync_live_battle(stale_lb, log_empty=False)
+    assert st_lb.active["p2"].species == "snorlax", "Stale Turn-4 at_queue_end must not overwrite Turn-5 Snorlax!"
+
+    # 6. Opponent mid-turn faint + replacement splits into 2 v12 ring-buffer rows & sets last_rec opp_cant='fainted'
+    torch.manual_seed(606)
+    cfg_h = OakRby5Config(d=64, layers=2, heads=4, ff=128, emb=16, pair_bias=True, extra_obs_v2=True, hist_gru_d=32, q_head=True, pp_aux=False, belief_head=False)
+    m_h = OakRby5Model(cfg_h).eval()
+    with tempfile.TemporaryDirectory() as td:
+        ckpt = Path(td) / "tiny_audit.pt"
+        torch.save({"cfg": asdict(cfg_h), "ema": m_h.state_dict()}, ckpt)
+        ad = OakShowdownAdapter(ckpt, device="cpu", temperature=0.0)
+        log_ko = [
+            "|switch|p1a: Tauros|Tauros|353/353",
+            "|switch|p2a: Alakazam|Alakazam|100/100",
+            "|turn|1",
+            "|move|p1a: Tauros|Hyper Beam|p2a: Alakazam",
+            "|-damage|p2a: Alakazam|0 fnt",
+            "|faint|p2a: Alakazam",
+            "|switch|p2a: Snorlax|Snorlax|100/100",
+            "|turn|2",
+        ]
+        req = _make_sample_request(rqid=40, active_idx=3)
+        st_ko, _ = ad._replay_log_to_state("ko_b", log_ko, "p1", req, force_switch=False)
+        assert st_ko.hist_len == 2, f"Expected 2 ring-buffer updates (faint + opp switch), got {st_ko.hist_len}"
+        assert st_ko.hist[0][0] == 0.0 and st_ko.hist[0][6] == 1.0  # newest: opp switch update
+        assert st_ko.hist[1][0] == 1.0 and st_ko.hist[1][6] == 0.0  # previous: faint turn update
+        assert st_ko.last_rec["opp_kind"] == "none" and st_ko.last_rec["opp_cant"] == "fainted"
+        assert st_ko.last_rec["own_kind"] == "move" and st_ko.last_rec["own_move"] == "hyperbeam"
+
+        # 6b. Opponent acted before fainting (e.g. Explosion) -> opp_kind/opp_move preserved across opp replacement!
+        log_boom = [
+            "|switch|p1a: Tauros|Tauros|353/353",
+            "|switch|p2a: Exeggutor|Exeggutor|100/100",
+            "|turn|1",
+            "|move|p2a: Exeggutor|Explosion|p1a: Tauros",
+            "|-damage|p1a: Tauros|153/353",
+            "|faint|p2a: Exeggutor",
+            "|switch|p2a: Chansey|Chansey|100/100",
+            "|turn|2",
+        ]
+        st_boom, _ = ad._replay_log_to_state("boom_b", log_boom, "p1", req, force_switch=False)
+        assert st_boom.last_rec["opp_kind"] == "move" and st_boom.last_rec["opp_move"] == "explosion"
+        assert st_boom.last_rec["opp_fainted"] is False and st_boom.last_rec["opp_hp_change"] == 0.0
+
+        # 7. Cache-hit guard on Turn 1: Turn 1 forceSwitch cache must NOT be reused by a Turn 1 non-forceSwitch call!
+        log_t1_fs = [
+            "|switch|p1a: Alakazam|Alakazam|313/313",
+            "|switch|p2a: Tauros|Tauros|100/100",
+            "|turn|1",
+            "|move|p2a: Tauros|Hyper Beam|p1a: Alakazam",
+            "|-damage|p1a: Alakazam|0 fnt",
+            "|faint|p1a: Alakazam",
+        ]
+        _, h_fs = ad._replay_log_to_state("t1_cache", log_t1_fs, "p1", req, force_switch=True)
+        assert h_fs.abs().sum().item() > 0.0
+        _, h_t1 = ad._replay_log_to_state("t1_cache", log_t1_fs[:3], "p1", req, force_switch=False)
+        assert h_t1.abs().sum().item() == 0.0, "Turn 1 normal decision must start with zero h, not Turn 1 forceSwitch h!"
+
+    # 8. Single locked-move request (e.g. Clamp continuation) must NOT wipe active_moves_override to 1 move!
+    st_lk = ShowdownGen1State(tables, "p1")
+    req_lk = _make_sample_request(rqid=50, active_idx=0)
+    req_lk["side"]["pokemon"][0]["moves"] = ["clamp", "blizzard", "hyperbeam", "explosion"]
+    req_lk["active"] = [{"moves": [{"move": "Clamp", "id": "clamp", "pp": 15, "maxpp": 16, "disabled": False}]}]
+    st_lk.sync_own_request(req_lk)
+    assert st_lk.active["p1"].active_moves_override is None, st_lk.active["p1"].active_moves_override
+
+    # 9. Voluntary switch-in taking damage/status uses incoming mon's pre-switch HP & status (not departing mon!)
+    st_sw = ShowdownGen1State(tables, "p1")
+    for ln in [
+        "|switch|p1a: Alakazam|Alakazam|100/313",
+        "|switch|p2a: Tauros|Tauros|100/100",
+        "|turn|1",
+        "|switch|p1a: Snorlax|Snorlax|523/523",
+        "|move|p2a: Tauros|Body Slam|p1a: Snorlax",
+        "|-damage|p1a: Snorlax|418/523",
+        "|-status|p1a: Snorlax|par",
+        "|turn|2",
+    ]:
+        st_sw.feed_line(ln)
+    assert st_sw.hist[0][1] == 1.0  # switched
+    assert abs(st_sw.hist[0][4] - (-0.20)) < 0.02, f"Expected ~-0.20 switch-in hp_delta, got {st_sw.hist[0][4]}"
+    assert st_sw.hist[0][10] == 1.0  # ev_flag from status inflicted on switch-in
+
+    # 10. Thrash Turn 1 -> Turn 2 has attack_ticks==0, Turn 2 -> Turn 3 has attack_ticks==1; Freeze clears recharge
+    st_th = ShowdownGen1State(tables, "p1")
+    for ln in [
+        "|switch|p1a: Tauros|Tauros|353/353",
+        "|switch|p2a: Chansey|Chansey|100/100",
+        "|turn|1",
+        "|move|p1a: Tauros|Thrash|p2a: Chansey",
+        "|-damage|p2a: Chansey|60/100",
+        "|turn|2",
+    ]:
+        st_th.feed_line(ln)
+    assert st_th.active["p1"].attack_ticks == 0, f"Expected attack_ticks=0 entering Turn 2, got {st_th.active['p1'].attack_ticks}"
+    for ln in [
+        "|move|p1a: Tauros|Thrash|p2a: Chansey|[from]lockedmove",
+        "|-damage|p2a: Chansey|20/100",
+        "|turn|3",
+    ]:
+        st_th.feed_line(ln)
+    assert st_th.active["p1"].attack_ticks == 1, f"Expected attack_ticks=1 entering Turn 3, got {st_th.active['p1'].attack_ticks}"
+    st_th.active["p1"].volatiles.add("mustrecharge")
+    st_th.feed_line("|-status|p1a: Tauros|frz")
+    assert "mustrecharge" not in st_th.active["p1"].volatiles and "lockedmove" not in st_th.active["p1"].volatiles
+
+    print("[PASS] test_6 All audit regressions (Clamp, |split|, HB -immune, Transform, stale live_battle, opp-faint split, T1 cache, locked-move, switch-in delta, Thrash/FRZ) verified")
+
+
 if __name__ == "__main__":
     test_1_full_19_5m_model_and_incremental_parity()
     test_2_zig_pkrl_feature_parity()
     test_3_http_server_and_extension_files()
     test_4_status_boost_split_and_live_battle_regressions()
     test_5_bugfix_regressions()
+    test_6_audit_regressions()
     print("\nALL OAK SHOWDOWN ADAPTER & EXTENSION TESTS PASSED!")

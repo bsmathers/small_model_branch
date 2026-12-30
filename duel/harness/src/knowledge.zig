@@ -41,24 +41,39 @@ pub const Knowledge = struct {
             const pre_slot = before.sides[side].order[0] - 1;
             k.seen[side][pre_slot] = true;
             const choice = choices[side];
-            if (choice.type == .Move and choice.data > 0 and choice.data <= 4) {
-                const old_move = before.sides[side].active.moves[choice.data - 1];
-                const chosen = old_move.id;
-                const same_active = after.sides[side].order[0] == before.sides[side].order[0];
-                const new_pp = if (same_active)
-                    after.sides[side].active.moves[choice.data - 1].pp
-                else
-                    after.sides[side].pokemon[pre_slot].moves[choice.data - 1].pp;
-                // (repo copy) PP goes down only when the move runs (Gen 1 has no other PP loss), and a move that ran is in the log;
-                // the engine's last_used_move is no test, as it is cleared at every faint, so a move that knocked out its target
-                // was never revealed before. Never permanently attribute Transform-copied moves to the bench moveset.
-                if (chosen != .None and new_pp < old_move.pp and !before.sides[side].active.volatiles.Transform) {
-                    k.revealMove(side, pre_slot, chosen);
-                    k.used[side][pre_slot][0] = old_move.pp - new_pp;
+            if (choice.type == .Move and choice.data > 0 and choice.data <= 4 and !before.sides[side].active.volatiles.Transform) {
+                // Scan all 4 move slots (not just `choice.data - 1`) so 2-turn Charge moves in slots 2-4
+                // (whose turn-2 forced choice is always `choice.data == 1`) are still revealed and PP-tracked.
+                // Compare stored `pokemon[pre_slot].moves` so Transform overwriting `active.moves[..].pp = 5`
+                // cannot corrupt PP count or hide Transform at <=5 PP, and Mimic-copied moves cannot pollute bench.
+                for (0..4) |mslot| {
+                    const stored_before = before.sides[side].pokemon[pre_slot].moves[mslot];
+                    const stored_after = after.sides[side].pokemon[pre_slot].moves[mslot];
+                    const act_before = before.sides[side].active.moves[mslot];
+                    const chosen = stored_before.id;
+                    if (chosen == .None or act_before.id != chosen) continue;
+                    if (stored_after.pp < stored_before.pp) {
+                        k.revealMove(side, pre_slot, chosen);
+                        for (k.moves[side][pre_slot], 0..) |km, idx| {
+                            if (km == chosen) {
+                                k.used[side][pre_slot][idx] +|= stored_before.pp - stored_after.pp;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             const post_slot = after.sides[side].order[0] - 1;
             k.seen[side][post_slot] = true;
+            // Publicly announced Disabled move reveals the disabled move slot if not Transformed / Mimicked.
+            const dm = after.sides[side].active.volatiles.disable_move;
+            if (dm > 0 and dm <= 4 and !after.sides[side].active.volatiles.Transform) {
+                const dm_id = after.sides[side].active.moves[dm - 1].id;
+                const stored_id = after.sides[side].pokemon[post_slot].moves[dm - 1].id;
+                if (dm_id != .None and dm_id == stored_id) {
+                    k.revealMove(side, post_slot, dm_id);
+                }
+            }
         }
         return k;
     }
@@ -204,7 +219,7 @@ pub fn observerSnapshot(allocator: std.mem.Allocator, battle: *const Battle, k: 
             const fields = try allocator.alloc(vs.Field, 3);
             fields[0] = .{ .key = "id", .value = .{ .str = name } };
             fields[1] = .{ .key = "pp", .value = .{ .int = mv.pp } };
-            fields[2] = .{ .key = "max_pp", .value = .{ .int = @divTrunc(@as(i64, Move.pp(mv.id)), 5) * 8 } };
+            fields[2] = .{ .key = "max_pp", .value = .{ .int = @min(@divTrunc(@as(i64, Move.pp(mv.id)), 5) * 8, 61) } };
             try moves.append(allocator, .{ .obj = fields });
         }
         const fields = try allocator.alloc(vs.Field, 7);
@@ -280,7 +295,7 @@ fn revealedEntry(allocator: std.mem.Allocator, mon: pkmn.gen1.Pokemon, known: [M
     for (known, used) |m, n| {
         if (m == .None) continue;
         // (repo copy) PP from the public use count, as a replay parser tracks it (the maximum is the own side's: PP Ups applied)
-        const max_pp: i64 = @divTrunc(@as(i64, Move.pp(m)), 5) * 8;
+        const max_pp: i64 = @min(@divTrunc(@as(i64, Move.pp(m)), 5) * 8, 61);
         const fields = try allocator.alloc(vs.Field, 3);
         fields[0] = .{ .key = "id", .value = .{ .str = try lowerTag(allocator, @tagName(m)) } };
         fields[1] = .{ .key = "pp", .value = .{ .int = @max(0, max_pp - @as(i64, n)) } };

@@ -194,6 +194,8 @@ pub fn decode(log: []const u8, battle: *const Battle, viewer: usize, out: []Row,
                     row[F.num] = try r.byte();
                     ident(battle, viewer, try r.byte(), &row, F.target_side, F.target_species);
                 } else if (reason >= @intFromEnum(P.Start.Disable)) row[F.move] = try r.byte();
+                // Gen 1 Start.ConfusionSilent (Thrash/Petal Dance end) is private to the actor; never leak to opponent.
+                if (reason == @intFromEnum(P.Start.ConfusionSilent) and row[F.actor_side] != 1) continue;
             },
             .Transform => {
                 ident(battle, viewer, try r.byte(), &row, F.actor_side, F.actor_species);

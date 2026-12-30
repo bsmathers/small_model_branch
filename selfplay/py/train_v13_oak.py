@@ -510,12 +510,13 @@ def compute_pp_targets(b: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tenso
         pp_margin_tgt[t] = torch.stack([f_min, f_zero, f_low], dim=-1)
         pp_ok[t] = valid[t] & (ended | has_fut)
 
-        fut_pp_min = torch.where(first[t][:, None], cur_pp, min_pp_here)
-        fut_sp = own_sp0[t]
-        fut_min_all = torch.where(first[t], torch.ones_like(f_min), f_min)
-        fut_zero_any = torch.where(first[t], torch.zeros_like(f_zero), f_zero)
-        fut_low_any = torch.where(first[t], torch.zeros_like(f_low), f_low)
-        has_fut = torch.where(first[t], torch.zeros_like(has_fut), torch.ones_like(has_fut))
+        v_t = valid[t]
+        fut_pp_min = torch.where(v_t[:, None], torch.where(first[t][:, None], cur_pp, min_pp_here), fut_pp_min)
+        fut_sp = torch.where(v_t, own_sp0[t], fut_sp)
+        fut_min_all = torch.where(v_t, torch.where(first[t], torch.ones_like(f_min), f_min), fut_min_all)
+        fut_zero_any = torch.where(v_t, torch.where(first[t], torch.zeros_like(f_zero), f_zero), fut_zero_any)
+        fut_low_any = torch.where(v_t, torch.where(first[t], torch.zeros_like(f_low), f_low), fut_low_any)
+        has_fut = torch.where(v_t, torch.where(first[t], torch.zeros_like(has_fut), torch.ones_like(has_fut)), has_fut)
 
     return pp_usage_tgt, pp_margin_tgt, pp_ok
 
@@ -654,6 +655,8 @@ def flat_rl_step_v13(
     rnad_eta: float = 0.0,
     ref_safe_logp: torch.Tensor | None = None,
     val_row_w: torch.Tensor | None = None,
+    pol_w_mean: torch.Tensor | None = None,
+    val_w_mean: torch.Tensor | None = None,
     val_rank_w: float = 0.0,
     h_in: torch.Tensor | None = None,
     seq_len: int = 1,
@@ -709,11 +712,17 @@ def flat_rl_step_v13(
 
     _, safe_logp, p = _safe_policy_probs(logits, legal)
     w = row_w.float()
-    has_pol = (w.sum() > 1e-6).float()
-    wn = (w / w.mean().clamp_min(1e-6)) * has_pol
+    if pol_w_mean is not None:
+        wn = (w / pol_w_mean.float().clamp_min(1e-6)) * (pol_w_mean.float() > 1e-6).float()
+    else:
+        has_pol = (w.sum() > 1e-6).float()
+        wn = (w / w.mean().clamp_min(1e-6)) * has_pol
     if val_row_w is not None:
         wv = val_row_w.float()
-        wn_v = (wv / wv.mean().clamp_min(1e-6)) * (wv.sum() > 1e-6).float()
+        if val_w_mean is not None:
+            wn_v = (wv / val_w_mean.float().clamp_min(1e-6)) * (val_w_mean.float() > 1e-6).float()
+        else:
+            wn_v = (wv / wv.mean().clamp_min(1e-6)) * (wv.sum() > 1e-6).float()
     else:
         wn_v = wn
 
@@ -1274,17 +1283,6 @@ class OakCollector:
         for e in self.envs:
             e.close()
 
-    def on_pool_switch(self) -> None:
-        """Reset opponent GRU state and mark in-flight pool games dirty so carry-over finishes don't pollute PFSP."""
-        if self.h_opp is not None:
-            for ho in self.h_opp:
-                ho.zero_()
-        if self._has_run:
-            for i, raw in enumerate(self.obs):
-                # Freshly reset slots (first=1) start 100% clean vs the new opponent; mid-game slots are carry-overs.
-                in_flight = ~(raw["first"][0::2].bool())
-                self._pool_dirty[i].copy_(in_flight)
-
     def _sync_team_weights(self) -> None:
         if self.team_exp3 is not None:
             probs = self.team_exp3.probs()
@@ -1350,7 +1348,11 @@ class OakCollector:
                     out_h = raw_prev["outcome"]
                     self._ended[t - 1, g0:g1] = ended_h
                     self._outcome[t - 1, g0:g1] = out_h
-                    if self.team_exp3 is not None and i in self.exp3_env_indices and bool(ended_h.any()):
+                    need_teams = (
+                        (self.team_exp3 is not None and i in self.exp3_env_indices)
+                        or (self.mut_exp3 is not None and i == self.mut_exp3_env_idx)
+                    )
+                    if need_teams and bool(ended_h.any()):
                         et, ep = self.envs[i].read_ended_teams()
                         self._team_ids[t - 1, g0:g1] = et
                         self._team_probs[t - 1, g0:g1] = ep
@@ -1454,7 +1456,11 @@ class OakCollector:
             out_h = raw["outcome"]
             self._ended[self.turns - 1, g0:g1] = ended_h
             self._outcome[self.turns - 1, g0:g1] = out_h
-            if self.team_exp3 is not None and i in self.exp3_env_indices and bool(ended_h.any()):
+            need_teams = (
+                (self.team_exp3 is not None and i in self.exp3_env_indices)
+                or (self.mut_exp3 is not None and i == self.mut_exp3_env_idx)
+            )
+            if need_teams and bool(ended_h.any()):
                 et, ep = self.envs[i].read_ended_teams()
                 self._team_ids[self.turns - 1, g0:g1] = et
                 self._team_probs[self.turns - 1, g0:g1] = ep
@@ -1496,14 +1502,27 @@ class OakCollector:
         b["ended"].copy_(self._ended)
         b["outcome"].copy_(self._outcome)
 
-        if self.team_exp3 is not None and bool(self._ended.any()):
-            exp3_g = torch.zeros(self.G, dtype=torch.bool)
-            for i in self.exp3_env_indices:
-                g0, g1 = self.gm[i]
-                exp3_g[g0:g1] = True
-            mask_e = self._ended & exp3_g.unsqueeze(0)
-            if bool(mask_e.any()):
-                self.team_exp3.update(self._team_ids[mask_e], self._team_probs[mask_e], self._outcome[mask_e])
+        if bool(self._ended.any()):
+            sp_mask = torch.ones(self.G, dtype=torch.bool)
+            for i, (g0, _) in enumerate(self.gm):
+                pg = lane_pool_g[i]
+                if pg > 0:
+                    sp_mask[g0 : g0 + pg] = False
+            if self.team_exp3 is not None:
+                exp3_g = torch.zeros(self.G, dtype=torch.bool)
+                for i in self.exp3_env_indices:
+                    g0, g1 = self.gm[i]
+                    exp3_g[g0:g1] = True
+                mask_e = self._ended & (exp3_g & sp_mask).unsqueeze(0)
+                if bool(mask_e.any()):
+                    self.team_exp3.update(self._team_ids[mask_e], self._team_probs[mask_e], self._outcome[mask_e])
+            if self.mut_exp3 is not None and 0 <= self.mut_exp3_env_idx < len(self.envs):
+                mut_g = torch.zeros(self.G, dtype=torch.bool)
+                g0, g1 = self.gm[self.mut_exp3_env_idx]
+                mut_g[g0:g1] = True
+                mask_m = self._ended & (mut_g & sp_mask).unsqueeze(0)
+                if bool(mask_m.any()):
+                    self.mut_exp3.update(self._team_ids[mask_m], self._team_probs[mask_m], self._outcome[mask_m])
 
         boot = {"valid": boot_valid, "first": boot_first, "probs": boot_probs, "q_exp": boot_q_exp}
         stats = {"games": total_games, "pool_wins": pool_wins, "pool_games": pool_games}
@@ -1879,7 +1898,14 @@ class CompleteGameBuffer:
         self.chunks.append(chunk)
         return chunk
 
-    def end_games(self, g0: int, ended_h: torch.Tensor, outcome_h: torch.Tensor, prev_turn_h: torch.Tensor | None = None) -> int:
+    def end_games(
+        self,
+        g0: int,
+        ended_h: torch.Tensor,
+        outcome_h: torch.Tensor,
+        prev_turn_h: torch.Tensor | None = None,
+        start_turn_h: torch.Tensor | None = None,
+    ) -> int:
         if not bool(ended_h.any()):
             return 0
         e_idx = torch.nonzero(ended_h, as_tuple=False).squeeze(1).tolist()
@@ -1887,7 +1913,9 @@ class CompleteGameBuffer:
             g = g0 + lg
             seq = int(self.game_seq[g].item())
             out = int(outcome_h[lg].item())
-            capped = (out == 0) and (prev_turn_h is not None and int(prev_turn_h[lg].item()) + 1 >= self.max_turns)
+            st_t = int(start_turn_h[lg].item()) if start_turn_h is not None else 0
+            # Match env.zig:1632 (`battle.turn -| start_turn > max_turns`): prev_turn >= start_turn + max_turns
+            capped = (out == 0) and (prev_turn_h is not None and (int(prev_turn_h[lg].item()) - st_t) >= self.max_turns)
             if capped:
                 self.n_capped += 1
             if capped and self.at_cap == "drop":
@@ -2049,6 +2077,7 @@ class CompleteGameCollector:
         )
         self._pending = [False] * len(self.envs)
         self._prev_turn = [o["turn"].clone() for o in self.obs]
+        self._start_turn = [torch.where(o["turn"] <= 1, torch.zeros_like(o["turn"]), o["turn"]) for o in self.obs]
         self._pending_eg: list[tuple[dict[str, torch.Tensor], torch.Tensor] | None] = [None] * len(self.envs)
         self.h = [torch.zeros((e.rows, self.hist_d), dtype=torch.float32, device=device) for e in self.envs] if self.hist_d > 0 else None
         self.h_opp = [torch.zeros((e.rows, self.hist_d), dtype=torch.float32, device=device) for e in self.envs] if self.hist_d > 0 else None
@@ -2168,7 +2197,7 @@ class CompleteGameCollector:
             raw_p = self.obs[i]
             ended_h = raw_p["ended"].bool()
             out_h = raw_p["outcome"]
-            n_end = self.buf.end_games(g0, ended_h, out_h, self._prev_turn[i])
+            n_end = self.buf.end_games(g0, ended_h, out_h, self._prev_turn[i], self._start_turn[i])
             total_ended += n_end
             if pg > 0 and n_end > 0:
                 pe = ended_h[:pg]
@@ -2206,6 +2235,11 @@ class CompleteGameCollector:
                     self.h[i] if self.h is not None else None, self._plr_rng,
                     min_game=pg,
                 )
+            if n_end > 0:
+                # Fresh games start at start_turn=0 (turn==1); PLR-restored games start at start_turn=battle.turn
+                new_t = raw_p["turn"]
+                new_st = torch.where(new_t <= 1, torch.zeros_like(new_t), new_t)
+                self._start_turn[i] = torch.where(ended_h, new_st, self._start_turn[i])
 
         while self.buf.n_done < games_per_iter:
             turns_run += 1
@@ -2447,17 +2481,6 @@ class DistillCollectorV13:
         for e in self.envs:
             e.close()
 
-    def on_pool_switch(self) -> None:
-        """Reset opponent GRU state and mark in-flight pool games dirty so carry-over finishes don't pollute PFSP."""
-        if self.h_opp is not None:
-            for ho in self.h_opp:
-                ho.zero_()
-        if self._has_run:
-            for i, raw in enumerate(self.obs):
-                # Freshly reset slots (first=1) start 100% clean vs the new opponent; mid-game slots are carry-overs.
-                in_flight = ~(raw["first"][0::2].bool())
-                self._pool_dirty[i].copy_(in_flight)
-
     @torch.no_grad()
     def run(
         self,
@@ -2514,7 +2537,7 @@ class DistillCollectorV13:
                             ids, floats.bfloat16() if amp else floats, legal_s,
                             h_in=ht_prev, seq_len=1, return_h=True, hard_mask=False,
                         )
-                        self.h_t[r0:r1] = torch.where(valid[:, None], ht_new.float(), ht_prev)
+                        self.h_t[r0:r1] = torch.where((valid & (~forced))[:, None], ht_new.float(), ht_prev)
                 else:
                     with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=amp):
                         ev, nev = trim_events(_to(raw["events"]), _to(raw["n_events"]))
@@ -2809,10 +2832,6 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
             lr = args.distill_lr_min + 0.5 * (args.distill_lr - args.distill_lr_min) * (1.0 + math.cos(math.pi * prog))
             if it <= 5:
                 lr *= 0.2 + 0.8 * (it / 5.0)
-            in_opt_warmup = opt_warmup_total > 0 and opt_warmup_done < opt_warmup_total
-            if in_opt_warmup:
-                w_prog = float(opt_warmup_done + 1) / float(opt_warmup_total)
-                lr = lr * (0.05 + 0.95 * w_prog)
             set_opt_lr(opt, lr, args.optimizer)
 
             perm = torch.randperm(n_dec, generator=gen, device=device)
@@ -3220,7 +3239,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             saved_cd_from = 0
             if float(args.lr_init) > 0.0:
                 adaptive_lr = max(float(args.lr_floor), min(float(args.lr_ceil), float(args.lr_init)))
-        if not opt_loaded and opt_warmup_total <= 0:
+        if not opt_loaded:
             opt_warmup_total = 50
             opt_warmup_done = 0
         resumed = True
@@ -3903,7 +3922,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     grp_c = perm_c[s:s + mb_c]
                     if grp_c.numel() < max(4, 64 // bptt_k):
                         continue
-                    g_wsum_t = (c_vw[grp_c].sum() if val_unfilt else c_w[grp_c].sum()).clamp_min(1e-6)
+                    g_pw_mean = c_w[grp_c].mean()
+                    g_vw_mean = c_vw[grp_c].mean() if val_unfilt else g_pw_mean
                     opt.zero_grad(set_to_none=True)
                     g_nc = int(grp_c.numel())
                     for k in range(0, g_nc, ub_c):
@@ -3911,7 +3931,6 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                         m_nc = int(sl_c.numel())
                         sl_w = c_w[sl_c].reshape(-1)
                         sl_vw = c_vw[sl_c].reshape(-1) if val_unfilt else None
-                        m_wsum_t = sl_vw.sum() if sl_vw is not None else sl_w.sum()
                         fn = step_fn if m_nc == ub_c else flat_rl_step_v13
                         loss, m = fn(
                             model,
@@ -3932,10 +3951,12 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                             dual_clip=args.dual_clip, rnad_eta=args.rnad_eta,
                             ref_safe_logp=c_ref_slp[sl_c].reshape(-1, c_ref_slp.shape[-1]) if c_ref_slp is not None else None,
                             val_row_w=sl_vw,
+                            pol_w_mean=g_pw_mean,
+                            val_w_mean=g_vw_mean if val_unfilt else None,
                             val_rank_w=args.val_rank_w,
                             h_in=c_h[sl_c], seq_len=bptt_k,
                         )
-                        scale_t = m_wsum_t / g_wsum_t
+                        scale_t = float(m_nc) / float(g_nc)
                         (loss * scale_t).backward()
                         for mk, mv in m.items():
                             sums_t[mk] = (sums_t[mk] + mv * scale_t) if mk in sums_t else (mv * scale_t)
@@ -3952,6 +3973,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     g_len = int(grp.numel())
                     if g_len < 64:
                         continue
+                    g_pw_mean = grp_w.mean()
+                    g_vw_mean = grp_vw.mean() if grp_vw is not None else None
                     opt.zero_grad(set_to_none=True)
                     for k in range(0, g_len, ub):
                         sl = grp[k:k + ub]
@@ -3975,6 +3998,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                             dual_clip=args.dual_clip, rnad_eta=args.rnad_eta,
                             ref_safe_logp=f_ref_slp[sl] if f_ref_slp is not None else None,
                             val_row_w=sl_vw,
+                            pol_w_mean=g_pw_mean,
+                            val_w_mean=g_vw_mean,
                             val_rank_w=args.val_rank_w,
                             jepa_w=args.jepa_w, jepa_val_equiv_w=args.jepa_val_equiv_w,
                             jepa_var_w=args.jepa_var_w, jepa_trunk_scale=args.jepa_trunk_scale,
@@ -4025,9 +4050,10 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                             kl_num_t = kl_num_t + (kl_rows * w_k).sum()
                             kl_den_t = kl_den_t + w_k.sum()
                     else:
-                        n_probe = min(probe_rows, n_kept)
+                        n_probe = min(probe_rows, int(perm.numel()))
                         for rs in range(0, n_probe, ub):
                             sl_k = perm[rs:min(rs + ub, n_probe)]
+                            w_k = perm_w[rs:min(rs + ub, n_probe)]
                             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
                                 fl_k = f_fl[sl_k].bfloat16() if amp else f_fl[sl_k].float()
                                 lg_k, _ = model(f_ids[sl_k], fl_k, f_leg[sl_k], policy_only=True)
@@ -4035,8 +4061,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                             lp_new = torch.log_softmax(lg_k.float().masked_fill(~leg_k, NEG_LOGIT), dim=-1)
                             p_new = torch.where(leg_k, lp_new.exp(), torch.zeros_like(lp_new))
                             kl_rows = torch.where(leg_k, p_new * (lp_new - f_slp[sl_k].float()), torch.zeros_like(lp_new)).sum(dim=-1)
-                            kl_num_t = kl_num_t + kl_rows.sum()
-                            kl_den_t = kl_den_t + float(kl_rows.numel())
+                            kl_num_t = kl_num_t + (kl_rows * w_k).sum()
+                            kl_den_t = kl_den_t + w_k.sum()
                     kl_iter = float((kl_num_t / kl_den_t.clamp_min(1e-6)).item())
             seen += n_dec
             t2 = time.perf_counter()
@@ -4114,7 +4140,15 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 if args.mut_exp3_above_median and mut_exp3.rounds < args.mut_exp3_warmup_rounds:
                     exp3_str += f" | mut_exp3(warm={mut_exp3.rounds}/{args.mut_exp3_warmup_rounds})"
                 else:
-                    exp3_str += f" | mut_exp3(top={col.mut_active_n}/{mut_exp3.k},Neff={mut_exp3.effective_n():,.0f})"
+                    mp_eff, _ = _mut_exp3_probs(
+                        mut_exp3,
+                        above_median=args.mut_exp3_above_median,
+                        warmup_rounds=args.mut_exp3_warmup_rounds,
+                    )
+                    mp_t = torch.as_tensor(mp_eff, dtype=torch.float64)
+                    mp_pos = mp_t[mp_t > 1e-12]
+                    neff_m = float(torch.exp(-(mp_pos * mp_pos.log()).sum()).item()) if mp_pos.numel() > 0 else 0.0
+                    exp3_str += f" | mut_exp3(top={col.mut_active_n}/{mut_exp3.k},Neff={neff_m:,.0f})"
 
             avg = {k: v / max(opt_steps, 1) for k, v in sums.items()}
 

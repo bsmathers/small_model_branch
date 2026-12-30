@@ -8,23 +8,59 @@
   const SRC_PAGE = "OAK_RBY_PAGE";
   const SRC_CONTENT = "OAK_RBY_CONTENT";
 
-  function findActiveBattleRoom() {
+  function isGen1SinglesBattle(room) {
+    if (!room || !room.battle) return false;
+    const b = room.battle;
+    const id = String(room.id || b.id || "").toLowerCase();
+    const tier = String(b.tier || "").toLowerCase();
+    const gt = String(b.gameType || "").toLowerCase();
+    if ((gt && gt !== "singles") || /doubles|triples|multi|freeforall/.test(tier) || /doubles|triples|multi/.test(id)) {
+      return false;
+    }
+    if (Number(b.gen) === 1) return true;
+    if (/^battle-gen1(?![0-9])/.test(id)) return true;
+    if (/\[gen 1\]/.test(tier)) return true;
+    return false;
+  }
+
+  function hasLiveRequest(room) {
+    const b = room && room.battle;
+    if (!b || b.ended) return false;
+    return Boolean(room.request || b.request);
+  }
+
+  function findActiveBattleRoom(preferId = null) {
     const app = window.app;
     if (!app) return null;
-    if (app.curRoom && app.curRoom.battle) return app.curRoom;
-    if (app.curSideRoom && app.curSideRoom.battle) return app.curSideRoom;
-    if (app.rooms) {
-      let fallback = null;
-      for (const id of Object.keys(app.rooms)) {
-        const r = app.rooms[id];
-        if (!r || !r.battle) continue;
-        if (!fallback) fallback = r;
-        const el = r.el || (r.$el && r.$el[0]);
-        if (el && el.offsetParent !== null) return r;
-      }
-      if (fallback) return fallback;
+    if (preferId && app.rooms && app.rooms[preferId] && isGen1SinglesBattle(app.rooms[preferId])) {
+      return app.rooms[preferId];
     }
-    return null;
+    const candidates = [];
+    const seen = new Set();
+    const add = (r) => {
+      if (!r || seen.has(r) || !isGen1SinglesBattle(r)) return;
+      seen.add(r);
+      candidates.push(r);
+    };
+    add(app.curRoom);
+    add(app.curSideRoom);
+    if (app.rooms) {
+      for (const id of Object.keys(app.rooms)) add(app.rooms[id]);
+    }
+    if (!candidates.length) return null;
+    // Prefer a Gen 1 battle where we are actively playing (has request & not ended) over a spectated room!
+    const visibleLive = candidates.find((r) => {
+      const el = r.el || (r.$el && r.$el[0]);
+      return hasLiveRequest(r) && el && el.offsetParent !== null;
+    });
+    if (visibleLive) return visibleLive;
+    const anyLive = candidates.find((r) => hasLiveRequest(r));
+    if (anyLive) return anyLive;
+    const visibleAny = candidates.find((r) => {
+      const el = r.el || (r.$el && r.$el[0]);
+      return el && el.offsetParent !== null;
+    });
+    return visibleAny || candidates[0];
   }
 
   function extractLiveSide(sideObj) {
@@ -42,8 +78,7 @@
         const boosts = {};
         if (p.boosts) {
           for (const bk of ["atk", "def", "spa", "spd", "spe"]) {
-            const bv = Number(p.boosts[bk] || 0);
-            if (bv) boosts[bk] = bv;
+            boosts[bk] = Number(p.boosts[bk] || 0);
           }
         }
         const volatiles = p.volatiles ? Object.keys(p.volatiles).filter((k) => Boolean(p.volatiles[k])) : [];
@@ -146,11 +181,13 @@
   }
 
   function executeChoice(choice) {
-    const room = findActiveBattleRoom();
+    const { showdown_type, showdown_index, command, name, battle_id } = choice || {};
+    const room = findActiveBattleRoom(battle_id || null);
     if (!room || !room.battle || room.battle.ended) return false;
-    const { showdown_type, showdown_index, command, name } = choice || {};
+    if (battle_id && String(room.id || room.battle.id || "") !== String(battle_id)) return false;
 
-    const root = room.el || (room.$el && room.$el[0]) || document;
+    const root = room.el || (room.$el && room.$el[0]) || document.getElementById("room-" + (room.id || ""));
+    if (!root) return false;
     if (showdown_type === "move" && showdown_index >= 1) {
       const btn = root.querySelector(`button[name="chooseMove"][value="${showdown_index}"]`);
       if (btn && !btn.disabled) {
@@ -170,7 +207,7 @@
         for (const b of btns) {
           if (b.disabled) continue;
           const txt = (b.textContent || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-          if (txt.includes(targetNorm)) {
+          if (txt === targetNorm) {
             b.click();
             return true;
           }
@@ -191,7 +228,7 @@
     const snap = snapshotActiveBattle();
     const lb = snap.live_battle || {};
     const sig = snap.active
-      ? `${snap.battle_id}|${snap.log.length}|${snap.rqid}|${snap.turn}|${snap.waiting}|${snap.ended}|${lb.at_queue_end ? 1 : 0}|${lb.p2 ? lb.p2.active_species : ""}`
+      ? `${snap.battle_id}|${snap.log.length}|${snap.rqid}|${snap.turn}|${snap.waiting}|${snap.ended}|${lb.at_queue_end ? 1 : 0}|${lb.p1 ? lb.p1.active_species : ""}|${lb.p2 ? lb.p2.active_species : ""}`
       : `INACTIVE|${snap.hasApp}|${snap.roomId}`;
     if (force || sig !== lastSig) {
       lastSig = sig;

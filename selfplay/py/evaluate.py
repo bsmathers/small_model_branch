@@ -62,7 +62,7 @@ def _split(x: torch.Tensor, layout) -> dict:
 
 
 def load_selfplay(path: str, device):
-    ck = torch.load(os.path.expanduser(path), map_location="cpu")
+    ck = torch.load(os.path.expanduser(path), map_location="cpu", weights_only=False)
     if isinstance(ck, dict) and "cfg" in ck:
         cfg_d = ck["cfg"]
         state = ck.get("ema") or ck["model"]
@@ -117,7 +117,7 @@ class PolicyValuePlayer:
     def __init__(self, path: str, device):
         from metamon.recurrent.model import PolicyValueModel
 
-        self.model = PolicyValueModel.from_state(torch.load(os.path.expanduser(path), map_location="cpu")).to(device).eval()
+        self.model = PolicyValueModel.from_state(torch.load(os.path.expanduser(path), map_location="cpu", weights_only=False)).to(device).eval()
         self.d = self.model.cfg.d
 
     def __call__(self, o: dict, rows: torch.Tensor, h: torch.Tensor, amp: bool):
@@ -136,6 +136,7 @@ class Ablated:
     def __init__(self, player, nomem: bool = False, nolog: bool = False, temperature: float | None = None, nodmg: bool = False):
         self.player, self.nomem, self.nolog, self.temperature, self.nodmg = player, nomem, nolog, temperature, nodmg
         self.d = player.d
+        self.has_hist = getattr(player, "has_hist", False)
         self.stateless = getattr(player, "stateless", False)
         self.needs_events = getattr(player, "needs_events", not self.stateless)
 
@@ -207,6 +208,7 @@ def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float 
         result = torch.zeros(games, device=device)  # the candidate's score
         gen = torch.Generator(device=device).manual_seed(seed)
         steps = 0
+        cut_off_active = 0
         # (players that search: given the environment (to branch, between steps) and every row's observation each step)
         for p in (candidate, opponent):
             if hasattr(p, "attach"):
@@ -217,6 +219,7 @@ def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float 
             valid = o["valid"].bool() & ~done[game_of]
             forced = o["forced"].bool()
             first = o["first"].bool()
+            prev_turn = obs["turn"].to(device, copy=True)
             for p in (candidate, opponent):
                 if hasattr(p, "pre_step"):
                     p.pre_step(o, valid, amp)
@@ -244,6 +247,7 @@ def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float 
             ended = obs["ended"].to(device).bool() & ~done
             if bool(ended.any()):
                 out = obs["outcome"].to(device).float()  # (P1's side: 1, -1, 0)
+                cut_off_active += int((ended & (out == 0) & (prev_turn >= max_turns)).sum().item())
                 cand_out = torch.where(cand_side[::2] == 0, out, -out)  # (per game: is_cand's side of game g)
                 result = torch.where(ended, (cand_out + 1) / 2, result)
                 done |= ended
@@ -257,7 +261,7 @@ def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float 
     se = float(pair.std(unbiased=True) / math.sqrt(n)) if n > 1 else float("nan")
     r = result.cpu()
     return {"games": games, "score": score, "se": se, "wins": int((r == 1).sum()), "losses": int((r == 0).sum()),
-            "ties": int((r == 0.5).sum()), "steps": steps, "seconds": round(time.time() - t0, 1), "cut_off": int(stats["cut_off"]),
+            "ties": int((r == 0.5).sum()), "steps": steps, "seconds": round(time.time() - t0, 1), "cut_off": cut_off_active,
             "invalid_actions": int(stats["invalid_actions"]), "temperature": temperature}
 
 
