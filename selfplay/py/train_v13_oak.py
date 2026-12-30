@@ -779,7 +779,7 @@ def flat_rl_step_v13(
     bel_loss = torch.zeros((), device=ids.device)
     if model.cfg.belief_head and bel_w > 0.0 and priv_ids is not None and priv_floats is not None and "belief_species" in aux:
         bel_sp, bel_mv, bel_slot = belief_targets(ids, priv_ids, priv_floats, model.cfg.n_species, model.cfg.n_moves)
-        bel_loss = belief_loss_from_logits(aux["belief_species"], aux["belief_moves"], bel_sp, bel_mv, bel_slot, row_w=wn)
+        bel_loss = belief_loss_from_logits(aux["belief_species"], aux["belief_moves"], bel_sp, bel_mv, bel_slot, row_w=wn_v)
         loss = loss + bel_w * bel_loss
 
     jepa_loss = torch.zeros((), device=ids.device)
@@ -2459,7 +2459,7 @@ class DistillCollectorV13:
         self.collect_priv = collect_priv
         self.collect_soft = collect_soft
         t_arch = getattr(teacher.cfg, "arch", "")
-        self.teacher_hist_d = int(getattr(teacher.cfg, "hist_gru_d", 0))
+        self.teacher_hist_d = int(getattr(teacher.cfg, "hist_gru_d", 0)) + int(getattr(teacher.cfg, "post_mem_d", 0))
         self.teacher_is_modern = t_arch in ("loxias", "oak_rby5", "oak_nano", "oak_perceiver")
         self.teacher_stateless = self.teacher_is_modern and (self.teacher_hist_d == 0)
         self.teacher_fn = teacher_fn or _distill_teacher_stateless
@@ -2800,7 +2800,7 @@ def run_distill(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, a
     student_pol_fn = _act_v13_pol
     step_fn = flat_distill_step_v13
     if do_compile:
-        if getattr(teacher.cfg, "arch", "") in ("loxias", "oak_rby5", "oak_nano", "oak_perceiver") and int(getattr(teacher.cfg, "hist_gru_d", 0)) == 0:
+        if getattr(teacher.cfg, "arch", "") in ("loxias", "oak_rby5", "oak_nano", "oak_perceiver") and (int(getattr(teacher.cfg, "hist_gru_d", 0)) + int(getattr(teacher.cfg, "post_mem_d", 0))) == 0:
             teacher_fn = torch.compile(_distill_teacher_stateless)
         student_pol_fn = torch.compile(_act_v13_pol)
         step_fn = torch.compile(flat_distill_step_v13)
@@ -3510,7 +3510,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         f"{col_mode} on {device} ({n_threads}t)",
     )
 
-    collect_priv_cg = bool(cfg.belief_head and args.bel_w > 0.0)
+    collect_priv_cg = bool(cfg.belief_head and args.bel_w > 0.0 and use_rec)
     if args.complete_games:
         col = CompleteGameCollector(
             envs, device, cfg,
@@ -3554,7 +3554,15 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
 
     try:
         # Iter-0 baseline eval when starting fresh, or anchor eval when starting eval_plateau cooldown
-        if eval_opps and args.eval_every > 0 and (start_it == 0 or (args.lr_schedule == "eval_plateau" and best_bench < 0.0)):
+        need_start_eval = bool(
+            eval_opps
+            and args.eval_every > 0
+            and (
+                start_it == 0
+                or (args.lr_schedule == "eval_plateau" and best_bench < 0.0 and (eff_cooldown_from <= 0 or start_it >= eff_cooldown_from))
+            )
+        )
+        if need_start_eval:
             ev_sum0 = run_eval_suite(
                 ema, eval_opps, iteration=start_it, games=args.eval_games,
                 tables=args.tables, teams=teams, shares=shares, threads=n_threads,
@@ -3974,11 +3982,13 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 gs0 = _run_grad_audit()
                 log(out_dir, f"grad check (start iter {it} pre-step): {_format_grad_split(gs0)}")
 
-            # During trunk_freeze_iters, disable base param grads so clip_grad_norm_ & AdamW touch ONLY new [MEM]/belief params!
-            if int(args.trunk_freeze_iters) > 0:
-                for pname, p in model.named_parameters():
-                    if not pname.startswith(_NEW_MEM_PREFIXES):
-                        p.requires_grad_(not freeze_base)
+            # Keep requires_grad=True on all params so torch.compile NEVER recompiles at iter trunk_freeze_iters+1;
+            # during freeze_base, clear base param grads right before clip_grad_norm_ & opt.step()!
+            base_params_freeze = (
+                [p for pname, p in model.named_parameters() if not pname.startswith(_NEW_MEM_PREFIXES)]
+                if freeze_base
+                else None
+            )
 
             model.train()
             mb = args.minibatch
@@ -4048,6 +4058,9 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                         (loss * scale_t).backward()
                         for mk, mv in m.items():
                             sums_t[mk] = (sums_t[mk] + mv * scale_t) if mk in sums_t else (mv * scale_t)
+                    if base_params_freeze is not None:
+                        for p in base_params_freeze:
+                            p.grad = None
                     gn_t = torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
                     opt.step()
                     grad_norm_t = grad_norm_t + gn_t.float()
@@ -4099,6 +4112,9 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                         (loss * scale).backward()
                         for mk, mv in m.items():
                             sums_t[mk] = (sums_t[mk] + mv * scale) if mk in sums_t else (mv * scale)
+                    if base_params_freeze is not None:
+                        for p in base_params_freeze:
+                            p.grad = None
                     gn_t = torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
                     opt.step()
                     grad_norm_t = grad_norm_t + gn_t.float()
@@ -4321,7 +4337,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                         f"ece_iso {cal['ece_iso']:.4f} | skill {cal['skill']:.4f}",
                     )
 
-            cd_last = bool(args.stop_after_cooldown and eff_cooldown_from > 0 and it >= eff_cooldown_from + args.cooldown_iters - 1)
+            cd_last = bool(args.stop_after_cooldown and eff_cooldown_from > 0 and args.cooldown_iters > 0 and it >= eff_cooldown_from + args.cooldown_iters - 1)
             if eval_opps and args.eval_every > 0 and (it % args.eval_every == 0 or cd_last):
                 ev_sum = run_eval_suite(
                     ema, eval_opps, iteration=it, games=args.eval_games,

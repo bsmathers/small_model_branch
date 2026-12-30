@@ -207,7 +207,7 @@ pub const Solver = struct {
 
         var mat: [MAXA][MAXA]f32 = @splat(@splat(0.5));
         const pairs = n1 * n2;
-        const samples: u32 = if (pairs <= 2) 6 else if (pairs <= 4) 4 else if (depth == 1) 3 else 2;
+        const samples: u32 = if (pairs <= 2) 6 else if (pairs <= 4) 4 else 3;
         var options = pkmn.battle.options(pkmn.protocol.NULL, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
         var all_exact = true;
 
@@ -251,9 +251,17 @@ fn totalActivePP(side: anytype) u16 {
     return tot;
 }
 
+fn foeHasMove(foe: anytype, target: pkmn.gen1.Move) bool {
+    for (foe.active.moves, 0..) |mv, idx| {
+        if (mv.id == target and mv.pp > 0 and foe.active.volatiles.disable_move != idx + 1) return true;
+    }
+    return false;
+}
+
 fn foeHasCounterable(foe: anytype) bool {
-    for (foe.active.moves) |mv| {
-        if (mv.id == .None or mv.pp == 0 or mv.id == .Counter) continue;
+    for (foe.active.moves, 0..) |mv, idx| {
+        if (mv.id == .None or mv.pp == 0 or mv.id == .Counter or foe.active.volatiles.disable_move == idx + 1) continue;
+        if (mv.id == .MirrorMove or mv.id == .Metronome) return true;
         const md = pkmn.gen1.Move.get(mv.id);
         if (md.type == .Normal or md.type == .Fighting) {
             if (md.bp > 0 or mv.id == .SeismicToss or mv.id == .SonicBoom or mv.id == .SuperFang) return true;
@@ -262,8 +270,35 @@ fn foeHasCounterable(foe: anytype) bool {
     return false;
 }
 
-/// Sound 1v1 dead-move pruning: drops moves that are provably no-ops in 1v1 when the opponent
-/// isn't near Struggle (foe_total_pp >= 10). Always preserves at least 1 move (never empties).
+fn bypassesTypeImmunity(m: pkmn.gen1.Move) bool {
+    return switch (m) {
+        // Gen 1 mechanics.zig:872-882,1051-1064: fixed-damage, Counter, and Binding bypass type immunity!
+        .SeismicToss, .NightShade, .SonicBoom, .SuperFang, .DragonRage, .Psywave, .Bide, .Counter, .Wrap, .Bind, .FireSpin, .Clamp => true,
+        else => false,
+    };
+}
+
+fn hasNegativeSideEffect(m: pkmn.gen1.Move, foe_has_counter: bool) bool {
+    switch (m) {
+        .Explosion, .SelfDestruct, .DoubleEdge, .Submission, .TakeDown, .HyperBeam => return true,
+        else => {},
+    }
+    if (foe_has_counter) {
+        const md = pkmn.gen1.Move.get(m);
+        if (m != .Counter and (md.type == .Normal or md.type == .Fighting) and
+            (md.bp > 0 or m == .SeismicToss or m == .SonicBoom or m == .SuperFang))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// 100% Gen 1-sound 1v1 dead-move pruning (cross-checked against pkmn/engine mechanics.zig showdown=true):
+///   - Never prunes when foe is near Struggle (foe_total_pp < 10).
+///   - Never prunes moves bypassing type immunity (SeismicToss, NightShade, Counter, SuperFang, SonicBoom, Wrap, Bind).
+///   - Never prunes simultaneous-turn moves that succeed when slower (Recover/Rest/Sub/Disable/Haze/status-vs-sleep).
+///   - Never prunes if all remaining kept moves have negative side effects (self-KO/recoil/HyperBeam/Counterable).
 fn prune1v1Choices(battle: *const Battle, side_idx: usize, raw: []const pkmn.Choice, out: *[MAXA]pkmn.Choice) usize {
     const n_raw = @min(raw.len, MAXA);
     if (n_raw <= 1) {
@@ -279,41 +314,50 @@ fn prune1v1Choices(battle: *const Battle, side_idx: usize, raw: []const pkmn.Cho
     const own_pk = own.pokemon[own.order[0] - 1];
     const foe_pk = foe.pokemon[foe.order[0] - 1];
     const foe_has_st = foe_pk.status != 0;
+    const foe_is_slp = pkmn.gen1.Status.is(foe_pk.status, .SLP) or pkmn.gen1.Status.is(foe_pk.status, .EXT);
+    const foe_can_cure = foe_is_slp or foeHasMove(foe, .Rest) or foeHasMove(foe, .Haze);
+    const foe_has_haze = foeHasMove(foe, .Haze);
+    const foe_has_counter = foeHasMove(foe, .Counter);
+    const strictly_faster = own.active.stats.spe > foe.active.stats.spe and !foeHasMove(foe, .QuickAttack);
     const foe_types = foe.active.types;
 
     var kept: usize = 0;
+    var has_safe_kept = false;
     for (0..n_raw) |i| {
         const ch = raw[i];
         var dead = false;
+        var mv_id: pkmn.gen1.Move = .None;
         if (ch.type == .Move and ch.data >= 1 and ch.data <= 4) {
-            const m = own.active.moves[ch.data - 1].id;
-            const md = pkmn.gen1.Move.get(m);
-            if (md.bp > 0 and foe_types.immune(md.type)) {
+            mv_id = own.active.moves[ch.data - 1].id;
+            const md = pkmn.gen1.Move.get(mv_id);
+            if (md.bp > 0 and !bypassesTypeImmunity(mv_id) and foe_types.immune(md.type)) {
                 dead = true;
             } else {
-                dead = switch (m) {
-                    .Roar, .Whirlwind, .Teleport, .Splash => true,
-                    .ThunderWave => foe_has_st or foe_types.includes(.Ground),
-                    .Glare, .StunSpore, .SleepPowder, .Sing, .Hypnosis, .LovelyKiss, .Spore => foe_has_st,
-                    .Toxic, .PoisonPowder, .PoisonGas => foe_has_st or foe_types.includes(.Poison),
-                    .Recover, .SoftBoiled => own_pk.hp >= own_pk.stats.hp,
-                    .Rest => own_pk.hp >= own_pk.stats.hp and own_pk.status == 0,
-                    .Substitute => own.active.volatiles.Substitute or own_pk.hp <= own_pk.stats.hp / 4,
-                    .Reflect => own.active.volatiles.Reflect,
-                    .LightScreen => own.active.volatiles.LightScreen,
-                    .Mist => own.active.volatiles.Mist,
-                    .FocusEnergy => own.active.volatiles.FocusEnergy,
-                    .LeechSeed => foe.active.volatiles.LeechSeed or foe_types.includes(.Grass),
-                    .Disable => foe.active.volatiles.disable_move != 0,
+                dead = switch (mv_id) {
+                    .Teleport, .Splash => true,
+                    .ThunderWave => foe_types.includes(.Ground) or (foe_has_st and !foe_can_cure),
+                    .Glare, .StunSpore, .SleepPowder, .Sing, .Hypnosis, .LovelyKiss, .Spore => foe_has_st and !foe_can_cure,
+                    .Toxic, .PoisonPowder, .PoisonGas => foe_types.includes(.Poison) or (foe_has_st and !foe_can_cure),
+                    .Recover, .SoftBoiled, .Rest => strictly_faster and own_pk.hp >= own_pk.stats.hp,
+                    .Substitute => own_pk.hp <= own_pk.stats.hp / 4 or (strictly_faster and own.active.volatiles.Substitute),
+                    .Reflect => own.active.volatiles.Reflect and !foe_has_haze,
+                    .LightScreen => own.active.volatiles.LightScreen and !foe_has_haze,
+                    .Mist => own.active.volatiles.Mist and !foe_has_haze,
+                    .FocusEnergy => own.active.volatiles.FocusEnergy and !foe_has_haze,
+                    .LeechSeed => foe_types.includes(.Grass) or (foe.active.volatiles.LeechSeed and !foe_has_haze),
+                    .Disable => strictly_faster and foe.active.volatiles.disable_move != 0,
                     .Counter => battle.last_damage == 0 and !foeHasCounterable(foe),
                     .Haze => blk: {
+                        if (!strictly_faster) break :blk false;
                         const ob = own.active.boosts;
                         const fb = foe.active.boosts;
                         const any_b = (ob.atk != 0 or ob.def != 0 or ob.spe != 0 or ob.spc != 0 or ob.accuracy != 0 or ob.evasion != 0 or
                             fb.atk != 0 or fb.def != 0 or fb.spe != 0 or fb.spc != 0 or fb.accuracy != 0 or fb.evasion != 0);
                         const any_v = own.active.volatiles.Reflect or own.active.volatiles.LightScreen or
+                            own.active.volatiles.Mist or own.active.volatiles.FocusEnergy or
                             own.active.volatiles.Confusion or own.active.volatiles.LeechSeed or own.active.volatiles.disable_move != 0 or
                             foe.active.volatiles.Reflect or foe.active.volatiles.LightScreen or
+                            foe.active.volatiles.Mist or foe.active.volatiles.FocusEnergy or
                             foe.active.volatiles.Confusion or foe.active.volatiles.LeechSeed or foe.active.volatiles.disable_move != 0;
                         break :blk (!any_b and !any_v and !foe_has_st and own_pk.status == 0);
                     },
@@ -324,9 +368,10 @@ fn prune1v1Choices(battle: *const Battle, side_idx: usize, raw: []const pkmn.Cho
         if (!dead) {
             out[kept] = ch;
             kept += 1;
+            if (!hasNegativeSideEffect(mv_id, foe_has_counter)) has_safe_kept = true;
         }
     }
-    if (kept == 0) {
+    if (kept == 0 or !has_safe_kept) {
         for (0..n_raw) |i| out[i] = raw[i];
         return n_raw;
     }

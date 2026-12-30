@@ -1184,8 +1184,8 @@ class OakRby5Model(nn.Module):
             aux["pp_margin"] = self.pp_margin_head(grad_scale(cls, s_aux)).float()       # [B, 3]
         if self.belief_species is not None:
             if self.mem_bel_proj is not None:
-                # Route belief gradient directly into post-trunk [MEM] token while keeping pretrained trunk 100% detached!
-                m_bel = F.silu(self.mem_bel_proj(h[:, 18]))
+                # Route belief gradient into post-trunk [MEM] token while capping any trunk pull via aux_trunk_scale!
+                m_bel = F.silu(self.mem_bel_proj(grad_scale(h[:, 18], float(self.cfg.aux_trunk_scale))))
                 aux["belief_species"] = self.belief_species(cls.detach() + m_bel).float()          # [B, 152]
                 aux["belief_moves"] = self.belief_moves(opp_mons.detach() + m_bel.unsqueeze(1)).float()  # [B, 6, 168]
             else:

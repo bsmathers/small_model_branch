@@ -5,7 +5,7 @@
 #   - Adds a dedicated 19th post-trunk [MEM] token (post_mem_d=256 -> total recurrent state 384-d) with
 #     per-head mem_attn_bias initialized to -6.0 (zero shock at iter 0, smooth gradient opening from step 1)
 #   - Routes opponent hidden-move & hidden-species belief loss (bel_w=0.25, bel_mem_only=true) directly into [MEM]
-#     while keeping the pretrained 19.5M trunk 100% detached from belief gradients
+#     while capping trunk pull via aux_trunk_scale=0.10 (~0.6% of trunk grad)
 #   - Uses the corrected exact-terminal 1v1 endgame solver (dead-move pruning, turn-invariant 8192-TT, exact-only
 #     targets so long stalls keep true complete-game TD/MC returns instead of shallow heuristic guesses)
 #   - Schedule:
@@ -101,8 +101,8 @@ at_cap = "bootstrap"
 shrink_alpha = 1.0
 perturb_beta = 0.0
 
-# Longer 12-decision BPTT for post-trunk [MEM] token (microbatch 3072 = 256 seqs x 12 steps)
-bptt_len = 12
+# 8-decision BPTT for post-trunk [MEM] token (microbatch 4096 = 512 seqs x 8 steps -> exact 3090 geometry)
+bptt_len = 8
 
 # Prioritized Level Replay (PLR) middlegame curriculum (self-play games only)
 midgame_reset_frac = 0.20
@@ -117,8 +117,8 @@ midgame_max_alive = 10
 eg_rescore = 12000
 ovo_per_step = 32
 
-minibatch = 12288
-microbatch = 3072
+minibatch = 16384
+microbatch = 4096
 optimizer = "adamw"
 weight_decay = 1.0e-4
 muon_lr_ratio = 0.5
