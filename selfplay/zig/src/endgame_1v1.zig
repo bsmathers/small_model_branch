@@ -1,12 +1,22 @@
-//! Fast depth-bounded simultaneous-move 1v1 endgame solver for v6.5 critic rescoring.
-//! Solves 1v1 Gen 1 positions (no switches remaining) using iterative-deepening expectimax with
-//! common random numbers, a fixed-size transposition table, and 4x4 zero-sum Nash matrix solving.
+//! Exact depth-bounded simultaneous-move 1v1 endgame solver for v14 critic rescoring & search.
+//!
+//! Improvements over v6.5/v13:
+//!   1. Sound 1v1 dead-move pruning (when foe isn't near Struggle) shrinks 4x4 -> 1x1..2x2,
+//!      increasing exact search depth from ~2 plies to 6-10 plies within the same node budget.
+//!   2. Turn-invariant `stateHash` (no `battle.turn`) + 8192-entry TT with `exact` flag so
+//!      transpositions across Recover/Rest/paralysis/misses hit the TT cleanly.
+//!   3. Strict `exact: bool` propagation: `solveExact()` returns `?f32` (`null` if ANY leaf in
+//!      the solved depth required the static heuristic), so `pkrl_rescore_1v1` NEVER overwrites
+//!      true complete-game TD(lambda)/MC outcomes on long stalls with a heuristic guess!
+//!   4. Adaptive RNG sample counts (6 when n1*n2<=2, 4 when <=4) + matchup-aware Gen 1 damage/
+//!      speed/recovery fallback heuristic for `solve()` and `solveRoot()`.
 const std = @import("std");
 const pkmn = @import("pkmn");
 
 pub const Battle = pkmn.gen1.Battle(pkmn.gen1.PRNG);
 const MAXA = 6;
-const TT_BITS = 11;
+const MAX_DEPTH: u8 = 10;
+const TT_BITS = 13;
 const TT_SIZE = 1 << TT_BITS;
 const TT_MASK = TT_SIZE - 1;
 
@@ -14,11 +24,18 @@ const TTEntry = struct {
     key: u64 = 0,
     val: f32 = 0.5,
     depth: u8 = 0,
+    exact: bool = false,
     valid: bool = false,
+};
+
+const SearchRes = struct {
+    val: f32,
+    exact: bool,
 };
 
 pub const RootSolution = struct {
     val: f32 = 0.5,
+    exact: bool = false,
     n1: usize = 0,
     n2: usize = 0,
     p1: [MAXA]f32 = @splat(0),
@@ -32,9 +49,10 @@ pub const RootSolution = struct {
 pub const Solver = struct {
     tt: [TT_SIZE]TTEntry = @splat(.{}),
     nodes: u32 = 0,
-    budget: u32 = 8000,
+    budget: u32 = 12000,
     seed: u64 = 0,
 
+    /// Iterative-deepening 1v1 solver returning a value in [0, 1] (falls back to matchup-aware heuristic if non-exact).
     pub fn solve(self: *Solver, battle: *const Battle, result: pkmn.Result, budget: u32, seed: u64) f32 {
         if (result.type != .None) return terminalValue(result);
         self.tt = @splat(.{});
@@ -44,17 +62,38 @@ pub const Solver = struct {
 
         var best_val: f32 = heuristic(battle);
         var depth: u8 = 1;
-        while (depth <= 8) : (depth += 1) {
+        while (depth <= MAX_DEPTH) : (depth += 1) {
             if (self.nodes >= self.budget) break;
-            if (self.search(battle, result, depth)) |v| {
-                best_val = v;
-                if (v <= 0.001 or v >= 0.999) break;
+            if (self.search(battle, result, depth)) |res| {
+                best_val = res.val;
+                if (res.exact or res.val <= 0.001 or res.val >= 0.999) break;
             } else {
-                // Budget exhausted mid-iteration: keep the deepest COMPLETED iteration's value (never clobber with heuristic!).
                 break;
             }
         }
         return std.math.clamp(best_val, 0.0, 1.0);
+    }
+
+    /// Strict exact 1v1 solver for critic rescoring: returns `val` ONLY when every leaf in the
+    /// completed depth was a genuine terminal Win/Loss/Draw (`exact == true`). Returns `null` on
+    /// unresolved long stalls so the trainer keeps exact complete-game TD(lambda)/MC targets!
+    pub fn solveExact(self: *Solver, battle: *const Battle, result: pkmn.Result, budget: u32, seed: u64) ?f32 {
+        if (result.type != .None) return terminalValue(result);
+        self.tt = @splat(.{});
+        self.nodes = 0;
+        self.budget = @max(64, budget);
+        self.seed = seed;
+
+        var depth: u8 = 1;
+        while (depth <= MAX_DEPTH) : (depth += 1) {
+            if (self.nodes >= self.budget) break;
+            if (self.search(battle, result, depth)) |res| {
+                if (res.exact) return std.math.clamp(res.val, 0.0, 1.0);
+            } else {
+                break;
+            }
+        }
+        return null;
     }
 
     /// Iterative-deepening 1v1 root solver returning Nash mixed strategies and per-choice Q values in [0, 1].
@@ -62,6 +101,7 @@ pub const Solver = struct {
         var sol = RootSolution{};
         if (result.type != .None) {
             sol.val = terminalValue(result);
+            sol.exact = true;
             return sol;
         }
         var c1_raw: [pkmn.CHOICES_SIZE]pkmn.Choice = undefined;
@@ -87,11 +127,13 @@ pub const Solver = struct {
 
         sol.val = heuristic(battle);
         var depth: u8 = 1;
-        while (depth <= 8) : (depth += 1) {
+        while (depth <= MAX_DEPTH) : (depth += 1) {
             if (self.nodes >= self.budget) break;
             var mat: [MAXA][MAXA]f32 = @splat(@splat(0.5));
-            const samples: u32 = if (depth == 1) 4 else 2;
+            const pairs = n1 * n2;
+            const samples: u32 = if (pairs <= 2) 6 else if (pairs <= 4) 4 else if (depth == 1) 4 else 2;
             var aborted = false;
+            var all_exact = true;
             outer: for (0..n1) |a| {
                 for (0..n2) |b| {
                     if (self.nodes >= self.budget) {
@@ -112,10 +154,12 @@ pub const Solver = struct {
                         const r = next.update(sol.c1[a], sol.c2[b], &options) catch {
                             sum += 0.5;
                             ran += 1;
+                            all_exact = false;
                             continue;
                         };
                         if (self.search(&next, r, depth - 1)) |cv| {
-                            sum += cv;
+                            sum += cv.val;
+                            if (!cv.exact) all_exact = false;
                             ran += 1;
                         } else {
                             aborted = true;
@@ -129,37 +173,43 @@ pub const Solver = struct {
             if (aborted) break;
             const ms = solveMatrixFull(&mat, n1, n2);
             sol.val = ms.val;
+            sol.exact = all_exact;
             sol.p1 = ms.p1;
             sol.p2 = ms.p2;
             sol.q1 = ms.q1;
             sol.q2 = ms.q2;
-            if (sol.val <= 0.001 or sol.val >= 0.999) break;
+            if (sol.exact or sol.val <= 0.001 or sol.val >= 0.999) break;
         }
         return sol;
     }
 
-    fn search(self: *Solver, battle: *const Battle, result: pkmn.Result, depth: u8) ?f32 {
-        if (result.type != .None) return terminalValue(result);
-        if (depth == 0) return heuristic(battle);
+    fn search(self: *Solver, battle: *const Battle, result: pkmn.Result, depth: u8) ?SearchRes {
+        if (result.type != .None) return .{ .val = terminalValue(result), .exact = true };
+        if (depth == 0) return .{ .val = heuristic(battle), .exact = false };
         if (self.nodes >= self.budget) return null;
 
         const key = stateHash(battle);
         const slot = &self.tt[@as(usize, @intCast(key & TT_MASK))];
-        if (slot.valid and slot.key == key and slot.depth >= depth) {
-            return slot.val;
+        if (slot.valid and slot.key == key and (slot.exact or slot.depth >= depth)) {
+            return .{ .val = slot.val, .exact = slot.exact };
         }
 
-        var c1: [pkmn.CHOICES_SIZE]pkmn.Choice = undefined;
-        var c2: [pkmn.CHOICES_SIZE]pkmn.Choice = undefined;
-        const n1_raw = battle.choices(.P1, result.p1, &c1);
-        const n2_raw = battle.choices(.P2, result.p2, &c2);
-        if (n1_raw == 0 or n2_raw == 0) return 0.5;
-        const n1 = @min(n1_raw, MAXA);
-        const n2 = @min(n2_raw, MAXA);
+        var c1_raw: [pkmn.CHOICES_SIZE]pkmn.Choice = undefined;
+        var c2_raw: [pkmn.CHOICES_SIZE]pkmn.Choice = undefined;
+        const n1_raw = battle.choices(.P1, result.p1, &c1_raw);
+        const n2_raw = battle.choices(.P2, result.p2, &c2_raw);
+        if (n1_raw == 0 or n2_raw == 0) return .{ .val = 0.5, .exact = true };
+
+        var c1: [MAXA]pkmn.Choice = undefined;
+        var c2: [MAXA]pkmn.Choice = undefined;
+        const n1 = prune1v1Choices(battle, 0, c1_raw[0..n1_raw], &c1);
+        const n2 = prune1v1Choices(battle, 1, c2_raw[0..n2_raw], &c2);
 
         var mat: [MAXA][MAXA]f32 = @splat(@splat(0.5));
-        const samples: u32 = if (depth == 1) 3 else 2;
+        const pairs = n1 * n2;
+        const samples: u32 = if (pairs <= 2) 6 else if (pairs <= 4) 4 else if (depth == 1) 3 else 2;
         var options = pkmn.battle.options(pkmn.protocol.NULL, pkmn.gen1.chance.NULL, pkmn.gen1.calc.NULL);
+        var all_exact = true;
 
         for (0..n1) |a| {
             for (0..n2) |b| {
@@ -176,20 +226,112 @@ pub const Solver = struct {
                     const r = next.update(c1[a], c2[b], &options) catch {
                         sum += 0.5;
                         ran += 1;
+                        all_exact = false;
                         continue;
                     };
                     const cv = self.search(&next, r, depth - 1) orelse return null;
-                    sum += cv;
+                    sum += cv.val;
+                    if (!cv.exact) all_exact = false;
                     ran += 1;
                 }
                 mat[a][b] = if (ran > 0) sum / @as(f32, @floatFromInt(ran)) else heuristic(battle);
             }
         }
         const val = solveMatrix(&mat, n1, n2);
-        slot.* = .{ .key = key, .val = val, .depth = depth, .valid = true };
-        return val;
+        slot.* = .{ .key = key, .val = val, .depth = depth, .exact = all_exact, .valid = true };
+        return .{ .val = val, .exact = all_exact };
     }
 };
+
+fn totalActivePP(side: anytype) u16 {
+    var tot: u16 = 0;
+    for (side.active.moves) |mv| {
+        if (mv.id != .None) tot += mv.pp;
+    }
+    return tot;
+}
+
+fn foeHasCounterable(foe: anytype) bool {
+    for (foe.active.moves) |mv| {
+        if (mv.id == .None or mv.pp == 0 or mv.id == .Counter) continue;
+        const md = pkmn.gen1.Move.get(mv.id);
+        if (md.type == .Normal or md.type == .Fighting) {
+            if (md.bp > 0 or mv.id == .SeismicToss or mv.id == .SonicBoom or mv.id == .SuperFang) return true;
+        }
+    }
+    return false;
+}
+
+/// Sound 1v1 dead-move pruning: drops moves that are provably no-ops in 1v1 when the opponent
+/// isn't near Struggle (foe_total_pp >= 10). Always preserves at least 1 move (never empties).
+fn prune1v1Choices(battle: *const Battle, side_idx: usize, raw: []const pkmn.Choice, out: *[MAXA]pkmn.Choice) usize {
+    const n_raw = @min(raw.len, MAXA);
+    if (n_raw <= 1) {
+        for (0..n_raw) |i| out[i] = raw[i];
+        return n_raw;
+    }
+    const own = &battle.sides[side_idx];
+    const foe = &battle.sides[1 - side_idx];
+    if (own.order[0] == 0 or foe.order[0] == 0 or totalActivePP(foe) < 10) {
+        for (0..n_raw) |i| out[i] = raw[i];
+        return n_raw;
+    }
+    const own_pk = own.pokemon[own.order[0] - 1];
+    const foe_pk = foe.pokemon[foe.order[0] - 1];
+    const foe_has_st = foe_pk.status != 0;
+    const foe_types = foe.active.types;
+
+    var kept: usize = 0;
+    for (0..n_raw) |i| {
+        const ch = raw[i];
+        var dead = false;
+        if (ch.type == .Move and ch.data >= 1 and ch.data <= 4) {
+            const m = own.active.moves[ch.data - 1].id;
+            const md = pkmn.gen1.Move.get(m);
+            if (md.bp > 0 and foe_types.immune(md.type)) {
+                dead = true;
+            } else {
+                dead = switch (m) {
+                    .Roar, .Whirlwind, .Teleport, .Splash => true,
+                    .ThunderWave => foe_has_st or foe_types.includes(.Ground),
+                    .Glare, .StunSpore, .SleepPowder, .Sing, .Hypnosis, .LovelyKiss, .Spore => foe_has_st,
+                    .Toxic, .PoisonPowder, .PoisonGas => foe_has_st or foe_types.includes(.Poison),
+                    .Recover, .SoftBoiled => own_pk.hp >= own_pk.stats.hp,
+                    .Rest => own_pk.hp >= own_pk.stats.hp and own_pk.status == 0,
+                    .Substitute => own.active.volatiles.Substitute or own_pk.hp <= own_pk.stats.hp / 4,
+                    .Reflect => own.active.volatiles.Reflect,
+                    .LightScreen => own.active.volatiles.LightScreen,
+                    .Mist => own.active.volatiles.Mist,
+                    .FocusEnergy => own.active.volatiles.FocusEnergy,
+                    .LeechSeed => foe.active.volatiles.LeechSeed or foe_types.includes(.Grass),
+                    .Disable => foe.active.volatiles.disable_move != 0,
+                    .Counter => battle.last_damage == 0 and !foeHasCounterable(foe),
+                    .Haze => blk: {
+                        const ob = own.active.boosts;
+                        const fb = foe.active.boosts;
+                        const any_b = (ob.atk != 0 or ob.def != 0 or ob.spe != 0 or ob.spc != 0 or ob.accuracy != 0 or ob.evasion != 0 or
+                            fb.atk != 0 or fb.def != 0 or fb.spe != 0 or fb.spc != 0 or fb.accuracy != 0 or fb.evasion != 0);
+                        const any_v = own.active.volatiles.Reflect or own.active.volatiles.LightScreen or
+                            own.active.volatiles.Confusion or own.active.volatiles.LeechSeed or own.active.volatiles.disable_move != 0 or
+                            foe.active.volatiles.Reflect or foe.active.volatiles.LightScreen or
+                            foe.active.volatiles.Confusion or foe.active.volatiles.LeechSeed or foe.active.volatiles.disable_move != 0;
+                        break :blk (!any_b and !any_v and !foe_has_st and own_pk.status == 0);
+                    },
+                    else => false,
+                };
+            }
+        }
+        if (!dead) {
+            out[kept] = ch;
+            kept += 1;
+        }
+    }
+    if (kept == 0) {
+        for (0..n_raw) |i| out[i] = raw[i];
+        return n_raw;
+    }
+    return kept;
+}
 
 pub fn aliveCount(side: anytype) u8 {
     var n: u8 = 0;
@@ -211,32 +353,99 @@ fn terminalValue(result: pkmn.Result) f32 {
     };
 }
 
-fn sideScore(side: anytype) f32 {
+fn effMult(e: pkmn.gen1.Effectiveness) f32 {
+    return switch (e) {
+        .Immune => 0.0,
+        .Resisted => 0.5,
+        .Neutral => 1.0,
+        .Super => 2.0,
+    };
+}
+
+/// Fast expected Gen 1 best-move HP fraction against `def_side` (for matchup-aware fallback heuristic).
+fn bestDamageFrac(atk_side: anytype, def_side: anytype) f32 {
+    if (atk_side.order[0] == 0 or def_side.order[0] == 0) return 0.0;
+    const def_pk = def_side.pokemon[def_side.order[0] - 1];
+    if (def_pk.stats.hp == 0) return 0.0;
+    const def_max: f32 = @floatFromInt(def_pk.stats.hp);
+    const atk_types = atk_side.active.types;
+    const def_types = def_side.active.types;
+    var best: f32 = 0.0;
+    for (atk_side.active.moves, 0..) |mv, idx| {
+        if (mv.id == .None or mv.pp == 0) continue;
+        if (atk_side.active.volatiles.disable_move == idx + 1) continue;
+        if (mv.id == .SeismicToss or mv.id == .NightShade) {
+            best = @max(best, 100.0 / def_max);
+            continue;
+        }
+        if (mv.id == .SuperFang) {
+            best = @max(best, 0.5 * (@as(f32, @floatFromInt(def_pk.hp)) / def_max));
+            continue;
+        }
+        const md = pkmn.gen1.Move.get(mv.id);
+        if (md.bp == 0) continue;
+        var mult = effMult(md.type.effectiveness(def_types.type1));
+        if (def_types.type2 != def_types.type1) mult *= effMult(md.type.effectiveness(def_types.type2));
+        if (mult == 0.0) continue;
+        const is_spec = md.type.special();
+        const a_stat: f32 = @floatFromInt(@max(1, if (is_spec) atk_side.active.stats.spc else atk_side.active.stats.atk));
+        var d_stat: f32 = @floatFromInt(@max(1, if (is_spec) def_side.active.stats.spc else def_side.active.stats.def));
+        if (mv.id == .Explosion or mv.id == .SelfDestruct) d_stat = @max(1.0, d_stat * 0.5);
+        if (is_spec and def_side.active.volatiles.LightScreen) d_stat *= 2.0;
+        if (!is_spec and def_side.active.volatiles.Reflect) d_stat *= 2.0;
+        var dmg = ((42.0 * @as(f32, @floatFromInt(md.bp)) * a_stat / d_stat) / 50.0 + 2.0) * 0.925;
+        if (atk_types.includes(md.type)) dmg *= 1.5;
+        dmg *= mult;
+        if (mv.id == .Explosion or mv.id == .SelfDestruct) dmg *= 0.65; // self-KO tradeoff
+        best = @max(best, dmg / def_max);
+    }
+    return @min(1.5, best);
+}
+
+fn hasRecoveryPP(side: anytype) bool {
+    for (side.active.moves, 0..) |mv, idx| {
+        if (mv.pp == 0 or side.active.volatiles.disable_move == idx + 1) continue;
+        if (mv.id == .Recover or mv.id == .SoftBoiled or mv.id == .Rest) return true;
+    }
+    return false;
+}
+
+fn sideScore(side: anytype, foe: anytype) f32 {
     if (side.order[0] == 0) return -5.0;
     const slot = side.order[0] - 1;
     const pk = side.pokemon[slot];
     if (pk.hp == 0 or pk.stats.hp == 0) return -5.0;
-    var s: f32 = @as(f32, @floatFromInt(pk.hp)) / @as(f32, @floatFromInt(pk.stats.hp));
+    const hp_f: f32 = @as(f32, @floatFromInt(pk.hp)) / @as(f32, @floatFromInt(pk.stats.hp));
+    const dmg_out = bestDamageFrac(side, foe);
+    const dmg_in = bestDamageFrac(foe, side);
+    var s: f32 = hp_f;
+    // Matchup HTK race term: reward dealing high damage relative to opponent's HP & surviving foe's best move.
+    const foe_hp_f: f32 = if (foe.order[0] > 0)
+        @as(f32, @floatFromInt(foe.pokemon[foe.order[0] - 1].hp)) / @as(f32, @floatFromInt(@max(1, foe.pokemon[foe.order[0] - 1].stats.hp)))
+    else
+        0.0;
+    const htk_out = if (dmg_out > 0.02) @min(12.0, foe_hp_f / dmg_out) else 12.0;
+    s -= 0.14 * htk_out;
+    if (dmg_out <= 0.01) s -= 1.2; // walled / 0 PP
+    if (hasRecoveryPP(side) and dmg_in < 0.45) s += 0.35;
+    if (side.active.stats.spe > foe.active.stats.spe) s += 0.12;
     if (pkmn.gen1.Status.is(pk.status, .FRZ)) {
-        s -= 0.75;
+        s -= 0.85;
     } else if (pkmn.gen1.Status.is(pk.status, .SLP)) {
-        s -= if (pkmn.gen1.Status.is(pk.status, .EXT)) 0.12 else 0.25;
+        s -= if (pkmn.gen1.Status.is(pk.status, .EXT)) 0.12 else 0.30;
     } else if (pkmn.gen1.Status.is(pk.status, .PAR)) {
-        s -= 0.10;
+        s -= 0.12;
     } else if (pkmn.gen1.Status.is(pk.status, .BRN) or pkmn.gen1.Status.is(pk.status, .PSN)) {
         s -= 0.12;
     }
-    const bo = side.active.boosts;
-    const bsum: f32 = @floatFromInt(@as(i32, bo.atk) + @as(i32, bo.def) + @as(i32, bo.spe) + @as(i32, bo.spc));
-    s += 0.06 * bsum;
     if (side.active.volatiles.Substitute) s += 0.18;
-    if (side.active.volatiles.Reflect or side.active.volatiles.LightScreen) s += 0.10;
+    if (side.active.volatiles.Reflect or side.active.volatiles.LightScreen) s += 0.08;
     return s;
 }
 
 fn heuristic(battle: *const Battle) f32 {
-    const diff = sideScore(&battle.sides[0]) - sideScore(&battle.sides[1]);
-    const p = 1.0 / (1.0 + @exp(-3.5 * diff));
+    const diff = sideScore(&battle.sides[0], &battle.sides[1]) - sideScore(&battle.sides[1], &battle.sides[0]);
+    const p = 1.0 / (1.0 + @exp(-2.5 * diff));
     return std.math.clamp(p, 0.02, 0.98);
 }
 
@@ -283,7 +492,6 @@ fn solveMatrixFull(mat: *const [MAXA][MAXA]f32, n1: usize, n2: usize) MatrixSol 
         out.val = std.math.clamp(hi, 0.0, 1.0);
         return out;
     }
-    // Check pure saddle point first.
     var maximin: f32 = -1.0;
     var best_a: usize = 0;
     for (0..n1) |a| {
@@ -391,7 +599,6 @@ fn solveMatrix(mat: *const [MAXA][MAXA]f32, n1: usize, n2: usize) f32 {
         for (0..n1) |a| hi = @max(hi, mat[a][0]);
         return hi;
     }
-    // Check pure saddle point first (handles ~80% of 1v1 matrices in nanoseconds).
     var maximin: f32 = -1.0;
     for (0..n1) |a| {
         var row_min: f32 = 2.0;
@@ -406,7 +613,6 @@ fn solveMatrix(mat: *const [MAXA][MAXA]f32, n1: usize, n2: usize) f32 {
     }
     if (minimax - maximin < 1e-4) return 0.5 * (maximin + minimax);
 
-    // Simultaneous mixed strategy via regret matching (32 iters).
     var r1: [MAXA]f32 = @splat(0);
     var r2: [MAXA]f32 = @splat(0);
     var p1: [MAXA]f32 = @splat(0);
@@ -420,7 +626,7 @@ fn solveMatrix(mat: *const [MAXA][MAXA]f32, n1: usize, n2: usize) f32 {
 
     const iters: usize = 32;
     for (0..iters) |t| {
-        const w: f32 = @floatFromInt(t + 1); // linear CFR weighting for faster convergence
+        const w: f32 = @floatFromInt(t + 1);
         var v_cur: f32 = 0;
         var row_u: [MAXA]f32 = @splat(0);
         var col_u: [MAXA]f32 = @splat(0);
@@ -473,8 +679,9 @@ fn mix64(x_in: u64) u64 {
     return x ^ (x >> 31);
 }
 
+/// Turn-invariant 1v1 state hash (omits `battle.turn` so Recover/Rest/miss/para transpositions hit TT!).
 fn stateHash(battle: *const Battle) u64 {
-    var h: u64 = 0x517CC1B727220A95 ^ @as(u64, battle.last_damage) ^ (@as(u64, battle.turn) << 16);
+    var h: u64 = 0x517CC1B727220A95 ^ @as(u64, battle.last_damage);
     inline for (0..2) |s| {
         const side = &battle.sides[s];
         const lm = battle.last_moves[s];

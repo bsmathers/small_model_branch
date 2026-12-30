@@ -91,7 +91,7 @@ def load_selfplay(path: str, device):
 class SelfPlayPlayer:
     def __init__(self, model: SelfPlayModel):
         self.model = model
-        self.hist_d = int(getattr(model.cfg, "hist_gru_d", 0))
+        self.hist_d = int(getattr(model.cfg, "hist_gru_d", 0)) + int(getattr(model.cfg, "post_mem_d", 0))
         self.has_hist = self.hist_d > 0
         self.d = self.hist_d if self.has_hist else model.cfg.d
         is_modern = getattr(model.cfg, "arch", None) in ("loxias", "oak_rby5", "oak_nano", "oak_perceiver")

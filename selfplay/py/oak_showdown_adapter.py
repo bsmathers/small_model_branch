@@ -2025,7 +2025,7 @@ class OakShowdownAdapter:
 
         cfg = self.model.cfg
         self.arch = getattr(cfg, "arch", type(self.model).__name__)
-        self.hist_d = int(getattr(cfg, "hist_gru_d", 0))
+        self.hist_d = int(getattr(cfg, "hist_gru_d", 0)) + int(getattr(cfg, "post_mem_d", 0))
         self.has_hist = self.hist_d > 0
         self.has_q = bool(getattr(cfg, "q_head", False) and getattr(self.model, "q_move", None) is not None)
         self.n_params = sum(p.numel() for p in self.model.parameters())

@@ -58,7 +58,13 @@ class OakRby5Config:
     pp_aux: bool = True
     belief_head: bool = True    # strictly detached (0.00 trunk gradient)
     aux_trunk_scale: float = 0.10
-    hist_gru_d: int = 0         # >0 (e.g. 128) -> small public-history GRU residual injected into [FIELD] token
+    hist_gru_d: int = 0         # >0 (e.g. 128) -> small pre-trunk public-history GRU residual into [FIELD]
+    post_mem_d: int = 0         # >0 (e.g. 256) -> v14 dedicated 19th post-trunk [MEM] token + GRU write
+    bel_mem_only: bool = False  # True -> route belief head gradient directly into [MEM] while keeping trunk detached
+
+    @property
+    def total_hist_d(self) -> int:
+        return int(self.hist_gru_d) + int(self.post_mem_d)
 
 
 def _p2_mlp(in_dim: int, d: int) -> nn.Sequential:
@@ -189,6 +195,8 @@ class OakRby5Model(nn.Module):
         super().__init__()
         self.cfg = cfg
         d = cfg.d
+        self.post_mem_d = int(getattr(cfg, "post_mem_d", 0))
+        self.N_TOKENS = 19 if self.post_mem_d > 0 else 18
         self.inv_sqrt_d = d ** -0.5
 
         # Static Gen 1 lookup tables (move metadata, species stats/types/crit, K=16 canonical RBY OU set priors)
@@ -270,6 +278,21 @@ class OakRby5Model(nn.Module):
         else:
             self.hist_in_proj = self.hist_gru = self.hist_norm = self.hist_out_proj = None
 
+        # Optional v14 dedicated 19th post-trunk [MEM] token (zero-shock warm-start via mem_attn_bias=-6.0)
+        if self.post_mem_d > 0:
+            pm = self.post_mem_d
+            self.mem_in_norm = RMSNorm(pm, eps=cfg.rms_eps)
+            self.mem_in_proj = nn.Linear(pm, d)
+            nn.init.normal_(self.mem_in_proj.weight, std=0.02)
+            nn.init.zeros_(self.mem_in_proj.bias)
+            self.role_mem = nn.Parameter(torch.randn(d) * cfg.role_std)
+            self.mem_attn_bias = nn.Parameter(torch.full((cfg.heads,), -6.0))
+            self.mem_write_proj = nn.Linear(d, pm)
+            self.mem_gru = nn.GRUCell(pm, pm)
+        else:
+            self.mem_in_norm = self.mem_in_proj = self.role_mem = None
+            self.mem_attn_bias = self.mem_write_proj = self.mem_gru = None
+
         # 6-layer bidirectional Pre-RMSNorm SwiGLU trunk (oak rby5 exact geometry)
         self.blocks = nn.ModuleList(
             OakSwiGLUBlock(d, cfg.heads, cfg.ff, cfg.rms_eps, qk_norm=cfg.qk_norm, manual_attn=cfg.manual_attn)
@@ -300,12 +323,13 @@ class OakRby5Model(nn.Module):
         else:
             self.pp_usage_head = self.pp_margin_head = None
 
-        # 5. Detached L6 belief head (strictly x.detach() -> 0.00 trunk gradient interference!)
+        # 5. L6 belief head (trunk strictly detached; with bel_mem_only=True routes gradient into [MEM] token)
         if cfg.belief_head:
             self.belief_species = nn.Linear(d, cfg.n_species)
             self.belief_moves = nn.Linear(d, cfg.n_moves)
+            self.mem_bel_proj = nn.Linear(d, d) if (self.post_mem_d > 0 and getattr(cfg, "bel_mem_only", False)) else None
         else:
-            self.belief_species = self.belief_moves = None
+            self.belief_species = self.belief_moves = self.mem_bel_proj = None
 
     def _status_15(self, st_id: torch.Tensor, slp_frac: torch.Tensor, is_rest_f: torch.Tensor) -> torch.Tensor:
         """Map libpkrl status (0..7) + extra sleep/Rest durations into oak's 15-bucket Gen 1 status embedding."""
@@ -929,8 +953,103 @@ class OakRby5Model(nn.Module):
             attn_bias = pb.new_zeros(b, self.cfg.heads, self.N_TOKENS, self.N_TOKENS)
             attn_bias[:, :, 6:12, 12:18] = pb
             attn_bias[:, :, 12:18, 6:12] = pb.transpose(-2, -1)
+        if self.post_mem_d > 0:
+            if attn_bias is None:
+                attn_bias = x.new_zeros(b, self.cfg.heads, self.N_TOKENS, self.N_TOKENS)
+            attn_bias[:, :, :18, 18] = self.mem_attn_bias.to(dt).view(1, -1, 1)
 
         return x, attn_bias, opp_act_norm, h_new
+
+    def _split_h_in(self, h_in: torch.Tensor | None) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if h_in is None:
+            return None, None
+        hd = int(self.cfg.hist_gru_d)
+        if self.post_mem_d == 0:
+            return h_in, None
+        if hd == 0:
+            return None, h_in
+        return h_in[:, :hd], h_in[:, hd:]
+
+    def _merge_h_out(self, h_pre: torch.Tensor | None, h_post: torch.Tensor | None) -> torch.Tensor | None:
+        if h_pre is not None and h_post is not None:
+            return torch.cat([h_pre, h_post], dim=-1)
+        return h_post if h_post is not None else h_pre
+
+    def _run_post_mem_trunk(
+        self,
+        x18: torch.Tensor,
+        attn_bias: torch.Tensor,
+        h_post_in: torch.Tensor | None,
+        *,
+        seq_len: int,
+        policy_only: bool = False,
+        value_only: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        b = x18.shape[0]
+        pm = self.post_mem_d
+        dt = x18.dtype
+        dev = x18.device
+        if seq_len <= 1:
+            hp_in = torch.zeros((b, pm), dtype=torch.float32, device=dev) if h_post_in is None else h_post_in.float()
+            mem_tok = (self.mem_in_proj(self.mem_in_norm(hp_in.to(dt))) + self.role_mem.to(dt)).unsqueeze(1)
+            x = torch.cat([x18, mem_tok], dim=1)  # [B, 19, d]
+            if value_only:
+                for blk in self.blocks[:-1]:
+                    x = blk(x, attn_bias)
+                cls = self.final_norm(self.blocks[-1].forward_cls_only(x, attn_bias))
+                return cls, None
+            if policy_only:
+                for blk in self.blocks[:-1]:
+                    x = blk(x, attn_bias)
+                hp = self.final_norm(self.blocks[-1].forward_policy_only(x, attn_bias))
+                w_in = F.silu(self.mem_write_proj(hp[:, 17]))
+                with torch.autocast(dev.type, enabled=False):
+                    h_post_new = self.mem_gru(w_in.float(), hp_in)
+                return hp, h_post_new
+            for blk in self.blocks:
+                x = blk(x, attn_bias)
+            h_out = self.final_norm(x)
+            w_in = F.silu(self.mem_write_proj(h_out[:, 18]))
+            with torch.autocast(dev.type, enabled=False):
+                h_post_new = self.mem_gru(w_in.float(), hp_in)
+            return h_out, h_post_new
+
+        assert b % seq_len == 0, f"batch {b} must be divisible by seq_len={seq_len}"
+        bs = b // seq_len
+        hp_t = torch.zeros((bs, pm), dtype=torch.float32, device=dev) if h_post_in is None else h_post_in.float()
+        x_seq = x18.view(bs, seq_len, 18, self.cfg.d)
+        ab_seq = attn_bias.view(bs, seq_len, self.cfg.heads, self.N_TOKENS, self.N_TOKENS)
+        outs: list[torch.Tensor] = []
+        for t in range(seq_len):
+            mem_tok = (self.mem_in_proj(self.mem_in_norm(hp_t.to(dt))) + self.role_mem.to(dt)).unsqueeze(1)
+            xt = torch.cat([x_seq[:, t], mem_tok], dim=1)
+            abt = ab_seq[:, t]
+            if value_only:
+                for blk in self.blocks:
+                    xt = blk(xt, abt)
+                ht = self.final_norm(xt)
+                w_in = F.silu(self.mem_write_proj(ht[:, 18]))
+                with torch.autocast(dev.type, enabled=False):
+                    hp_t = self.mem_gru(w_in.float(), hp_t)
+                outs.append(ht[:, 0])
+                continue
+            if policy_only:
+                for blk in self.blocks[:-1]:
+                    xt = blk(xt, abt)
+                ht = self.final_norm(self.blocks[-1].forward_policy_only(xt, abt))
+                mem_out_t = ht[:, 17]
+            else:
+                for blk in self.blocks:
+                    xt = blk(xt, abt)
+                ht = self.final_norm(xt)
+                mem_out_t = ht[:, 18]
+            w_in = F.silu(self.mem_write_proj(mem_out_t))
+            with torch.autocast(dev.type, enabled=False):
+                hp_t = self.mem_gru(w_in.float(), hp_t)
+            outs.append(ht)
+        if value_only:
+            return torch.stack(outs, dim=1).reshape(b, self.cfg.d), None
+        return torch.stack(outs, dim=1).reshape(b, -1, self.cfg.d), hp_t
 
     def _policy_from_tokens(
         self,
@@ -965,7 +1084,11 @@ class OakRby5Model(nn.Module):
         """Fast value_only=True path (exact oak forward_cls_only on final block) -> [B, 3] (win, loss, draw)."""
         if legal_u8 is None:
             legal_u8 = torch.ones((ids.shape[0], 9), dtype=torch.uint8, device=ids.device)
-        x, attn_bias, _, _ = self._encode_tokens(ids, floats, legal_u8, h_in=h_in, seq_len=seq_len)
+        h_pre_in, h_post_in = self._split_h_in(h_in)
+        x, attn_bias, _, _ = self._encode_tokens(ids, floats, legal_u8, h_in=h_pre_in, seq_len=seq_len)
+        if self.post_mem_d > 0:
+            cls, _ = self._run_post_mem_trunk(x, attn_bias, h_post_in, seq_len=seq_len, value_only=True)
+            return self.value_head(cls).float()
         for blk in self.blocks[:-1]:
             x = blk(x, attn_bias)
         cls = self.final_norm(self.blocks[-1].forward_cls_only(x, attn_bias))
@@ -991,21 +1114,32 @@ class OakRby5Model(nn.Module):
         if value_only:
             return self.forward_value(ids, floats, legal_u8, h_in=h_in, seq_len=seq_len)
 
-        x, attn_bias, opp_act_norm, h_new = self._encode_tokens(ids, floats, legal_u8, h_in=h_in, seq_len=seq_len)
+        h_pre_in, h_post_in = self._split_h_in(h_in)
+        x, attn_bias, opp_act_norm, h_pre_new = self._encode_tokens(ids, floats, legal_u8, h_in=h_pre_in, seq_len=seq_len)
 
         if policy_only:
-            for blk in self.blocks[:-1]:
-                x = blk(x, attn_bias)
-            hp = self.final_norm(self.blocks[-1].forward_policy_only(x, attn_bias))
+            if self.post_mem_d > 0:
+                hp, h_post_new = self._run_post_mem_trunk(x, attn_bias, h_post_in, seq_len=seq_len, policy_only=True)
+                h_new = self._merge_h_out(h_pre_new, h_post_new)
+            else:
+                for blk in self.blocks[:-1]:
+                    x = blk(x, attn_bias)
+                hp = self.final_norm(self.blocks[-1].forward_policy_only(x, attn_bias))
+                h_new = h_pre_new
             # hp indices are shifted by -1 relative to x: 0=field, 1..4=moves, 5=our_act, 6..10=our_bench, 11..16=opp_mons
             logits = self._policy_from_tokens(
                 hp[:, 0], hp[:, 1:5], hp[:, 5], hp[:, 6:11], hp[:, 11:17], opp_act_norm, legal_u8, hard_mask=hard_mask
             )
             return logits, (h_new if return_h else None)
 
-        for blk in self.blocks:
-            x = blk(x, attn_bias)
-        h = self.final_norm(x)
+        if self.post_mem_d > 0:
+            h, h_post_new = self._run_post_mem_trunk(x, attn_bias, h_post_in, seq_len=seq_len)
+            h_new = self._merge_h_out(h_pre_new, h_post_new)
+        else:
+            for blk in self.blocks:
+                x = blk(x, attn_bias)
+            h = self.final_norm(x)
+            h_new = h_pre_new
 
         cls = h[:, 0]
         field = h[:, 1]
@@ -1049,9 +1183,15 @@ class OakRby5Model(nn.Module):
             aux["pp_usage"] = self.pp_usage_head(grad_scale(our_moves, s_aux)).float()  # [B, 4, 2]
             aux["pp_margin"] = self.pp_margin_head(grad_scale(cls, s_aux)).float()       # [B, 3]
         if self.belief_species is not None:
-            # Strictly detached: 0.00 trunk gradient interference!
-            aux["belief_species"] = self.belief_species(cls.detach()).float()            # [B, 152]
-            aux["belief_moves"] = self.belief_moves(opp_mons.detach()).float()           # [B, 6, 168]
+            if self.mem_bel_proj is not None:
+                # Route belief gradient directly into post-trunk [MEM] token while keeping pretrained trunk 100% detached!
+                m_bel = F.silu(self.mem_bel_proj(h[:, 18]))
+                aux["belief_species"] = self.belief_species(cls.detach() + m_bel).float()          # [B, 152]
+                aux["belief_moves"] = self.belief_moves(opp_mons.detach() + m_bel.unsqueeze(1)).float()  # [B, 6, 168]
+            else:
+                # Strictly detached: 0.00 trunk gradient interference!
+                aux["belief_species"] = self.belief_species(cls.detach()).float()                  # [B, 152]
+                aux["belief_moves"] = self.belief_moves(opp_mons.detach()).float()                 # [B, 6, 168]
         return (policy_logits, value_logits, q_out, aux, h_new) if return_h else (policy_logits, value_logits, q_out, aux)
 
 
@@ -1066,10 +1206,11 @@ def param_breakdown(model: OakRby5Model) -> dict[str, int]:
         "cls_token", "role_field", "role_our_move", "role_our_active", "role_our_bench",
         "role_opp_active", "role_opp_bench", "pair_bias",
         "hist_in_proj", "hist_gru", "hist_norm", "hist_out_proj",
+        "mem_in_norm", "mem_in_proj", "role_mem", "mem_attn_bias", "mem_write_proj", "mem_gru",
     }
     trunk = {"blocks", "final_norm", "enc_blocks", "enc_norm", "lat_in"}
     core_h = {"value_head", "policy_q", "key_move", "key_switch", "q_move", "q_switch"}
-    aux_h = {"pp_usage_head", "pp_margin_head", "belief_species", "belief_moves"}
+    aux_h = {"pp_usage_head", "pp_margin_head", "belief_species", "belief_moves", "mem_bel_proj"}
     out = {"inputs": 0, "trunk": 0, "core_heads": 0, "aux_heads": 0, "total": 0}
     for name, p in model.named_parameters():
         if not p.requires_grad:

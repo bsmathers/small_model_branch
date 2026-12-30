@@ -1799,7 +1799,7 @@ def build_bptt_chunks(
 
     chunk_w = torch.where(in_b_d, w_all[safe_d], torch.zeros_like(w_all[safe_d]))  # [C, K]
     chunk_vw = in_b_d.float() if val_unfiltered else chunk_w
-    return {
+    out = {
         "n_chunks": torch.tensor(len(c_starts), dtype=torch.long),
         "ids": _gpu_gather(cg_data["ids"], safe_d),
         "floats": _gpu_gather(cg_data["floats"], safe_d),
@@ -1813,6 +1813,10 @@ def build_bptt_chunks(
         "val_w": chunk_vw,
         "h_init": _gpu_gather(cg_data["h_prev"], cs_d),  # [C, hist_d]
     }
+    if "priv_ids" in cg_data and "priv_floats" in cg_data:
+        out["priv_ids"] = _gpu_gather(cg_data["priv_ids"], safe_d)
+        out["priv_floats"] = _gpu_gather(cg_data["priv_floats"], safe_d)
+    return out
 
 
 class CompleteGameBuffer:
@@ -1824,7 +1828,16 @@ class CompleteGameBuffer:
 
     BASE_COLS = ("ids", "floats", "legal", "action", "safe_logp", "probs", "q_exp", "q_pick", "q_spread", "eg_val", "eg_ok", "traj_key")
 
-    def __init__(self, n_games: int, *, at_cap: str = "draw", max_turns: int = 300, hist_d: int = 0, track_opp_step: bool = False):
+    def __init__(
+        self,
+        n_games: int,
+        *,
+        at_cap: str = "draw",
+        max_turns: int = 300,
+        hist_d: int = 0,
+        track_opp_step: bool = False,
+        collect_priv: bool = False,
+    ):
         if at_cap not in ("draw", "drop", "bootstrap"):
             raise ValueError(f"at_cap must be draw|drop|bootstrap, got {at_cap!r}")
         self.n_games = int(n_games)
@@ -1832,11 +1845,13 @@ class CompleteGameBuffer:
         self.max_turns = int(max_turns)
         self.hist_d = int(hist_d)
         self.track_opp_step = bool(track_opp_step)
+        self.collect_priv = bool(collect_priv)
         self._step_counter = 0
         self.COLS = (
             self.BASE_COLS
             + (("h_prev",) if self.hist_d > 0 else ())
             + (("step_id",) if self.track_opp_step else ())
+            + (("priv_ids", "priv_floats") if self.collect_priv else ())
         )
         self.game_seq = torch.arange(self.n_games, dtype=torch.int64)
         self.base_seq = 0
@@ -1867,6 +1882,8 @@ class CompleteGameBuffer:
         q_pick: torch.Tensor,
         q_spread: torch.Tensor,
         h_prev: torch.Tensor | None = None,
+        priv_ids: torch.Tensor | None = None,
+        priv_floats: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor] | None:
         if not bool(mask_cpu.any()):
             return None
@@ -1895,6 +1912,9 @@ class CompleteGameBuffer:
         if self.track_opp_step:
             self._step_counter += 1
             chunk["step_id"] = torch.full((n_k,), self._step_counter, dtype=torch.int64)
+        if self.collect_priv and priv_ids is not None and priv_floats is not None:
+            chunk["priv_ids"] = priv_ids
+            chunk["priv_floats"] = priv_floats
         self.chunks.append(chunk)
         return chunk
 
@@ -2046,12 +2066,14 @@ class CompleteGameCollector:
         midgame_min_turn: int = 8,
         midgame_min_alive: int = 2,
         midgame_max_alive: int = 10,
+        collect_priv: bool = False,
         seed: int = 0,
     ):
         self.envs = list(envs)
         self.device = device
         self.cfg = cfg
-        self.hist_d = int(cfg.hist_gru_d)
+        self.hist_d = int(cfg.hist_gru_d) + int(getattr(cfg, "post_mem_d", 0))
+        self.collect_priv = bool(collect_priv)
         self.act_full_fn = act_full_fn or (_act_v13_full_rec if self.hist_d > 0 else _act_v13_full)
         self.act_pol_fn = act_pol_fn or (_act_v13_pol_rec if self.hist_d > 0 else _act_v13_pol)
         self.team_exp3 = team_exp3
@@ -2074,6 +2096,7 @@ class CompleteGameCollector:
         self.buf = CompleteGameBuffer(
             self.G, at_cap=at_cap, max_turns=max_turns, hist_d=self.hist_d,
             track_opp_step=bool(getattr(cfg, "jepa_stochastic", False)),
+            collect_priv=self.collect_priv,
         )
         self._pending = [False] * len(self.envs)
         self._prev_turn = [o["turn"].clone() for o in self.obs]
@@ -2360,6 +2383,8 @@ class CompleteGameCollector:
                         pk[:, 13].contiguous(),
                         pk[:, 14].contiguous(),
                         h_prev=h_prev_cpu[k_idx_h] if h_prev_cpu is not None else None,
+                        priv_ids=raw["priv_ids"][k_idx_h].clone() if self.collect_priv else None,
+                        priv_floats=raw["priv_floats"][k_idx_h].half().clone() if self.collect_priv else None,
                     )
                     if self.ovo_per_lane > 0 and chunk_ref is not None:
                         row_map = torch.full((keep_h.numel(),), -1, dtype=torch.int32)
@@ -2626,6 +2651,9 @@ def update_ema(ema: OakRby5Model, model: OakRby5Model, decay: float) -> None:
     torch._foreach_add_(e_params, m_params, alpha=1.0 - float(decay))
 
 
+_NEW_MEM_PREFIXES = ("mem_", "role_mem", "belief_")
+
+
 def make_optimizer(
     model: OakRby5Model,
     *,
@@ -2633,21 +2661,41 @@ def make_optimizer(
     lr: float = 3e-4,
     weight_decay: float = 0.0,
     muon_lr_ratio: float = 0.5,
+    new_param_lr_mult: float = 1.0,
     device: torch.device,
 ):
     if kind == "muon":
         groups = split_muon_param_groups(model, lr=lr, muon_lr_ratio=muon_lr_ratio, weight_decay=weight_decay)
         return MuonAdamW(groups)
     use_fused = device.type == "cuda"
+    if float(new_param_lr_mult) != 1.0 or getattr(model.cfg, "post_mem_d", 0) > 0:
+        base_p, new_p = [], []
+        for name, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            if name.startswith(_NEW_MEM_PREFIXES):
+                new_p.append(p)
+            else:
+                base_p.append(p)
+        if new_p:
+            groups = [
+                {"params": base_p, "lr": lr, "weight_decay": weight_decay, "group_role": "base"},
+                {"params": new_p, "lr": lr * float(new_param_lr_mult), "weight_decay": weight_decay, "group_role": "new_mem"},
+            ]
+            return torch.optim.AdamW(groups, lr=lr, weight_decay=weight_decay, fused=use_fused)
     return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay, fused=use_fused)
 
 
-def set_opt_lr(opt, lr: float, kind: str) -> None:
+def set_opt_lr(opt, lr: float, kind: str, *, new_mult: float = 1.0, freeze_base: bool = False) -> None:
     if kind == "muon":
         set_optimizer_lr(opt, lr)
     else:
         for g in opt.param_groups:
-            g["lr"] = lr
+            role = g.get("group_role", "base")
+            if role == "new_mem":
+                g["lr"] = lr * float(new_mult)
+            else:
+                g["lr"] = 0.0 if freeze_base else lr
 
 
 def _load_eval_opponents(specs: list[str], device: torch.device, out_dir: Path | None = None) -> list[tuple[str, object]]:
@@ -3121,8 +3169,9 @@ def load_init_weights(
     stats = {"exact": 0, "expanded": 0, "new": 0, "skipped": 0}
     for name, fresh in cur.items():
         if name not in sd:
-            # Keep freshly initialized jepa_head (projector/predictor + zero-init residual transition) intact!
-            if "jepa_head" not in name and fresh.is_floating_point():
+            # Keep freshly initialized jepa_head and v14 post-trunk [MEM]/belief modules intact
+            # (mem_attn_bias=-6.0 guarantees zero-shock warm-start while keeping smooth gradients!).
+            if "jepa_head" not in name and not name.startswith(_NEW_MEM_PREFIXES) and fresh.is_floating_point():
                 fresh.mul_(beta)
             stats["new"] += 1
             continue
@@ -3158,7 +3207,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
 
     opt = make_optimizer(
         model, kind=args.optimizer, lr=args.lr_ceil, weight_decay=args.weight_decay,
-        muon_lr_ratio=args.muon_lr_ratio, device=device,
+        muon_lr_ratio=args.muon_lr_ratio, new_param_lr_mult=args.new_param_lr_mult, device=device,
     )
 
     start_it = 0
@@ -3278,9 +3327,10 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         log(out_dir, "starting v13 RL from scratch (random init)")
 
     do_compile = (args.compile == "on") or (args.compile == "auto" and device.type == "cuda")
-    use_rec = cfg.hist_gru_d > 0
+    total_hist_d = int(cfg.hist_gru_d) + int(getattr(cfg, "post_mem_d", 0))
+    use_rec = total_hist_d > 0
     if use_rec and not args.complete_games:
-        raise ValueError("hist_gru_d > 0 requires complete_games=true for contiguous K-step BPTT")
+        raise ValueError("hist_gru_d/post_mem_d > 0 requires complete_games=true for contiguous K-step BPTT")
     _act_raw = _act_v13_full_rec if use_rec else _act_v13_full
     _pol_raw = _act_v13_pol_rec if use_rec else _act_v13_pol
     _ref_raw = _ref_pol_slp_bptt if use_rec else _ref_pol_slp_flat
@@ -3430,7 +3480,15 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         if args.lr_schedule == "adaptive"
         else f"{args.lr_schedule}(s0={args.start_step:g})"
     )
-    hist_str = f" hist={cfg.hist_gru_d}(bptt={args.bptt_len})" if cfg.hist_gru_d > 0 else ""
+    post_mem_d = int(getattr(cfg, "post_mem_d", 0))
+    if post_mem_d > 0 and cfg.hist_gru_d > 0:
+        hist_str = f" hist={cfg.hist_gru_d}+mem={post_mem_d}(bptt={args.bptt_len})"
+    elif post_mem_d > 0:
+        hist_str = f" mem={post_mem_d}(bptt={args.bptt_len})"
+    elif cfg.hist_gru_d > 0:
+        hist_str = f" hist={cfg.hist_gru_d}(bptt={args.bptt_len})"
+    else:
+        hist_str = ""
     lat_str = f" lat={cfg.d_lat}x{cfg.lat_layers}(H={cfg.lat_heads},ff={cfg.lat_ff})" if getattr(cfg, "arch", "") == "oak_perceiver" else ""
     plr_cfg_str = (
         f" plr(p={args.midgame_reset_frac:.2f},cap={args.midgame_cap},b={args.midgame_beta:g},r={args.midgame_rho:g})"
@@ -3452,6 +3510,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         f"{col_mode} on {device} ({n_threads}t)",
     )
 
+    collect_priv_cg = bool(cfg.belief_head and args.bel_w > 0.0)
     if args.complete_games:
         col = CompleteGameCollector(
             envs, device, cfg,
@@ -3468,6 +3527,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             midgame_min_turn=args.midgame_min_turn,
             midgame_min_alive=args.midgame_min_alive,
             midgame_max_alive=args.midgame_max_alive,
+            collect_priv=collect_priv_cg,
             seed=args.seed + start_it,
         )
     else:
@@ -3500,7 +3560,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 tables=args.tables, teams=teams, shares=shares, threads=n_threads,
                 device=device, amp=amp, eval_jsonl=eval_jsonl, out_dir=out_dir,
             )
-            if args.lr_schedule == "eval_plateau" and ev_sum0:
+            if args.lr_schedule == "eval_plateau" and ev_sum0 and (eff_cooldown_from <= 0 or start_it >= eff_cooldown_from):
                 best_bench = _eval_summary_metric(ev_sum0, args.eval_lr_metric)
                 eval_no_improve = 0
                 log(out_dir, f"eval_plateau anchor at iter {start_it}: {args.eval_lr_metric}={100.0*best_bench:.2f}% | lr={adaptive_lr:.2e}")
@@ -3726,7 +3786,16 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             if in_opt_warmup:
                 w_prog = float(opt_warmup_done + 1) / float(opt_warmup_total)
                 lr = lr * (0.05 + 0.95 * w_prog)
-            set_opt_lr(opt, lr, args.optimizer)
+            freeze_base = int(args.trunk_freeze_iters) > 0 and it <= int(args.trunk_freeze_iters)
+            cur_new_mult = float(args.new_param_lr_mult)
+            if cur_new_mult > 1.0:
+                if eff_cooldown_from > 0 and it >= eff_cooldown_from:
+                    cur_new_mult = 1.0
+                elif eff_cooldown_from > int(args.trunk_freeze_iters) and it > int(args.trunk_freeze_iters):
+                    # Smoothly decay differential LR from new_param_lr_mult -> 2.0 across pre-cooldown phase
+                    prog = float(it - int(args.trunk_freeze_iters)) / float(max(1, eff_cooldown_from - int(args.trunk_freeze_iters)))
+                    cur_new_mult = max(2.0, cur_new_mult * (1.0 - prog) + 2.0 * prog)
+            set_opt_lr(opt, lr, args.optimizer, new_mult=cur_new_mult, freeze_base=freeze_base)
             magnet_t = torch.tensor(magnet, dtype=torch.float32, device=device)
 
             # Precompute frozen R-NaD reference log-probs once per iter (compiled policy_only pass on policy-active rows only!)
@@ -3842,59 +3911,74 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             t_ref_done = time.perf_counter()
 
             def _run_grad_audit() -> dict[str, float]:
-                if bptt_chunks is not None:
-                    sl_cg = perm_c[:min(max(1, 2048 // bptt_k), n_chunks)]
+                saved_rg = [(p, p.requires_grad) for p in model.parameters()]
+                for p, _ in saved_rg:
+                    p.requires_grad_(True)
+                try:
+                    if bptt_chunks is not None:
+                        sl_cg = perm_c[:min(max(1, 2048 // bptt_k), n_chunks)]
+                        c_pi_g = bptt_chunks["priv_ids"][sl_cg].reshape(-1, *bptt_chunks["priv_ids"].shape[2:]) if "priv_ids" in bptt_chunks else None
+                        c_pf_g = bptt_chunks["priv_floats"][sl_cg].reshape(-1, *bptt_chunks["priv_floats"].shape[2:]) if "priv_floats" in bptt_chunks else None
+                        return measure_trunk_grad_split(
+                            model,
+                            bptt_chunks["ids"][sl_cg].reshape(-1, bptt_chunks["ids"].shape[-1]),
+                            bptt_chunks["floats"][sl_cg].reshape(-1, bptt_chunks["floats"].shape[-1]),
+                            bptt_chunks["legal"][sl_cg].reshape(-1, bptt_chunks["legal"].shape[-1]),
+                            bptt_chunks["action"][sl_cg].reshape(-1),
+                            bptt_chunks["safe_logp"][sl_cg].reshape(-1, bptt_chunks["safe_logp"].shape[-1]),
+                            bptt_chunks["adv"][sl_cg].reshape(-1),
+                            bptt_chunks["tgt_v"][sl_cg].reshape(-1, 3),
+                            bptt_chunks["q_tgt"][sl_cg].reshape(-1),
+                            None, None, None, c_pi_g, c_pf_g,
+                            amp=amp, clip=args.clip, kl_coef=args.kl_coef, magnet_t=magnet_t,
+                            q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
+                            policy_coef=args.policy_coef, vf_coef=args.vf_coef, magnet_kind=args.magnet_kind,
+                            dual_clip=args.dual_clip, rnad_eta=args.rnad_eta,
+                            ref_safe_logp=c_ref_slp[sl_cg].reshape(-1, c_ref_slp.shape[-1]) if c_ref_slp is not None else None,
+                            row_w=bptt_chunks["row_w"][sl_cg].reshape(-1),
+                            val_row_w=bptt_chunks["val_w"][sl_cg].reshape(-1) if val_unfilt else None,
+                            val_rank_w=args.val_rank_w,
+                            h_in=bptt_chunks["h_init"][sl_cg], seq_len=bptt_k,
+                        )
+                    n_eff_g = n_dec if val_unfilt else n_kept
+                    sl_g = perm[:min(2048, n_eff_g)]
+                    jep_g, jea_g, jed_g, jeo_g, jtv_g, jvl_g = _gather_jepa_batch(sl_g)
                     return measure_trunk_grad_split(
-                        model,
-                        bptt_chunks["ids"][sl_cg].reshape(-1, bptt_chunks["ids"].shape[-1]),
-                        bptt_chunks["floats"][sl_cg].reshape(-1, bptt_chunks["floats"].shape[-1]),
-                        bptt_chunks["legal"][sl_cg].reshape(-1, bptt_chunks["legal"].shape[-1]),
-                        bptt_chunks["action"][sl_cg].reshape(-1),
-                        bptt_chunks["safe_logp"][sl_cg].reshape(-1, bptt_chunks["safe_logp"].shape[-1]),
-                        bptt_chunks["adv"][sl_cg].reshape(-1),
-                        bptt_chunks["tgt_v"][sl_cg].reshape(-1, 3),
-                        bptt_chunks["q_tgt"][sl_cg].reshape(-1),
-                        None, None, None, None, None,
+                        model, f_ids[sl_g], f_fl[sl_g], f_leg[sl_g], f_act[sl_g], f_slp[sl_g],
+                        f_adv[sl_g], f_tgt_v[sl_g], f_q_tgt[sl_g],
+                        f_ppu[sl_g] if f_ppu is not None else None,
+                        f_ppm[sl_g] if f_ppm is not None else None,
+                        f_ppok[sl_g] if f_ppok is not None else None,
+                        f_pids[sl_g] if f_pids is not None else None,
+                        f_pfl[sl_g] if f_pfl is not None else None,
                         amp=amp, clip=args.clip, kl_coef=args.kl_coef, magnet_t=magnet_t,
                         q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
                         policy_coef=args.policy_coef, vf_coef=args.vf_coef, magnet_kind=args.magnet_kind,
                         dual_clip=args.dual_clip, rnad_eta=args.rnad_eta,
-                        ref_safe_logp=c_ref_slp[sl_cg].reshape(-1, c_ref_slp.shape[-1]) if c_ref_slp is not None else None,
-                        row_w=bptt_chunks["row_w"][sl_cg].reshape(-1),
-                        val_row_w=bptt_chunks["val_w"][sl_cg].reshape(-1) if val_unfilt else None,
+                        ref_safe_logp=f_ref_slp[sl_g] if f_ref_slp is not None else None,
+                        row_w=perm_w[:min(2048, n_eff_g)],
+                        val_row_w=perm_vw[:min(2048, n_eff_g)] if perm_vw is not None else None,
                         val_rank_w=args.val_rank_w,
-                        h_in=bptt_chunks["h_init"][sl_cg], seq_len=bptt_k,
+                        jepa_w=args.jepa_w, jepa_val_equiv_w=args.jepa_val_equiv_w,
+                        jepa_var_w=args.jepa_var_w, jepa_trunk_scale=args.jepa_trunk_scale,
+                        jepa_delta=args.jepa_delta,
+                        jepa_ema_proj=jep_g, jepa_ema_act=jea_g, jepa_ema_delta=jed_g,
+                        jepa_ema_opp_act=jeo_g, jepa_tgt_v=jtv_g, jepa_valid=jvl_g,
                     )
-                n_eff_g = n_dec if val_unfilt else n_kept
-                sl_g = perm[:min(2048, n_eff_g)]
-                jep_g, jea_g, jed_g, jeo_g, jtv_g, jvl_g = _gather_jepa_batch(sl_g)
-                return measure_trunk_grad_split(
-                    model, f_ids[sl_g], f_fl[sl_g], f_leg[sl_g], f_act[sl_g], f_slp[sl_g],
-                    f_adv[sl_g], f_tgt_v[sl_g], f_q_tgt[sl_g],
-                    f_ppu[sl_g] if f_ppu is not None else None,
-                    f_ppm[sl_g] if f_ppm is not None else None,
-                    f_ppok[sl_g] if f_ppok is not None else None,
-                    f_pids[sl_g] if f_pids is not None else None,
-                    f_pfl[sl_g] if f_pfl is not None else None,
-                    amp=amp, clip=args.clip, kl_coef=args.kl_coef, magnet_t=magnet_t,
-                    q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
-                    policy_coef=args.policy_coef, vf_coef=args.vf_coef, magnet_kind=args.magnet_kind,
-                    dual_clip=args.dual_clip, rnad_eta=args.rnad_eta,
-                    ref_safe_logp=f_ref_slp[sl_g] if f_ref_slp is not None else None,
-                    row_w=perm_w[:min(2048, n_eff_g)],
-                    val_row_w=perm_vw[:min(2048, n_eff_g)] if perm_vw is not None else None,
-                    val_rank_w=args.val_rank_w,
-                    jepa_w=args.jepa_w, jepa_val_equiv_w=args.jepa_val_equiv_w,
-                    jepa_var_w=args.jepa_var_w, jepa_trunk_scale=args.jepa_trunk_scale,
-                    jepa_delta=args.jepa_delta,
-                    jepa_ema_proj=jep_g, jepa_ema_act=jea_g, jepa_ema_delta=jed_g,
-                    jepa_ema_opp_act=jeo_g, jepa_tgt_v=jtv_g, jepa_valid=jvl_g,
-                )
+                finally:
+                    for p, rg in saved_rg:
+                        p.requires_grad_(rg)
 
             # Startup gradient-pull audit right before the very first optimizer step
             if it == start_it + 1:
                 gs0 = _run_grad_audit()
                 log(out_dir, f"grad check (start iter {it} pre-step): {_format_grad_split(gs0)}")
+
+            # During trunk_freeze_iters, disable base param grads so clip_grad_norm_ & AdamW touch ONLY new [MEM]/belief params!
+            if int(args.trunk_freeze_iters) > 0:
+                for pname, p in model.named_parameters():
+                    if not pname.startswith(_NEW_MEM_PREFIXES):
+                        p.requires_grad_(not freeze_base)
 
             model.train()
             mb = args.minibatch
@@ -3918,6 +4002,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 c_w = bptt_chunks["row_w"]
                 c_vw = bptt_chunks["val_w"]
                 c_h = bptt_chunks["h_init"]
+                c_pids = bptt_chunks.get("priv_ids")
+                c_pfl = bptt_chunks.get("priv_floats")
                 for s in range(0, n_chunks, mb_c):
                     grp_c = perm_c[s:s + mb_c]
                     if grp_c.numel() < max(4, 64 // bptt_k):
@@ -3931,6 +4017,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                         m_nc = int(sl_c.numel())
                         sl_w = c_w[sl_c].reshape(-1)
                         sl_vw = c_vw[sl_c].reshape(-1) if val_unfilt else None
+                        sl_pi = c_pids[sl_c].reshape(-1, *c_pids.shape[2:]) if c_pids is not None else None
+                        sl_pf = c_pfl[sl_c].reshape(-1, *c_pfl.shape[2:]) if c_pfl is not None else None
                         fn = step_fn if m_nc == ub_c else flat_rl_step_v13
                         loss, m = fn(
                             model,
@@ -3943,7 +4031,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                             c_tv[sl_c].reshape(-1, 3),
                             c_qt[sl_c].reshape(-1),
                             sl_w,
-                            None, None, None, None, None,
+                            None, None, None, sl_pi, sl_pf,
                             amp=amp, clip=args.clip, policy_coef=args.policy_coef,
                             vf_coef=args.vf_coef, kl_coef=args.kl_coef, magnet_t=magnet_t,
                             q_coef=args.q_coef, pp_w=args.pp_w, bel_w=args.bel_w,
@@ -4200,6 +4288,11 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             cap_n = int(cstats.get("capped", 0))
             cap_str = f", cap={cap_n}({100.0 * cap_n / max(cstats['games'], 1):.1f}%)" if args.complete_games else ""
             lr_w_str = f"(w{opt_warmup_done}/{opt_warmup_total})" if in_opt_warmup else ""
+            if freeze_base:
+                lr_w_str += f"(frz_b,mem={lr*cur_new_mult:.1e})"
+            elif cur_new_mult > 1.01:
+                lr_w_str += f"(memx{cur_new_mult:.1f})"
+            mem_b_str = f" | mem_b={float(model.mem_attn_bias.mean().item()):+.2f}" if getattr(model, "mem_attn_bias", None) is not None else ""
             log(
                 out_dir,
                 f"iter {it} dec {n_dec:,} (kept {n_kept:,}, {args.adv_filt_mode}, rms={raw_adv_rms:.3f}->{kept_adv_rms:.2f}) "
@@ -4209,7 +4302,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 f"H {avg.get('H', 0):.3f} Hn {avg.get('Hn', 0):.3f} p99 {100*avg.get('p99', 0):.1f}% "
                 f"clip {avg.get('clip', 0):.3f} KL {kl_step:.4f}/{kl_iter:.4f}{klt_str}{rnad_str} mag {magnet:.4f} gn {grad_norm_sum/max(opt_steps,1):.2f} | "
                 f"lr {lr:.2e}{lr_w_str} steps {opt_steps} | act {t1-t0:.1f}s tr {t2-t1:.1f}s(p={t_prep_done-t1:.1f},r={t_ref_done-t_prep_done:.1f},b={t2-t_ref_done:.1f}) mem {mem_gb:.1f}GiB"
-                f"{gpu_str}{g_str}{eg_str}{plr_str}{pool_str}{exp3_str}",
+                f"{gpu_str}{g_str}{eg_str}{plr_str}{pool_str}{exp3_str}{mem_b_str}",
             )
 
             # Out-of-sample isotonically-calibrated WLD entropy & KL miscalibration audit (D treated as 0.5)
@@ -4237,7 +4330,13 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 )
                 if args.lr_schedule == "eval_plateau" and ev_sum and not cd_last:
                     bench_cur = _eval_summary_metric(ev_sum, args.eval_lr_metric)
-                    if best_bench < 0.0:
+                    if eff_cooldown_from > 0 and it < eff_cooldown_from:
+                        log(
+                            out_dir,
+                            f"eval_plateau pre-cooldown iter {it}/{eff_cooldown_from - 1}: "
+                            f"{args.eval_lr_metric}={100.0*bench_cur:.2f}% | holding lr={adaptive_lr:.2e}",
+                        )
+                    elif best_bench < 0.0:
                         best_bench = bench_cur
                         eval_no_improve = 0
                         log(out_dir, f"eval_plateau anchor iter {it}: {args.eval_lr_metric}={100.0*bench_cur:.2f}% | lr={adaptive_lr:.2e}")
@@ -4358,7 +4457,7 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
     "arch": {
         "arch", "d", "layers", "heads", "ff", "emb",
         "d_lat", "lat_layers", "lat_heads", "lat_ff",
-        "qk_norm", "manual_attn", "pair_bias", "extra_obs_v2", "status_fnt_fix", "hist_gru_d",
+        "qk_norm", "manual_attn", "pair_bias", "extra_obs_v2", "status_fnt_fix", "hist_gru_d", "post_mem_d", "bel_mem_only",
         "q_head", "pp_aux", "belief_head", "aux_trunk_scale",
         "jepa_head", "jepa_proj_dim", "jepa_val_refine", "jepa_stochastic", "jepa_codes",
     },
@@ -4373,7 +4472,7 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "shrink_alpha", "perturb_beta", "eg_rescore", "ovo_per_step",
         "bptt_len", "midgame_reset_frac", "midgame_cap", "midgame_beta", "midgame_rho",
         "midgame_min_turn", "midgame_min_alive", "midgame_max_alive",
-        "optimizer", "weight_decay", "muon_lr_ratio", "max_grad_norm",
+        "optimizer", "weight_decay", "muon_lr_ratio", "new_param_lr_mult", "trunk_freeze_iters", "max_grad_norm",
         "lr_schedule", "start_step", "schedule_decisions", "lr_coef", "lr_decay", "lr_init", "lr_ceil", "lr_floor", "lr_warmup_iters",
         "eval_lr_factor", "eval_lr_patience", "eval_lr_min_delta", "eval_lr_drop_thresh", "eval_lr_metric",
         "desired_kl", "desired_kl_end", "kl_lr_factor", "kl_high_mult", "kl_low_mult",
@@ -4442,7 +4541,7 @@ def load_v13_config(path: str | Path, mode: str) -> tuple[dict, dict]:
         if k in tm:
             d[k] = tm[k]
 
-    for k in ("arch", "d", "layers", "heads", "ff", "emb", "d_lat", "lat_layers", "lat_heads", "lat_ff", "aux_trunk_scale", "extra_obs_v2", "status_fnt_fix", "hist_gru_d", "jepa_head", "jepa_proj_dim", "jepa_val_refine", "jepa_stochastic", "jepa_codes"):
+    for k in ("arch", "d", "layers", "heads", "ff", "emb", "d_lat", "lat_layers", "lat_heads", "lat_ff", "aux_trunk_scale", "extra_obs_v2", "status_fnt_fix", "hist_gru_d", "post_mem_d", "bel_mem_only", "jepa_head", "jepa_proj_dim", "jepa_val_refine", "jepa_stochastic", "jepa_codes"):
         if k in ar:
             d[k] = ar[k]
     for flag, dest in (
@@ -4533,6 +4632,8 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--jepa-stochastic", action="store_true", default=False)
     ap.add_argument("--jepa-codes", type=int, default=8)
     ap.add_argument("--hist-gru-d", type=int, default=0)
+    ap.add_argument("--post-mem-d", type=int, default=0)
+    ap.add_argument("--bel-mem-only", action="store_true", default=False)
 
     # Data & environments
     ap.add_argument("--tables", default="selfplay/data/tables")
@@ -4587,6 +4688,8 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw")
     ap.add_argument("--weight-decay", type=float, default=0.0)
     ap.add_argument("--muon-lr-ratio", type=float, default=0.5)
+    ap.add_argument("--new-param-lr-mult", type=float, default=1.0)
+    ap.add_argument("--trunk-freeze-iters", type=int, default=0)
     ap.add_argument("--minibatch", type=int, default=12288)
     ap.add_argument("--microbatch", type=int, default=4096)
     ap.add_argument("--max-grad-norm", type=float, default=0.267)
@@ -4762,6 +4865,8 @@ def main() -> None:
             belief_head=not args.no_belief_head,
             aux_trunk_scale=args.aux_trunk_scale,
             hist_gru_d=int(args.hist_gru_d),
+            post_mem_d=int(args.post_mem_d),
+            bel_mem_only=bool(args.bel_mem_only),
         )
     if args.mode == "distill":
         run_distill(args, cfg, out_dir, device, amp)

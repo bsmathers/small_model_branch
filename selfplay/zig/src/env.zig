@@ -1444,18 +1444,18 @@ pub export fn pkrl_rescore_1v1(
     env.rescore_cursor = idx;
     if (n_pick == 0) return 0;
 
-    var results: [64]f32 = @splat(0.5);
+    var results: [64]?f32 = @splat(null);
     const RescoreJob = struct {
         env: *Env,
         picked: []const usize,
-        results: []f32,
+        results: []?f32,
         budget: u32,
         seed_base: u64,
         fn runJob(j: *@This()) void {
             var solver = eg1v1.Solver{};
             for (j.picked, 0..) |gi, k| {
                 const g = &j.env.games[gi];
-                j.results[k] = solver.solve(&g.battle, g.result, j.budget, j.seed_base +% @as(u64, gi) *% 0x9E3779B97F4A7C15);
+                j.results[k] = solver.solveExact(&g.battle, g.result, j.budget, j.seed_base +% @as(u64, gi) *% 0x9E3779B97F4A7C15);
             }
         }
     };
@@ -1475,15 +1475,17 @@ pub export fn pkrl_rescore_1v1(
     };
     env.worker_pool.dispatch(n_thr, Dispatch.call, @ptrCast(&rjobs));
 
+    var written: usize = 0;
     for (0..n_pick) |k| {
+        const v = results[k] orelse continue;
         const gi = picked[k];
-        const v = results[k];
-        out_rows[2 * k] = @intCast(2 * gi);
-        out_vals[2 * k] = v;
-        out_rows[2 * k + 1] = @intCast(2 * gi + 1);
-        out_vals[2 * k + 1] = 1.0 - v;
+        out_rows[written] = @intCast(2 * gi);
+        out_vals[written] = v;
+        out_rows[written + 1] = @intCast(2 * gi + 1);
+        out_vals[written + 1] = 1.0 - v;
+        written += 2;
     }
-    return @intCast(2 * n_pick);
+    return @intCast(written);
 }
 
 /// Zero-leak exact 1v1 solver on determinized tree nodes `env.tree[node_ids[i]]`.
