@@ -621,6 +621,7 @@ const EndgameSnap = struct {
     hist: [2][V12_HIST][V12_HIST_DIM]f32 = std.mem.zeroes([2][V12_HIST][V12_HIST_DIM]f32),
     hist_len: u8 = 0,
     parent_node: [2]?rnative.Node = .{ null, null },
+    anchor_node: [2]?rnative.Node = .{ null, null },
     last: [2][2]rnative.Act = .{ .{ .{}, .{} }, .{ .{}, .{} } },
     sent: [2]rnative.Option = .{ .{}, .{} },
 };
@@ -647,6 +648,11 @@ fn captureSnap(game: *const Game) EndgameSnap {
             var pn = pl.nodes[pl.parent];
             pn.game.prev_node = null;
             snap.parent_node[p] = pn;
+            if (pl.anchor != NONE and pl.anchor != pl.parent) {
+                var an = pl.nodes[pl.anchor];
+                an.game.prev_node = null;
+                snap.anchor_node[p] = an;
+            }
         }
     }
     return snap;
@@ -656,10 +662,19 @@ fn restoreSnapPlayers(game: *Game, snap: *const EndgameSnap) void {
     game.players = .{ .{}, .{} };
     for (0..2) |p| {
         if (snap.parent_node[p]) |pn| {
-            game.players[p].nodes[0] = pn;
-            game.players[p].nodes[0].game.prev_node = null;
-            game.players[p].current = 0;
-            game.players[p].anchor = 0;
+            if (snap.anchor_node[p]) |an| {
+                game.players[p].nodes[0] = an;
+                game.players[p].nodes[0].game.prev_node = null;
+                game.players[p].nodes[1] = pn;
+                game.players[p].nodes[1].game.prev_node = &game.players[p].nodes[0];
+                game.players[p].current = 1;
+                game.players[p].anchor = 0;
+            } else {
+                game.players[p].nodes[0] = pn;
+                game.players[p].nodes[0].game.prev_node = null;
+                game.players[p].current = 0;
+                game.players[p].anchor = 0;
+            }
         }
     }
 }
@@ -744,7 +759,7 @@ fn updatePublicStatusDrops(
         if (qb.order[0] == 0 or qa.order[0] == 0 or acts[q] == .Rage or acts[q] == .Transform or qb.active.volatiles.Rage) continue;
         const q_same = qb.order[0] == qa.order[0];
         const ba = qa.active.boosts;
-        const bb = if (q_same) qb.active.boosts else pkmn.gen1.Boosts{};
+        const bb = if (q_same and !haze) qb.active.boosts else pkmn.gen1.Boosts{};
         foe_boosted[q] = (ba.atk > bb.atk) or (ba.def > bb.def) or (ba.spe > bb.spe) or (ba.spc > bb.spc) or (ba.evasion > bb.evasion);
     }
     for (0..2) |s| {
@@ -765,29 +780,9 @@ fn updatePublicStatusDrops(
         const has_brn = pkmn.gen1.Status.is(ma.status, .BRN);
         const has_par = pkmn.gen1.Status.is(ma.status, .PAR);
         const same = sb.order[0] == sa.order[0] and sb.order[0] != 0;
-        var had_brn = false;
-        var had_par = false;
-        var bd: u8 = 0;
-        var pd: u8 = 0;
-        if (haze) {
-            // In Gen 1 (mechanics.zig:2049), Haze resets active stats to stored stats WITHOUT calling statusModify!
-            bd = 0;
-            pd = 0;
-        } else if (!same) {
-            bd = if (has_brn) 1 else 0;
-            pd = if (has_par) 1 else 0;
-        } else {
-            const mb = &sb.pokemon[sb.order[0] - 1];
-            had_brn = pkmn.gen1.Status.is(mb.status, .BRN);
-            had_par = pkmn.gen1.Status.is(mb.status, .PAR);
-            bd = if (!has_brn) 0 else if (!had_brn or brn[s] == 0) 1 else brn[s];
-            pd = if (!has_par) 0 else if (!had_par or par[s] == 0) 1 else par[s];
-        }
-        const ba = sa.active.boosts;
-        const bb = if (same and !haze) sb.active.boosts else pkmn.gen1.Boosts{};
-        // Own Atk/Spe boost recomputes that stat from unmodified base (wiping burn/para drop on that stat).
-        // If `s` was NOT burned/paralyzed at turn start and boosted BEFORE receiving BRN/PAR later in the turn
-        // (e.g. faster Agility + slower Thunder Wave), the newly applied status drop persists (`bd=1`/`pd=1`).
+        const mb = if (same) &sb.pokemon[sb.order[0] - 1] else null;
+        const had_brn = if (mb) |m| pkmn.gen1.Status.is(m.status, .BRN) else false;
+        const had_par = if (mb) |m| pkmn.gen1.Status.is(m.status, .PAR) else false;
         const s_faster_pub = blk: {
             const qb = &before.sides[q];
             if (!same or qb.order[0] == 0) break :blk false;
@@ -802,6 +797,25 @@ fn updatePublicStatusDrops(
             while (k_q < prev_par[q]) : (k_q += 1) spe_q = @max(1, spe_q / 4);
             break :blk spe_s > spe_q;
         };
+        var bd: u8 = 0;
+        var pd: u8 = 0;
+        if (haze) {
+            // In Gen 1 (mechanics.zig:2049), Haze resets active stats to stored stats WITHOUT calling statusModify!
+            // If `s` used faster Haze and slower `q` then inflicted BRN/PAR later in the turn, statusModify ran after Haze.
+            bd = if (has_brn and !had_brn and acts[s] == .Haze and s_faster_pub) 1 else 0;
+            pd = if (has_par and !had_par and acts[s] == .Haze and s_faster_pub) 1 else 0;
+        } else if (!same) {
+            bd = if (has_brn) 1 else 0;
+            pd = if (has_par) 1 else 0;
+        } else {
+            bd = if (!has_brn) 0 else if (!had_brn or brn[s] == 0) 1 else brn[s];
+            pd = if (!has_par) 0 else if (!had_par or par[s] == 0) 1 else par[s];
+        }
+        const ba = sa.active.boosts;
+        const bb = if (same and !haze) sb.active.boosts else pkmn.gen1.Boosts{};
+        // Own Atk/Spe boost recomputes that stat from unmodified base (wiping burn/para drop on that stat).
+        // If `s` was NOT burned/paralyzed at turn start and boosted BEFORE receiving BRN/PAR later in the turn
+        // (e.g. faster Agility + slower Thunder Wave), the newly applied status drop persists (`bd=1`/`pd=1`).
         if (ba.atk > bb.atk and (had_brn or !has_brn or !s_faster_pub)) bd = 0;
         if (ba.spe > bb.spe and (had_par or !has_par or !s_faster_pub)) pd = 0;
         // Unboosts on `s`: lowering Atk/Spe recomputes that stat then applies statusModify once;
@@ -903,16 +917,27 @@ fn publicLastDamageFor(env: *const Env, before: *const Battle, after: *const Bat
         const own_hp_b: u16 = if (own_a.order[0] != 0) own_b.pokemon[own_a.order[0] - 1].hp else 100;
         return @min(100, own_hp_b);
     }
+    const own_dmg_src = atk_foe or own_b.active.volatiles.Confusion;
+    const foe_dmg_src = atk_own or foe_b.active.volatiles.Confusion;
     if (own_drop > 0 and foe_pct == 0) {
-        if (atk_foe or own_b.active.volatiles.Confusion) return own_drop;
+        if (own_dmg_src) return own_drop;
         // Creating a Substitute or taking passive Burn/Poison/Leech Seed damage does NOT zero Gen 1 last_damage.
         return previous;
     }
     if (foe_pct > 0 and own_drop == 0) {
-        const top = env.std_hp[@intFromEnum(foe_species)];
-        return @intCast(@max(1, foe_pct * top / 100));
+        if (foe_dmg_src) {
+            const top = env.std_hp[@intFromEnum(foe_species)];
+            return @intCast(@max(1, foe_pct * top / 100));
+        }
+        return previous;
     }
     if (own_drop > 0 and foe_pct > 0) {
+        if (!own_dmg_src and !foe_dmg_src) return previous;
+        if (own_dmg_src and !foe_dmg_src) return own_drop;
+        if (foe_dmg_src and !own_dmg_src) {
+            const top = env.std_hp[@intFromEnum(foe_species)];
+            return @intCast(@max(1, foe_pct * top / 100));
+        }
         const p_own = movePriority(act_own);
         const p_foe = movePriority(act_foe);
         var own_second = false;
@@ -2193,20 +2218,23 @@ fn determinize(env: *const Env, game: *Game, p: usize, r: std.Random, fallbacks:
                 }
             }
         }
+        // Detect any publicly known Mimic-copied slot BEFORE applySet overwrites unrevealed slots of mon.moves
+        // (checking after applySet would leak a true unrevealed move if the sampled set happened to contain .Mimic).
+        var mimic_slot: ?usize = null;
+        var mimic_mv: pkmn.gen1.MoveSlot = undefined;
+        if (s == active and !side.active.volatiles.Transform and knownMove(.Mimic, known)) {
+            for (side.active.moves, 0..) |amv, j| {
+                if (amv.id != .None and amv.id != mon.moves[j].id and mon.moves[j].id == .Mimic) {
+                    mimic_slot = j;
+                    mimic_mv = amv;
+                    break;
+                }
+            }
+        }
         if (pick) |set| applySet(mon, set, known, rs, fallbacks) else fallbacks.* += 1;
         if (s == active) {
             const a = &side.active;
             if (!a.volatiles.Transform) {
-                // Preserve any Mimic-copied move slot (which differs from stored mon.moves when !Transform).
-                var mimic_slot: ?usize = null;
-                var mimic_mv: pkmn.gen1.MoveSlot = undefined;
-                for (a.moves, 0..) |amv, j| {
-                    if (amv.id != .None and amv.id != mon.moves[j].id and mon.moves[j].id == .Mimic) {
-                        mimic_slot = j;
-                        mimic_mv = amv;
-                        break;
-                    }
-                }
                 a.moves = mon.moves;
                 if (mimic_slot) |ms| a.moves[ms] = mimic_mv;
                 a.stats.hp = mon.stats.hp;
@@ -2434,6 +2462,18 @@ fn determinizeSideBelief(
             all_mvs[n_all] = em;
             n_all += 1;
         };
+        // Detect any publicly known Mimic-copied slot BEFORE applySet overwrites unrevealed slots of mon.moves.
+        var mimic_slot: ?usize = null;
+        var mimic_mv: pkmn.gen1.MoveSlot = undefined;
+        if (s == active and !side.active.volatiles.Transform and knownMove(.Mimic, known)) {
+            for (side.active.moves, 0..) |amv, j| {
+                if (amv.id != .None and amv.id != mon.moves[j].id and mon.moves[j].id == .Mimic) {
+                    mimic_slot = j;
+                    mimic_mv = amv;
+                    break;
+                }
+            }
+        }
         if (n_all > 0) {
             const set = pkmn.gen1.helpers.Pokemon{ .species = mon.species, .moves = all_mvs[0..n_all], .level = mon.level };
             applySet(mon, set, known, rs, fallbacks);
@@ -2444,16 +2484,6 @@ fn determinizeSideBelief(
         if (s == active) {
             const a = &side.active;
             if (!a.volatiles.Transform) {
-                // Preserve any Mimic-copied move slot (which differs from stored mon.moves when !Transform).
-                var mimic_slot: ?usize = null;
-                var mimic_mv: pkmn.gen1.MoveSlot = undefined;
-                for (a.moves, 0..) |amv, j| {
-                    if (amv.id != .None and amv.id != mon.moves[j].id and mon.moves[j].id == .Mimic) {
-                        mimic_slot = j;
-                        mimic_mv = amv;
-                        break;
-                    }
-                }
                 a.moves = mon.moves;
                 if (mimic_slot) |ms| a.moves[ms] = mimic_mv;
                 a.stats.hp = mon.stats.hp;

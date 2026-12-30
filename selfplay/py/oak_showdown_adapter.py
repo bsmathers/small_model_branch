@@ -844,8 +844,12 @@ class ShowdownGen1State:
         viewer_replaced = is_replacement and (self.viewer in self._pending_replacement_side)
         foe_replaced = is_replacement and (self.foe in self._pending_replacement_side)
         for prefix, s in (("own", self.viewer), ("opp", self.foe)):
-            # Preserve opponent's faint-turn move/cant across viewer-only forceSwitch (rnative.zig:703)
+            # Preserve opponent's faint-turn move/cant across viewer-only forceSwitch (rnative.zig:704,1385-1402),
+            # while zeroing hp_change/status/fainted against the forceSwitch parent snapshot.
             if prefix == "opp" and viewer_replaced and not foe_replaced:
+                self.last_rec["opp_hp_change"] = 0.0
+                self.last_rec["opp_status"] = 0
+                self.last_rec["opp_fainted"] = False
                 continue
             # Preserve viewer's KO-dealing move/hp/status across opponent-only forceSwitch (rnative.zig:704-716)
             if prefix == "own" and foe_replaced and not viewer_replaced:
@@ -854,8 +858,8 @@ class ShowdownGen1State:
             mv = self._turn_acted[s]
             rch = self._turn_recharged[s]
             cnt = self._turn_cant[s]
-            if prefix == "opp" and foe_replaced and not mv:
-                # Match rnative.zig:707,716 (`g.opp_faint_switch`): if opp acted before fainting, preserve opp_kind/opp_move!
+            if prefix == "opp" and foe_replaced and not viewer_replaced and not mv:
+                # Match rnative.zig:707,716,1353 (`g.opp_faint_switch` is only set on opp-only faint, NOT Double-KO!)
                 if self.last_rec["opp_kind"] == "move":
                     self.last_rec["opp_hp_change"] = 0.0
                     self.last_rec["opp_status"] = 0
@@ -863,8 +867,8 @@ class ShowdownGen1State:
                     continue
                 kind, move_v, sp_v, cant_v = "none", "", "", "fainted"
             elif prefix == "own" and viewer_replaced and sw and not mv:
-                # Match rnative.zig:696: viewer forceSwitch replacement keeps cant="fainted" alongside kind="switch"
-                kind, move_v, sp_v, cant_v = "switch", "", sw, "fainted"
+                # Match rnative.zig:696: viewer forceSwitch replacement carries forward prior own_cant (not hardcoded "fainted")
+                kind, move_v, sp_v, cant_v = "switch", "", sw, self.last_rec["own_cant"]
             elif sw and not mv:
                 kind, move_v, sp_v, cant_v = "switch", "", sw, None
             elif rch:

@@ -771,6 +771,42 @@ def test_6_audit_regressions():
         assert st_boom.last_rec["opp_kind"] == "move" and st_boom.last_rec["opp_move"] == "explosion"
         assert st_boom.last_rec["opp_fainted"] is False and st_boom.last_rec["opp_hp_change"] == 0.0
 
+        # 6c. Viewer-only forceSwitch replacement must zero opp_hp_change/opp_status/opp_fainted on Turn N+1
+        #     and carry forward prior own_cant (None when viewer moved before fainting, "fainted" when KO'd before moving).
+        log_vfs = [
+            "|switch|p1a: Exeggutor|Exeggutor|393/393",
+            "|switch|p2a: Chansey|Chansey|100/100",
+            "|turn|1",
+            "|move|p1a: Exeggutor|Stun Spore|p2a: Chansey",
+            "|-status|p2a: Chansey|par",
+            "|move|p2a: Chansey|Ice Beam|p1a: Exeggutor",
+            "|-damage|p1a: Exeggutor|0 fnt",
+            "|faint|p1a: Exeggutor",
+            "|switch|p1a: Tauros|Tauros|353/353",
+            "|turn|2",
+        ]
+        st_vfs, _ = ad._replay_log_to_state("vfs_b", log_vfs, "p1", req, force_switch=False)
+        assert st_vfs.last_rec["opp_kind"] == "move" and st_vfs.last_rec["opp_move"] == "icebeam"
+        assert st_vfs.last_rec["opp_hp_change"] == 0.0 and st_vfs.last_rec["opp_status"] == 0 and st_vfs.last_rec["opp_fainted"] is False
+        assert st_vfs.last_rec["own_kind"] == "switch" and st_vfs.last_rec["own_cant"] is None
+
+        # 6d. Double-KO replacement must encode opp_kind="switch" (matching rnative.zig:1353,706)
+        log_dko = [
+            "|switch|p1a: Exeggutor|Exeggutor|393/393",
+            "|switch|p2a: Chansey|Chansey|100/100",
+            "|turn|1",
+            "|move|p1a: Exeggutor|Explosion|p2a: Chansey",
+            "|-damage|p2a: Chansey|0 fnt",
+            "|faint|p2a: Chansey",
+            "|faint|p1a: Exeggutor",
+            "|switch|p1a: Tauros|Tauros|353/353",
+            "|switch|p2a: Snorlax|Snorlax|100/100",
+            "|turn|2",
+        ]
+        st_dko, _ = ad._replay_log_to_state("dko_b", log_dko, "p1", req, force_switch=False)
+        assert st_dko.last_rec["opp_kind"] == "switch" and st_dko.last_rec["opp_species"] == "snorlax" and st_dko.last_rec["opp_cant"] is None
+        assert st_dko.last_rec["own_kind"] == "switch" and st_dko.last_rec["own_species"] == "tauros" and st_dko.last_rec["own_cant"] is None
+
         # 7. Cache-hit guard on Turn 1: Turn 1 forceSwitch cache must NOT be reused by a Turn 1 non-forceSwitch call!
         log_t1_fs = [
             "|switch|p1a: Alakazam|Alakazam|313/313",

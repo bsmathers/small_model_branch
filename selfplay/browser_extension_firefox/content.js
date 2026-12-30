@@ -708,7 +708,6 @@
           snap.rqid != null &&
           lastAutoByBattle[snap.battle_id] !== snap.rqid
         ) {
-          lastAutoByBattle[snap.battle_id] = snap.rqid;
           setTimeout(() => {
             if (
               settings.autoPlay &&
@@ -718,8 +717,10 @@
               !lastSnap.waiting &&
               lastSnap.battle_id === snap.battle_id &&
               lastSnap.rqid === snap.rqid &&
-              lastPred === pred
+              lastPred === pred &&
+              lastAutoByBattle[snap.battle_id] !== snap.rqid
             ) {
+              lastAutoByBattle[snap.battle_id] = snap.rqid;
               sendExecuteChoice(pred);
             }
           }, 150);
