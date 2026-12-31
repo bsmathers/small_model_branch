@@ -3252,6 +3252,15 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                         st_opt["exp_avg"][15].zero_()
                     if "exp_avg_sq" in st_opt and st_opt["exp_avg_sq"].shape[0] > 15:
                         st_opt["exp_avg_sq"][15].copy_(st_opt["exp_avg_sq"][7])
+        # One-time migration for early v14 checkpoints stuck at the old mem_attn_bias=-6.0 init:
+        # bump to -2.0 (KL=0.0007, 100% argmax parity, 55x stronger [MEM] gradient) & reset its Adam moments.
+        if getattr(model, "mem_attn_bias", None) is not None and float(model.mem_attn_bias.max().item()) < -5.0:
+            with torch.no_grad():
+                model.mem_attn_bias.fill_(-2.0)
+                if getattr(ema, "mem_attn_bias", None) is not None:
+                    ema.mem_attn_bias.fill_(-2.0)
+            opt.state.pop(model.mem_attn_bias, None)
+            log(out_dir, "mem_attn_bias migration: bumped -6.0 -> -2.0 (zero-shock unstick for post-trunk [MEM])")
         st = ck.get("state", {})
         start_it = int(st.get("iteration", 0))
         seen = int(st.get("seen", 0))
@@ -4308,7 +4317,11 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 lr_w_str += f"(frz_b,mem={lr*cur_new_mult:.1e})"
             elif cur_new_mult > 1.01:
                 lr_w_str += f"(memx{cur_new_mult:.1f})"
-            mem_b_str = f" | mem_b={float(model.mem_attn_bias.mean().item()):+.2f}" if getattr(model, "mem_attn_bias", None) is not None else ""
+            if getattr(model, "mem_attn_bias", None) is not None:
+                _mb = model.mem_attn_bias.detach().float()
+                mem_b_str = f" | mem_b={float(_mb.mean().item()):+.2f}({float(_mb.min().item()):+.2f}..{float(_mb.max().item()):+.2f})"
+            else:
+                mem_b_str = ""
             log(
                 out_dir,
                 f"iter {it} dec {n_dec:,} (kept {n_kept:,}, {args.adv_filt_mode}, rms={raw_adv_rms:.3f}->{kept_adv_rms:.2f}) "

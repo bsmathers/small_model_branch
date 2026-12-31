@@ -278,7 +278,7 @@ class OakRby5Model(nn.Module):
         else:
             self.hist_in_proj = self.hist_gru = self.hist_norm = self.hist_out_proj = None
 
-        # Optional v14 dedicated 19th post-trunk [MEM] token (zero-shock warm-start via mem_attn_bias=-6.0)
+        # Optional v14 dedicated 19th post-trunk [MEM] token (zero-shock warm-start via mem_attn_bias=-2.0)
         if self.post_mem_d > 0:
             pm = self.post_mem_d
             self.mem_in_norm = RMSNorm(pm, eps=cfg.rms_eps)
@@ -286,7 +286,7 @@ class OakRby5Model(nn.Module):
             nn.init.normal_(self.mem_in_proj.weight, std=0.02)
             nn.init.zeros_(self.mem_in_proj.bias)
             self.role_mem = nn.Parameter(torch.randn(d) * cfg.role_std)
-            self.mem_attn_bias = nn.Parameter(torch.full((cfg.heads,), -6.0))
+            self.mem_attn_bias = nn.Parameter(torch.full((cfg.heads,), -2.0))
             self.mem_write_proj = nn.Linear(d, pm)
             self.mem_gru = nn.GRUCell(pm, pm)
         else:

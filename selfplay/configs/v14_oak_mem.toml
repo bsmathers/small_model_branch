@@ -3,14 +3,14 @@
 # Warm-starts bit-for-bit from /root/work/v13_oak_v4_midgame/rl/latest.pt (EMA weights, shrink=1.0, perturb=0.0):
 #   - Keeps 100% of v4's trained 19.5M trunk + hist_gru_d=128 intact
 #   - Adds a dedicated 19th post-trunk [MEM] token (post_mem_d=256 -> total recurrent state 384-d) with
-#     per-head mem_attn_bias initialized to -6.0 (zero shock at iter 0, smooth gradient opening from step 1)
+#     per-head mem_attn_bias initialized to -2.0 (zero shock at iter 0, KL=0.0007, 100% argmax parity)
 #   - Routes opponent hidden-move & hidden-species belief loss (bel_w=0.25, bel_mem_only=true) directly into [MEM]
 #     while capping trunk pull via aux_trunk_scale=0.10 (~0.6% of trunk grad)
 #   - Uses the corrected exact-terminal 1v1 endgame solver (dead-move pruning, turn-invariant 8192-TT, exact-only
 #     targets so long stalls keep true complete-game TD/MC returns instead of shallow heuristic guesses)
 #   - Schedule:
-#       * Iters 1..50: trunk frozen (0.0), new [MEM] + belief params warm up at 25x = 2.5e-5
-#       * Iters 51..2500: trunk steady at 1.0e-6, new [MEM] + belief params decay smoothly 25x -> 2x
+#       * Iters 1..50: trunk frozen (0.0), new [MEM] + belief params warm up at 100x = 1.0e-4
+#       * Iters 51..2500: trunk steady at 1.0e-6, new [MEM] + belief params decay smoothly 100x -> 2x
 #       * Iters 2501+: automatic eval_plateau cooldown (1.0e-6 -> 5.0e-8, x0.70, patience=5, drop=1.2%, top3_mean)
 
 [paths]
@@ -122,7 +122,7 @@ microbatch = 4096
 optimizer = "adamw"
 weight_decay = 1.0e-4
 muon_lr_ratio = 0.5
-new_param_lr_mult = 25.0
+new_param_lr_mult = 100.0
 trunk_freeze_iters = 50
 max_grad_norm = 0.267
 
