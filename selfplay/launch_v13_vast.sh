@@ -252,11 +252,12 @@ fi
 # Snapshot exact config used for this launch
 cp -f "$CFG_ABS" "$OUT/config_used.toml"
 
-# Prune older ema_*.pt checkpoints in the previous v13_v4 run to reclaim disk space
+# Prune older ema_*.pt checkpoints in previous runs to reclaim disk space
 # (keeps the newest 5 ema_*.pt + any checkpoint referenced by init or eval opponents, e.g. ema_6900.pt).
-V4_RL_DIR="/root/work/v13_oak_v4_midgame/rl"
-if [ "$OUT" != "/root/work/v13_oak_v4_midgame" ] && [ -d "$V4_RL_DIR" ]; then
-  PRUNE_MSG=$("$PYTHON" - "$V4_RL_DIR" "$INIT_CFG" "${EVAL_OPPS_CFG[@]+"${EVAL_OPPS_CFG[@]}"}" <<'PY'
+for PREV_OUT in "/root/work/v13_oak_v4_midgame" "/root/work/v14_oak_mem"; do
+  PREV_RL_DIR="$PREV_OUT/rl"
+  if [ "$OUT" != "$PREV_OUT" ] && [ -d "$PREV_RL_DIR" ]; then
+    PRUNE_MSG=$("$PYTHON" - "$PREV_RL_DIR" "$INIT_CFG" "${EVAL_OPPS_CFG[@]+"${EVAL_OPPS_CFG[@]}"}" <<'PY'
 import os, re, sys
 from pathlib import Path
 
@@ -295,9 +296,10 @@ for _, p in emas:
 if removed > 0:
     print(f"pruned {removed} older ema_*.pt in {rl_dir} (freed {freed / (1024**3):.2f} GiB; kept {len(emas) - removed})")
 PY
-  )
-  [ -n "$PRUNE_MSG" ] && say "$PRUNE_MSG"
-fi
+    )
+    [ -n "$PRUNE_MSG" ] && say "$PRUNE_MSG"
+  fi
+done
 
 # --------------------------------------------------------------------------- #
 # 4. Hardware Probe & Automatic <18 GiB VRAM Safeguard
