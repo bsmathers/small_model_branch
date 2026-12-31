@@ -133,12 +133,14 @@ class PolicyValuePlayer:
 class Ablated:
     """A player with its memory and/or its battle log removed, or its own temperature (make_player's PLAYER@options)."""
 
-    def __init__(self, player, nomem: bool = False, nolog: bool = False, temperature: float | None = None, nodmg: bool = False):
-        self.player, self.nomem, self.nolog, self.temperature, self.nodmg = player, nomem, nolog, temperature, nodmg
+    def __init__(self, player, nomem: bool = False, nolog: bool = False, temperature: float | None = None, nodmg: bool = False, nopostmem: bool = False):
+        self.player, self.nomem, self.nolog, self.temperature, self.nodmg, self.nopostmem = player, nomem, nolog, temperature, nodmg, nopostmem
         self.d = player.d
         self.has_hist = getattr(player, "has_hist", False)
         self.stateless = getattr(player, "stateless", False)
         self.needs_events = getattr(player, "needs_events", not self.stateless)
+        m_cfg = getattr(getattr(player, "model", None), "cfg", None)
+        self._pre_hist_d = int(getattr(m_cfg, "hist_gru_d", 0)) if m_cfg is not None else 0
 
     def __call__(self, o: dict, rows: torch.Tensor, h: torch.Tensor, amp: bool):
         if self.nolog:
@@ -151,6 +153,9 @@ class Ablated:
             o["floats"][:, 175:175 + 288] = 0
         if self.nomem:
             h = torch.zeros_like(h)
+        elif self.nopostmem and h.shape[-1] > self._pre_hist_d:
+            h = h.clone()
+            h[:, self._pre_hist_d:] = 0
         return self.player(o, rows, h, amp)
 
 
@@ -162,14 +167,16 @@ def make_player(spec: str, device):
     elif kind == "pv":
         player = PolicyValuePlayer(path, device)
     else:
-        raise ValueError(f"player {spec!r}: expected sp:PATH or pv:PATH (optionally @nomem,nolog,t=X)")
+        raise ValueError(f"player {spec!r}: expected sp:PATH or pv:PATH (optionally @nomem,nopostmem,nolog,t=X)")
     if not opts:
         return player
-    nomem = nolog = nodmg = False
+    nomem = nolog = nodmg = nopostmem = False
     temperature = None
     for o in opts.split(","):
         if o == "nomem":
             nomem = True
+        elif o == "nopostmem":
+            nopostmem = True
         elif o == "nolog":
             nolog = True
         elif o == "nodmg":
@@ -177,8 +184,8 @@ def make_player(spec: str, device):
         elif o.startswith("t="):
             temperature = float(o[2:])
         else:
-            raise ValueError(f"player {spec!r}: unknown option {o!r} (nomem, nolog, nodmg, t=X)")
-    return Ablated(player, nomem=nomem, nolog=nolog, temperature=temperature, nodmg=nodmg)
+            raise ValueError(f"player {spec!r}: unknown option {o!r} (nomem, nopostmem, nolog, nodmg, t=X)")
+    return Ablated(player, nomem=nomem, nolog=nolog, temperature=temperature, nodmg=nodmg, nopostmem=nopostmem)
 
 
 @torch.no_grad()
