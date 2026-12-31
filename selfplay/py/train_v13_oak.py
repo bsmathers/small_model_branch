@@ -3053,6 +3053,8 @@ def compute_isotonic_wld_calibration(
     q_ev = np.clip(cal_bin[be], 1e-6, 1.0 - 1e-6)
 
     raw_bce = float((-(y_ev * np.log(p_ev) + (1.0 - y_ev) * np.log(1.0 - p_ev))).mean())
+    brier = float(((p_ev - y_ev) ** 2).mean())
+    iso_brier = float(((q_ev - y_ev) ** 2).mean())
     iso_bce = float((-(y_ev * np.log(q_ev) + (1.0 - y_ev) * np.log(1.0 - q_ev))).mean())
     iso_H = float((-(q_ev * np.log(q_ev) + (1.0 - q_ev) * np.log(1.0 - q_ev))).mean())
     cal_kl = float((q_ev * np.log(q_ev / p_ev) + (1.0 - q_ev) * np.log((1.0 - q_ev) / (1.0 - p_ev))).mean())
@@ -3061,6 +3063,8 @@ def compute_isotonic_wld_calibration(
     return {
         "n": int(len(p_ev)),
         "raw_bce": raw_bce,
+        "brier": brier,
+        "iso_brier": iso_brier,
         "iso_H": iso_H,
         "iso_bce": iso_bce,
         "cal_kl": cal_kl,
@@ -4345,7 +4349,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     log(
                         out_dir,
                         f"val_iso_cal iter {it} (N={cal['n']:,} held-out, D=0.5): "
-                        f"raw_bce {cal['raw_bce']:.4f} | iso_H {cal['iso_H']:.4f} (iso_bce {cal['iso_bce']:.4f}) | "
+                        f"BCE {cal['raw_bce']:.4f} | Brier {cal['brier']:.4f} (iso {cal['iso_brier']:.4f}) | "
+                        f"iso_H {cal['iso_H']:.4f} (iso_bce {cal['iso_bce']:.4f}) | "
                         f"cal_KL {cal['cal_kl']:.5f} ({cal_pct:.2f}% of raw, gap {cal['bce_gap']:+.5f}) | "
                         f"ece_iso {cal['ece_iso']:.4f} | skill {cal['skill']:.4f}",
                     )
