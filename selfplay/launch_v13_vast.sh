@@ -252,6 +252,53 @@ fi
 # Snapshot exact config used for this launch
 cp -f "$CFG_ABS" "$OUT/config_used.toml"
 
+# Prune older ema_*.pt checkpoints in the previous v13_v4 run to reclaim disk space
+# (keeps the newest 5 ema_*.pt + any checkpoint referenced by init or eval opponents, e.g. ema_6900.pt).
+V4_RL_DIR="/root/work/v13_oak_v4_midgame/rl"
+if [ "$OUT" != "/root/work/v13_oak_v4_midgame" ] && [ -d "$V4_RL_DIR" ]; then
+  PRUNE_MSG=$("$PYTHON" - "$V4_RL_DIR" "$INIT_CFG" "${EVAL_OPPS_CFG[@]+"${EVAL_OPPS_CFG[@]}"}" <<'PY'
+import os, re, sys
+from pathlib import Path
+
+rl_dir = Path(sys.argv[1])
+init_p = sys.argv[2]
+opp_specs = sys.argv[3:]
+
+protected = set()
+if init_p:
+    protected.add(os.path.realpath(init_p))
+for spec in opp_specs:
+    rest = spec.split("=", 1)[-1]
+    p = rest.split(":", 1)[-1].split("@", 1)[0]
+    if p:
+        protected.add(os.path.realpath(p))
+
+emas = []
+for p in rl_dir.iterdir():
+    m = re.match(r"^ema_(\d+)\.pt$", p.name)
+    if m and p.is_file():
+        emas.append((int(m.group(1)), p))
+emas.sort(key=lambda t: t[0])
+
+keep = {os.path.realpath(str(p)) for _, p in emas[-5:]} | protected
+removed, freed = 0, 0
+for _, p in emas:
+    if os.path.realpath(str(p)) in keep:
+        continue
+    try:
+        sz = p.stat().st_size
+        p.unlink()
+        removed += 1
+        freed += sz
+    except OSError:
+        pass
+if removed > 0:
+    print(f"pruned {removed} older ema_*.pt in {rl_dir} (freed {freed / (1024**3):.2f} GiB; kept {len(emas) - removed})")
+PY
+  )
+  [ -n "$PRUNE_MSG" ] && say "$PRUNE_MSG"
+fi
+
 # --------------------------------------------------------------------------- #
 # 4. Hardware Probe & Automatic <18 GiB VRAM Safeguard
 # --------------------------------------------------------------------------- #
