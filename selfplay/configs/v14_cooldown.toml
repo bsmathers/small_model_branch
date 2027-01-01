@@ -7,7 +7,7 @@
 #   - Balanced policy/value trunk gradients: policy_coef=1.0, vf_coef=4.0 (targets v/p ~ 0.65-0.75,
 #     ~60% policy / ~40% value vs ~71/29 at vf_coef=2.5 without q_head), max_grad_norm=0.30
 #   - Corrected exact-terminal 1v1 endgame solver (eg_rescore=12000, ovo_per_step=32)
-#   - Eval-driven LR ladder: 2.5e-6 -> 5.0e-8 (x0.70, patience=5, drop=1.2% on top3_mean, no cap)
+#   - Eval-driven LR ladder: 2.5e-6 -> 5.0e-8 (x0.70, patience=5, drop=1.2% on all_mean [v4+v13p+v11+base], no cap)
 #     with 10-iter gentle fresh-AdamW warmup (2.5e-7 -> 2.5e-6) so trunk has enough KL (~0.002)
 #     early to unlearn old-sim v4 habits, then glides smoothly into 8e-7 -> 5e-8 fine annealing
 #   - Trained strictly on OU teams (80%, Exp3) + above-median Exp3 mutated OU teams (20%); random_frac=0.0
@@ -122,7 +122,7 @@ weight_decay = 1.0e-4
 muon_lr_ratio = 0.5
 max_grad_norm = 0.30
 
-# Eval-driven step-down LR ladder: 2.5e-6 -> 5.0e-8 (x0.70, patience=5, drop=1.2% on top3_mean, no cap)
+# Eval-driven step-down LR ladder: 2.5e-6 -> 5.0e-8 (x0.70, patience=5, drop=1.2% on all_mean [v4+v13p+v11+base], no cap)
 lr_schedule = "eval_plateau"
 lr_init = 2.5e-6
 lr_ceil = 2.5e-6
@@ -132,7 +132,7 @@ eval_lr_factor = 0.70
 eval_lr_patience = 5
 eval_lr_min_delta = 0.0
 eval_lr_drop_thresh = 0.012
-eval_lr_metric = "top3_mean"
+eval_lr_metric = "all_mean"
 
 desired_kl = 0.0045
 kl_lr_factor = 1.15

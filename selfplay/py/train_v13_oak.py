@@ -3365,22 +3365,24 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         saved_cd_iters = int(st.get("cooldown_iters_active", 0))
         saved_cd_done = bool(st.get("cooldown_completed", False))
         saved_eval_metric = str(st.get("eval_lr_metric", "all_mean"))
-        new_eval_stage = (
+        metric_changed = args.lr_schedule == "eval_plateau" and saved_eval_metric != str(args.eval_lr_metric)
+        stage_finished = (
             args.lr_schedule == "eval_plateau"
             and (
                 saved_cd_done
-                or saved_eval_metric != str(args.eval_lr_metric)
                 or (saved_cd_from > 0 and saved_cd_iters > 0 and start_it >= saved_cd_from + saved_cd_iters - 1)
             )
         )
+        new_eval_stage = stage_finished or metric_changed
         if new_eval_stage:
-            # Transitioning cleanly into a new eval_plateau stage (e.g. Stage 3 -> Stage 4):
-            # re-anchor best_bench on the new metric, start at lr_init, and open a fresh cooldown window.
+            # Re-anchor best_bench on a new metric or stage; only reset adaptive_lr -> lr_init
+            # when starting a genuinely new stage (not when switching metric mid-run).
             best_bench = -1.0
             eval_no_improve = 0
-            saved_cd_from = 0
-            if float(args.lr_init) > 0.0:
-                adaptive_lr = max(float(args.lr_floor), min(float(args.lr_ceil), float(args.lr_init)))
+            if stage_finished:
+                saved_cd_from = 0
+                if float(args.lr_init) > 0.0:
+                    adaptive_lr = max(float(args.lr_floor), min(float(args.lr_ceil), float(args.lr_init)))
         if not opt_loaded:
             opt_warmup_total = 50
             opt_warmup_done = 0
@@ -4518,13 +4520,17 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                         big_drop = (best_bench - bench_cur) >= float(args.eval_lr_drop_thresh)
                         if eval_no_improve >= int(args.eval_lr_patience) or big_drop:
                             old_lr = adaptive_lr
+                            old_best = best_bench
                             adaptive_lr = max(float(args.lr_floor), adaptive_lr * float(args.eval_lr_factor))
                             eval_no_improve = 0
+                            # Re-anchor best_bench on LR step so an old high-watermark spike cannot
+                            # trigger repeated premature drop-steps at lower LRs.
+                            best_bench = bench_cur
                             reason = "drop" if big_drop else "plateau"
                             log(
                                 out_dir,
                                 f"eval_plateau LR step ({reason}) iter {it}: {args.eval_lr_metric}={100.0*bench_cur:.2f}% "
-                                f"(best={100.0*best_bench:.2f}%) | lr {old_lr:.2e} -> {adaptive_lr:.2e}",
+                                f"(prev_best={100.0*old_best:.2f}%, new_anchor={100.0*best_bench:.2f}%) | lr {old_lr:.2e} -> {adaptive_lr:.2e}",
                             )
                         else:
                             log(
