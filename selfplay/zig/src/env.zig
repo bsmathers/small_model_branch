@@ -70,6 +70,11 @@ pub const V12_HIST_DIM = 11;
 ///   [65]     hist_depth / 3.0
 pub const V12_W = 6 + 24 + 2 + V12_HIST * V12_HIST_DIM + 1;
 pub const FLOATS = BOARD_FLOATS + DAMAGE_W + EXTRA_W + V12_W;
+/// Exact engine-hooked zero-mean chance martingale residuals per step (P1 POV):
+///   [0..8]   P1: hit, crit, damage, paralyzed, confused, sec_low (<=26/256), sec_high (>26/256), sleep_wake, multi_hit
+///   [9..17]  P2: same 9 channels
+///   [18]     speed_tie (+0.5 if P1 won tie, -0.5 if P2 won tie)
+pub const LUCK_M_DIM: usize = 19;
 
 const N_SPECIES_ENUM = blk: {
     var top: usize = 0;
@@ -973,6 +978,8 @@ pub const Env = struct {
     /// Per-game ended team metadata written by finish() before startGame() replaces game.team_ids
     ended_teams: [][2]i32 = &.{},
     ended_probs: [][2]f32 = &.{},
+    /// Per-game exact zero-mean chance martingales from the most recent live battle.update() (P1 POV)
+    step_luck: [][LUCK_M_DIM]f32 = &.{},
     games: []Game,
     threads: usize,
     max_turns: u32,
@@ -1109,8 +1116,10 @@ fn createMulti(n_games: u32, threads: u32, seed: u64, tables_dir: []const u8, di
     const wpool = try WorkerPool.create(allocator, @min(used_threads, 64));
     const ended_teams = try allocator.alloc([2]i32, n_games);
     const ended_probs = try allocator.alloc([2]f32, n_games);
+    const step_luck = try allocator.alloc([LUCK_M_DIM]f32, n_games);
     @memset(ended_teams, .{ -1, -1 });
     @memset(ended_probs, .{ 0.0, 0.0 });
+    @memset(step_luck, @splat(0));
     env.* = .{
         .allocator = allocator,
         .tables = try rnative.Tables.load(allocator, io, tables_dir),
@@ -1122,6 +1131,7 @@ fn createMulti(n_games: u32, threads: u32, seed: u64, tables_dir: []const u8, di
         .total_teams = off,
         .ended_teams = ended_teams,
         .ended_probs = ended_probs,
+        .step_luck = step_luck,
         .games = try allocator.alloc(Game, n_games),
         .threads = used_threads,
         .max_turns = max_turns,
@@ -1281,6 +1291,7 @@ pub export fn pkrl_snap_restore(env: *Env, n: u32, game_ids: [*]const u32, snap_
         game.hist_len = snap.hist_len;
         game.team_ids = .{ -1, -1 };
         game.team_probs = .{ 0.0, 0.0 };
+        env.step_luck[gid] = @splat(0);
         restoreSnapPlayers(game, snap);
         for (0..2) |p| {
             const r = 2 * gid + p;
@@ -1311,6 +1322,7 @@ pub export fn pkrl_destroy(env: *Env) void {
     if (env.team_probs.len > 0) env.allocator.free(env.team_probs);
     if (env.ended_teams.len > 0) env.allocator.free(env.ended_teams);
     if (env.ended_probs.len > 0) env.allocator.free(env.ended_probs);
+    if (env.step_luck.len > 0) env.allocator.free(env.step_luck);
     env.allocator.free(env.starts);
     env.allocator.free(env.games);
     env.allocator.destroy(env);
@@ -1383,6 +1395,19 @@ pub export fn pkrl_read_ended_teams(env: *Env, out_teams: [*]i32, out_probs: [*]
         out_teams[2 * g + 1] = env.ended_teams[g][1];
         out_probs[2 * g] = env.ended_probs[g][0];
         out_probs[2 * g + 1] = env.ended_probs[g][1];
+    }
+}
+
+/// Dimension of per-game exact chance martingale vector (LUCK_M_DIM = 19).
+pub export fn pkrl_luck_dim() u32 {
+    return LUCK_M_DIM;
+}
+
+/// Copy per-game exact chance martingales [n_games, LUCK_M_DIM] (P1 POV) from the most recent step.
+pub export fn pkrl_read_step_luck(env: *Env, out: [*]f32) void {
+    for (0..env.games.len) |g| {
+        const dst = out[g * LUCK_M_DIM .. (g + 1) * LUCK_M_DIM];
+        @memcpy(dst, &env.step_luck[g]);
     }
 }
 
@@ -1656,6 +1681,7 @@ fn stepGame(job: *Job, g: usize) !void {
     const bufs = job.bufs;
     bufs.ended[g] = 0;
     bufs.outcome[g] = 0;
+    env.step_luck[g] = @splat(0);
     for (0..2) |p| {
         // (a row's flags mean something only on a decision: cleared here, so a row without one carries none from the last step)
         bufs.valid[2 * g + p] = 0;
@@ -1694,16 +1720,18 @@ fn stepGame(job: *Job, g: usize) !void {
     const before = game.battle;
     // Live games must only suppress protocol events when `env.skip_events` is set (never on `tree_compact_f16`).
     const result = if (env.skip_events) blk: {
-        var options = pkmn.battle.options(pkmn.protocol.NULL, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
+        var options = pkmn.battle.options(pkmn.protocol.NULL, DurationTicks{ .el = &game.elapsed, .battle = &game.battle, .luck = &env.step_luck[g] }, pkmn.gen1.calc.NULL);
         break :blk game.battle.update(c[0], c[1], &options) catch {
+            env.step_luck[g] = @splat(0);
             job.stats.engine_errors += 1;
             try finish(job, game, g, 0, false);
             return;
         };
     } else blk: {
         var writer: pkmn.protocol.Writer = .{ .buffer = &game.log };
-        var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, DurationTicks{ .el = &game.elapsed, .battle = &game.battle }, pkmn.gen1.calc.NULL);
+        var options = pkmn.battle.options(pkmn.protocol.FixedLog{ .writer = &writer }, DurationTicks{ .el = &game.elapsed, .battle = &game.battle, .luck = &env.step_luck[g] }, pkmn.gen1.calc.NULL);
         const r = game.battle.update(c[0], c[1], &options) catch {
+            env.step_luck[g] = @splat(0);
             job.stats.engine_errors += 1;
             try finish(job, game, g, 0, false);
             return;
@@ -2603,6 +2631,7 @@ fn bindingLeft(r: std.Random, k: u8, min_left: u8) u8 {
 const DurationTicks = struct {
     el: *Elapsed,
     battle: *const Battle,
+    luck: ?*[LUCK_M_DIM]f32 = null,
     pub const Error = error{};
     /// (the engine's Optional(Observation(field)) tags: its enum literals coerce to this)
     const Obs = enum { None, started, continuing, ended, overwritten, unused1, unused2, unused3, unused4 };
@@ -2648,6 +2677,14 @@ const DurationTicks = struct {
             }
             return;
         }
+        if (self.luck) |lk| {
+            const k = self.count(.sleep, player).*;
+            if (k < 7 and (obs == .ended or obs == .continuing)) {
+                const p_wake: f32 = 1.0 / @as(f32, @floatFromInt(7 - k));
+                const x: f32 = if (obs == .ended) 1.0 else 0.0;
+                lk[side(player) * 9 + 7] += x - p_wake;
+            }
+        }
         self.tickOn(.sleep, player, obs);
     }
     pub fn confusion(self: DurationTicks, player: anytype, obs: Obs) Error!void {
@@ -2667,15 +2704,53 @@ const DurationTicks = struct {
     pub fn glitch(_: DurationTicks) void {}
     pub fn clearPending(_: DurationTicks) void {}
     pub fn switched(_: DurationTicks, _: anytype, _: u8) void {}
-    pub fn speedTie(_: DurationTicks, _: bool) Error!void {}
-    pub fn hit(_: DurationTicks, _: anytype, _: bool, _: anytype) Error!void {}
-    pub fn criticalHit(_: DurationTicks, _: anytype, _: bool, _: u8) Error!void {}
-    pub fn damage(_: DurationTicks, _: anytype, _: u8) Error!void {}
-    pub fn confused(_: DurationTicks, _: anytype, _: bool) Error!void {}
-    pub fn paralyzed(_: DurationTicks, _: anytype, _: bool) Error!void {}
-    pub fn secondaryChance(_: DurationTicks, _: anytype, _: bool, _: u8) Error!void {}
+    pub fn speedTie(self: DurationTicks, p1: bool) Error!void {
+        if (self.luck) |lk| {
+            lk[18] += if (p1) 0.5 else -0.5;
+        }
+    }
+    pub fn hit(self: DurationTicks, player: anytype, ok: bool, acc: anytype) Error!void {
+        if (self.luck) |lk| {
+            const p: f32 = @as(f32, @floatFromInt(acc)) / 256.0;
+            lk[side(player) * 9 + 0] += (if (ok) @as(f32, 1.0) else @as(f32, 0.0)) - p;
+        }
+    }
+    pub fn criticalHit(self: DurationTicks, player: anytype, crit: bool, rate: u8) Error!void {
+        if (self.luck) |lk| {
+            const p: f32 = @as(f32, @floatFromInt(rate)) / 256.0;
+            lk[side(player) * 9 + 1] += (if (crit) @as(f32, 1.0) else @as(f32, 0.0)) - p;
+        }
+    }
+    pub fn damage(self: DurationTicks, player: anytype, roll: u8) Error!void {
+        if (self.luck) |lk| {
+            lk[side(player) * 9 + 2] += (@as(f32, @floatFromInt(roll)) - 236.0) / 19.0;
+        }
+    }
+    pub fn confused(self: DurationTicks, player: anytype, cfz: bool) Error!void {
+        if (self.luck) |lk| {
+            lk[side(player) * 9 + 4] += (if (cfz) @as(f32, 1.0) else @as(f32, 0.0)) - 0.5;
+        }
+    }
+    pub fn paralyzed(self: DurationTicks, player: anytype, par: bool) Error!void {
+        if (self.luck) |lk| {
+            // Exact Showdown Gen 1 probability: rng.chance(u8, 63, 256) (mechanics.zig)
+            lk[side(player) * 9 + 3] += (if (par) @as(f32, 1.0) else @as(f32, 0.0)) - (63.0 / 256.0);
+        }
+    }
+    pub fn secondaryChance(self: DurationTicks, player: anytype, proc: bool, rate: u8) Error!void {
+        if (self.luck) |lk| {
+            const p: f32 = @as(f32, @floatFromInt(rate)) / 256.0;
+            const ch: usize = if (rate <= 26) 5 else 6;
+            lk[side(player) * 9 + ch] += (if (proc) @as(f32, 1.0) else @as(f32, 0.0)) - p;
+        }
+    }
     pub fn moveSlot(_: DurationTicks, _: anytype, _: u4, _: anytype, _: u4) Error!void {}
-    pub fn multiHit(_: DurationTicks, _: anytype, _: u3) Error!void {}
+    pub fn multiHit(self: DurationTicks, player: anytype, n: u3) Error!void {
+        if (self.luck) |lk| {
+            // Exact distribution {2,2,2,3,3,3,4,5}, exact mean 3.0
+            lk[side(player) * 9 + 8] += @as(f32, @floatFromInt(n)) - 3.0;
+        }
+    }
     pub fn duration(_: DurationTicks, _: anytype, _: u4) void {}
     pub fn psywave(_: DurationTicks, _: anytype, _: u8, _: u8) Error!void {}
     pub fn metronome(_: DurationTicks, _: anytype, _: anytype) Error!void {}

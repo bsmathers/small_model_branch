@@ -48,6 +48,7 @@ import evaluate as evalmod  # noqa: E402
 from cpus import available_cpus  # noqa: E402
 from distill_v65 import _load_distill_teacher, parse_team_mix  # noqa: E402
 from loxias_model import belief_loss_from_logits, belief_targets  # noqa: E402
+from luck_martingale import LUCK_M_DIM, MartingaleLuckCorrector, extract_luck_ctx, pov_step_luck  # noqa: E402
 from model import trim_events  # noqa: E402
 from muon import MuonAdamW, set_optimizer_lr, split_muon_param_groups  # noqa: E402
 from oak_rby5_model import (  # noqa: E402
@@ -658,6 +659,7 @@ def flat_rl_step_v13(
     pol_w_mean: torch.Tensor | None = None,
     val_w_mean: torch.Tensor | None = None,
     val_rank_w: float = 0.0,
+    val_brier: bool = False,
     h_in: torch.Tensor | None = None,
     seq_len: int = 1,
     jepa_w: float = 0.0,
@@ -740,7 +742,18 @@ def flat_rl_step_v13(
 
     kl_data = ((p * (safe_logp - old_safe_logp.float())).sum(-1) * wn).mean()
     kl_mag = ((p * (safe_logp - magnet_safe_logp(legal, magnet_kind))).sum(-1) * wn).mean()
-    value_loss = (-(tgt_v.float() * F.log_softmax(val_logits.float(), dim=-1)).sum(-1) * wn_v).mean()
+    if val_brier:
+        # Unclipped Brier/MSE on expected score (exact zero bias even when luck-adjusted targets leave [0, 1])
+        # + light draw BCE to keep the 3-class [W, L, D] simplex calibrated.
+        v_pr_b = torch.softmax(val_logits.float(), dim=-1)
+        p_sc_b = v_pr_b[:, 0] + 0.5 * v_pr_b[:, 2]
+        y_sc_b = tgt_v.float()[:, 0] + 0.5 * tgt_v.float()[:, 2]
+        y_dr_b = tgt_v.float()[:, 2].clamp(0.0, 1.0)
+        brier_l = (4.0 * ((p_sc_b - y_sc_b) ** 2) * wn_v).mean()
+        draw_l = (F.binary_cross_entropy(v_pr_b[:, 2].clamp(1e-6, 1.0 - 1e-6), y_dr_b, reduction="none") * wn_v).mean()
+        value_loss = brier_l + 0.15 * draw_l
+    else:
+        value_loss = (-(tgt_v.float() * F.log_softmax(val_logits.float(), dim=-1)).sum(-1) * wn_v).mean()
 
     val_rank_loss = torch.zeros((), device=ids.device)
     if val_rank_w > 0.0:
@@ -982,6 +995,7 @@ def measure_trunk_grad_split(
     row_w: torch.Tensor | None = None,
     val_row_w: torch.Tensor | None = None,
     val_rank_w: float = 0.0,
+    val_brier: bool = False,
     h_in: torch.Tensor | None = None,
     seq_len: int = 1,
     jepa_w: float = 0.0,
@@ -1074,7 +1088,17 @@ def measure_trunk_grad_split(
         )
         if rnad_eta > 0.0 and ref_safe_logp is not None:
             pol_l = pol_l + rnad_eta * ((p * (safe_logp - ref_safe_logp.float())).sum(-1) * wn).mean()
-        val_l = vf_coef * (-(tgt_v.float() * F.log_softmax(val_logits.float(), dim=-1)).sum(-1) * wn_v).mean()
+        if val_brier:
+            v_pr_b = torch.softmax(val_logits.float(), dim=-1)
+            p_sc_b = v_pr_b[:, 0] + 0.5 * v_pr_b[:, 2]
+            y_sc_b = tgt_v.float()[:, 0] + 0.5 * tgt_v.float()[:, 2]
+            y_dr_b = tgt_v.float()[:, 2].clamp(0.0, 1.0)
+            val_l = vf_coef * (
+                (4.0 * ((p_sc_b - y_sc_b) ** 2) * wn_v).mean()
+                + 0.15 * (F.binary_cross_entropy(v_pr_b[:, 2].clamp(1e-6, 1.0 - 1e-6), y_dr_b, reduction="none") * wn_v).mean()
+            )
+        else:
+            val_l = vf_coef * (-(tgt_v.float() * F.log_softmax(val_logits.float(), dim=-1)).sum(-1) * wn_v).mean()
         if val_rank_w > 0.0:
             v_pr = torch.softmax(val_logits.float(), dim=-1)
             p_win = v_pr[:, 0] + 0.5 * v_pr[:, 2]
@@ -1837,6 +1861,7 @@ class CompleteGameBuffer:
         hist_d: int = 0,
         track_opp_step: bool = False,
         collect_priv: bool = False,
+        collect_luck: bool = False,
     ):
         if at_cap not in ("draw", "drop", "bootstrap"):
             raise ValueError(f"at_cap must be draw|drop|bootstrap, got {at_cap!r}")
@@ -1846,17 +1871,21 @@ class CompleteGameBuffer:
         self.hist_d = int(hist_d)
         self.track_opp_step = bool(track_opp_step)
         self.collect_priv = bool(collect_priv)
+        self.collect_luck = bool(collect_luck)
         self._step_counter = 0
         self.COLS = (
             self.BASE_COLS
             + (("h_prev",) if self.hist_d > 0 else ())
             + (("step_id",) if self.track_opp_step else ())
             + (("priv_ids", "priv_floats") if self.collect_priv else ())
+            + (("luck_m",) if self.collect_luck else ())
         )
         self.game_seq = torch.arange(self.n_games, dtype=torch.int64)
         self.base_seq = 0
         self.next_seq = self.n_games
         self.chunks: list[dict[str, torch.Tensor]] = []
+        self._last_chunk_idx = torch.full((2 * self.n_games,), -1, dtype=torch.int64) if self.collect_luck else None
+        self._last_row_pos = torch.full((2 * self.n_games,), -1, dtype=torch.int64) if self.collect_luck else None
         self.done_seq: list[int] = []
         self.done_outcome: list[int] = []
         self.done_capped: list[bool] = []
@@ -1915,8 +1944,30 @@ class CompleteGameBuffer:
         if self.collect_priv and priv_ids is not None and priv_floats is not None:
             chunk["priv_ids"] = priv_ids
             chunk["priv_floats"] = priv_floats
+        if self.collect_luck:
+            chunk["luck_m"] = torch.zeros((n_k, LUCK_M_DIM), dtype=torch.float32)
         self.chunks.append(chunk)
+        if self.collect_luck:
+            ci = len(self.chunks) - 1
+            rows_global = 2 * g0 + idx
+            self._last_chunk_idx[rows_global] = ci
+            self._last_row_pos[rows_global] = torch.arange(n_k, dtype=torch.int64)
         return chunk
+
+    def add_step_luck(self, g0: int, g1: int, step_luck_g: torch.Tensor) -> None:
+        """Accumulate exact per-step chance martingales into each player's most recent open decision."""
+        if not self.collect_luck or not self.chunks:
+            return
+        pov = pov_step_luck(step_luck_g)
+        r0, r1 = 2 * g0, 2 * g1
+        c_idx = self._last_chunk_idx[r0:r1]
+        r_pos = self._last_row_pos[r0:r1]
+        nz = (c_idx >= 0) & (pov.abs().sum(dim=-1) > 0.0)
+        if not bool(nz.any()):
+            return
+        for ci in c_idx[nz].unique().tolist():
+            m = nz & (c_idx == ci)
+            self.chunks[ci]["luck_m"][r_pos[m]] += pov[m]
 
     def end_games(
         self,
@@ -1946,6 +1997,9 @@ class CompleteGameBuffer:
                 self.done_capped.append(capped)
             self.game_seq[g] = self.next_seq
             self.next_seq += 1
+            if self.collect_luck:
+                self._last_chunk_idx[2 * g] = -1
+                self._last_chunk_idx[2 * g + 1] = -1
         return len(e_idx)
 
     def take(self) -> dict[str, torch.Tensor]:
@@ -1985,8 +2039,29 @@ class CompleteGameBuffer:
             open_chunk = {k: cat[k][open_idx] for k in self.COLS}
             self.chunks.append(open_chunk)
             self.base_seq = min(int(self.game_seq.min().item()), int((open_chunk["traj_key"] >> 1).min().item()))
+            if self.collect_luck:
+                self._last_chunk_idx.fill_(-1)
+                self._last_row_pos.fill_(-1)
+                o_span = max(1, self.next_seq - self.base_seq)
+                seq_to_g = torch.full((o_span,), -1, dtype=torch.int64)
+                seq_to_g[self.game_seq - self.base_seq] = torch.arange(self.n_games, dtype=torch.int64)
+                otk = open_chunk["traj_key"]
+                og = seq_to_g[(otk >> 1) - self.base_seq]
+                op = otk & 1
+                orow = (og << 1) | op
+                valid_o = og >= 0
+                if bool(valid_o.any()):
+                    pos_o = torch.arange(otk.shape[0], dtype=torch.int64)
+                    max_pos = torch.full((2 * self.n_games,), -1, dtype=torch.int64)
+                    max_pos.scatter_reduce_(0, orow[valid_o], pos_o[valid_o], reduce="amax", include_self=True)
+                    has_o = max_pos >= 0
+                    self._last_chunk_idx[has_o] = 0
+                    self._last_row_pos[has_o] = max_pos[has_o]
         else:
             self.base_seq = int(self.game_seq.min().item())
+            if self.collect_luck:
+                self._last_chunk_idx.fill_(-1)
+                self._last_row_pos.fill_(-1)
 
         done_out_t = torch.tensor(self.done_outcome, dtype=torch.int8)
         done_cap_t = torch.tensor(self.done_capped, dtype=torch.bool)
@@ -2067,6 +2142,7 @@ class CompleteGameCollector:
         midgame_min_alive: int = 2,
         midgame_max_alive: int = 10,
         collect_priv: bool = False,
+        collect_luck: bool = False,
         seed: int = 0,
     ):
         self.envs = list(envs)
@@ -2074,6 +2150,7 @@ class CompleteGameCollector:
         self.cfg = cfg
         self.hist_d = int(cfg.hist_gru_d) + int(getattr(cfg, "post_mem_d", 0))
         self.collect_priv = bool(collect_priv)
+        self.collect_luck = bool(collect_luck)
         self.act_full_fn = act_full_fn or (_act_v13_full_rec if self.hist_d > 0 else _act_v13_full)
         self.act_pol_fn = act_pol_fn or (_act_v13_pol_rec if self.hist_d > 0 else _act_v13_pol)
         self.team_exp3 = team_exp3
@@ -2097,6 +2174,7 @@ class CompleteGameCollector:
             self.G, at_cap=at_cap, max_turns=max_turns, hist_d=self.hist_d,
             track_opp_step=bool(getattr(cfg, "jepa_stochastic", False)),
             collect_priv=self.collect_priv,
+            collect_luck=self.collect_luck,
         )
         self._pending = [False] * len(self.envs)
         self._prev_turn = [o["turn"].clone() for o in self.obs]
@@ -2203,10 +2281,12 @@ class CompleteGameCollector:
 
         def _finish_pending(i: int) -> None:
             nonlocal total_ended, total_restored, pool_wins, pool_games
-            (_, _), (g0, _) = self.rows[i], self.gm[i]
+            (_, _), (g0, g1) = self.rows[i], self.gm[i]
             pg = lane_pool_g[i]
             res = self.workers[i].wait()
             self._pending[i] = False
+            if self.collect_luck:
+                self.buf.add_step_luck(g0, g1, self.envs[i].read_step_luck())
             if res is not None and self._pending_eg[i] is not None:
                 eg_rows, eg_vals = res
                 if eg_rows.numel() > 0:
@@ -3524,6 +3604,24 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
     )
 
     collect_priv_cg = bool(cfg.belief_head and args.bel_w > 0.0 and use_rec)
+    luck_corr = None
+    if args.luck_martingale and args.complete_games:
+        luck_corr = MartingaleLuckCorrector(
+            device,
+            warmup_iters=int(args.luck_warmup),
+            fit_lambda=float(args.luck_fit_lambda),
+        )
+        if resumed:
+            ck_lc = torch.load(latest_path, map_location="cpu", weights_only=False).get("luck_corrector")
+            luck_corr.load_state_dict(ck_lc)
+    use_val_brier = bool(args.luck_val_brier or (luck_corr is not None))
+    if luck_corr is not None:
+        log(
+            out_dir,
+            f"luck_martingale enabled: val_brier={use_val_brier} adv={bool(args.luck_adv)} "
+            f"warmup={args.luck_warmup} val_lam={args.luck_td_lambda:g} fit_lam={args.luck_fit_lambda:g} "
+            f"(resumed updates={luck_corr.updates})",
+        )
     if args.complete_games:
         col = CompleteGameCollector(
             envs, device, cfg,
@@ -3541,6 +3639,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             midgame_min_alive=args.midgame_min_alive,
             midgame_max_alive=args.midgame_max_alive,
             collect_priv=collect_priv_cg,
+            collect_luck=bool(luck_corr is not None),
             seed=args.seed + start_it,
         )
     else:
@@ -3638,6 +3737,37 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     cg_probs, cg_start, cg_len, cg_rew, cg_trunc,
                     td_lambda=args.td_lambda, gae_lambda=args.gae_lambda,
                 )
+                luck_str = ""
+                if luck_corr is not None and "luck_m" in cg_data:
+                    ctx_l = extract_luck_ctx(
+                        cg_probs,
+                        cg_data["floats"].to(device),
+                        cg_data["action"].to(device),
+                        cg_data["legal"].to(device),
+                    )
+                    luck_m_d = cg_data["luck_m"].to(device)
+                    lres = luck_corr.apply_out_of_sample(
+                        ctx_l, luck_m_d, cg_probs, cg_data["action"].to(device),
+                        cg_start, cg_len, cg_rew, cg_trunc,
+                        val_lambda=float(args.luck_td_lambda),
+                        gae_lambda=float(args.gae_lambda),
+                        apply_to_adv=bool(args.luck_adv),
+                    )
+                    if lres["active"]:
+                        f_tgt_v = lres["tgt_v"]
+                        if args.luck_adv:
+                            f_adv = lres["adv"]
+                    luck_corr.fit(ctx_l, luck_m_d, lres["fit_target"])
+                    st_l = (
+                        "ON"
+                        if lres["active"]
+                        else (f"w{luck_corr.updates}/{args.luck_warmup}" if luck_corr.updates < args.luck_warmup else "gate")
+                    )
+                    luck_str = (
+                        f" | luck_m({st_l},dv={lres['dvar_ratio']:.3f},"
+                        f"zv={lres['zvar_ratio']:.3f},z={lres['max_act_z']:.1f}s)"
+                    )
+                    del ctx_l, luck_m_d
                 cg_qexp = cg_data["q_exp"].to(device)
                 cg_qpick = cg_data["q_pick"].to(device)
                 f_q_tgt, f_q_adv = complete_game_sarsa_targets(
@@ -3653,6 +3783,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 f_ids = f_fl = f_leg = f_act = f_slp = None
                 f_ppu = f_ppm = f_ppok = f_pids = f_pfl = None
             else:
+                luck_str = ""
                 eg_solved_all = 0
                 f_eg_ok = None
                 # Targets (raw unnormalized GAE + Expected SARSA + Dual PP)
@@ -3959,6 +4090,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                             row_w=bptt_chunks["row_w"][sl_cg].reshape(-1),
                             val_row_w=bptt_chunks["val_w"][sl_cg].reshape(-1) if val_unfilt else None,
                             val_rank_w=args.val_rank_w,
+                            val_brier=use_val_brier,
                             h_in=bptt_chunks["h_init"][sl_cg], seq_len=bptt_k,
                         )
                     n_eff_g = n_dec if val_unfilt else n_kept
@@ -3980,6 +4112,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                         row_w=perm_w[:min(2048, n_eff_g)],
                         val_row_w=perm_vw[:min(2048, n_eff_g)] if perm_vw is not None else None,
                         val_rank_w=args.val_rank_w,
+                        val_brier=use_val_brier,
                         jepa_w=args.jepa_w, jepa_val_equiv_w=args.jepa_val_equiv_w,
                         jepa_var_w=args.jepa_var_w, jepa_trunk_scale=args.jepa_trunk_scale,
                         jepa_delta=args.jepa_delta,
@@ -4065,6 +4198,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                             pol_w_mean=g_pw_mean,
                             val_w_mean=g_vw_mean if val_unfilt else None,
                             val_rank_w=args.val_rank_w,
+                            val_brier=use_val_brier,
                             h_in=c_h[sl_c], seq_len=bptt_k,
                         )
                         scale_t = float(m_nc) / float(g_nc)
@@ -4115,6 +4249,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                             pol_w_mean=g_pw_mean,
                             val_w_mean=g_vw_mean,
                             val_rank_w=args.val_rank_w,
+                            val_brier=use_val_brier,
                             jepa_w=args.jepa_w, jepa_val_equiv_w=args.jepa_val_equiv_w,
                             jepa_var_w=args.jepa_var_w, jepa_trunk_scale=args.jepa_trunk_scale,
                             jepa_pol_w=args.jepa_pol_w, jepa_delta=args.jepa_delta,
@@ -4335,7 +4470,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 f"H {avg.get('H', 0):.3f} Hn {avg.get('Hn', 0):.3f} p99 {100*avg.get('p99', 0):.1f}% "
                 f"clip {avg.get('clip', 0):.3f} KL {kl_step:.4f}/{kl_iter:.4f}{klt_str}{rnad_str} mag {magnet:.4f} gn {grad_norm_sum/max(opt_steps,1):.2f} | "
                 f"lr {lr:.2e}{lr_w_str} steps {opt_steps} | act {t1-t0:.1f}s tr {t2-t1:.1f}s(p={t_prep_done-t1:.1f},r={t_ref_done-t_prep_done:.1f},b={t2-t_ref_done:.1f}) mem {mem_gb:.1f}GiB"
-                f"{gpu_str}{g_str}{eg_str}{plr_str}{pool_str}{exp3_str}{mem_b_str}",
+                f"{gpu_str}{g_str}{eg_str}{plr_str}{pool_str}{exp3_str}{luck_str}{mem_b_str}",
             )
 
             # Out-of-sample isotonically-calibrated WLD entropy & KL miscalibration audit (D treated as 0.5)
@@ -4429,6 +4564,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     payload["mut_exp3"] = {"log_w": mut_exp3.log_w.cpu(), "rounds": mut_exp3.rounds}
                 if ref_model is not None:
                     payload["ref_model"] = ref_model.state_dict()
+                if luck_corr is not None:
+                    payload["luck_corrector"] = luck_corr.state_dict()
                 atomic_save(payload, latest_path)
                 if save_ckpt:
                     atomic_save(payload, out_dir / f"latest_{it}.pt")
@@ -4470,6 +4607,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 payload["mut_exp3"] = {"log_w": mut_exp3.log_w.cpu(), "rounds": mut_exp3.rounds}
             if ref_model is not None:
                 payload["ref_model"] = ref_model.state_dict()
+            if luck_corr is not None:
+                payload["luck_corrector"] = luck_corr.state_dict()
             atomic_save(payload, latest_path)
         col.close()
 
@@ -4515,6 +4654,7 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "clip", "dual_clip", "rnad_eta", "rnad_every", "policy_coef", "vf_coef", "val_rank_w", "kl_coef", "q_coef", "q_td_mix", "pp_w", "bel_w",
         "jepa_w", "jepa_steps", "jepa_val_equiv_w", "jepa_var_w", "jepa_trunk_scale", "jepa_pol_w", "jepa_delta",
         "gamma", "td_lambda", "gae_lambda", "timeout_loss", "adv_winsor", "adv_target_rms",
+        "luck_martingale", "luck_val_brier", "luck_adv", "luck_warmup", "luck_td_lambda", "luck_fit_lambda",
         "adv_filt_mode", "val_unfiltered", "q_spread_keep", "q_spread_floor", "q_spread_warmup",
         "ht_top_frac", "ht_low_frac", "adv_filt_rate", "adv_filt_thresh",
         "pool_frac", "pool_size", "pool_every", "pool_switch_every", "pool_stratified", "pool_pfsp",
@@ -4785,6 +4925,12 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--no-timeout-loss", action="store_false", dest="timeout_loss")
     ap.add_argument("--adv-winsor", type=float, default=3.0)
     ap.add_argument("--adv-target-rms", type=float, default=0.45)
+    ap.add_argument("--luck-martingale", action="store_true", default=False)
+    ap.add_argument("--luck-val-brier", action="store_true", default=False)
+    ap.add_argument("--luck-adv", action="store_true", default=False)
+    ap.add_argument("--luck-warmup", type=int, default=5)
+    ap.add_argument("--luck-td-lambda", type=float, default=1.0)
+    ap.add_argument("--luck-fit-lambda", type=float, default=0.0)
 
     ap.add_argument("--adv-filt-mode", choices=["q_spread", "ht", "abs", "none"], default="q_spread")
     ap.add_argument("--val-unfiltered", action="store_true", default=False)

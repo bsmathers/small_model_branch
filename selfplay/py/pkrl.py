@@ -114,6 +114,11 @@ def _load(path: Path) -> ctypes.CDLL:
         lib.pkrl_set_team_weights.restype = ctypes.c_int32
         lib.pkrl_read_ended_teams.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         lib.pkrl_read_ended_teams.restype = None
+    if hasattr(lib, "pkrl_read_step_luck"):
+        lib.pkrl_luck_dim.argtypes = []
+        lib.pkrl_luck_dim.restype = ctypes.c_uint32
+        lib.pkrl_read_step_luck.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.pkrl_read_step_luck.restype = None
     return lib
 
 
@@ -158,6 +163,8 @@ class Env:
         self._rescore_vals = torch.zeros((128,), dtype=torch.float32)
         self._ended_teams = torch.full((self.n_games, 2), -1, dtype=torch.int32)
         self._ended_probs = torch.zeros((self.n_games, 2), dtype=torch.float32)
+        self.LUCK_DIM = int(self.lib.pkrl_luck_dim()) if hasattr(self.lib, "pkrl_luck_dim") else 19
+        self._step_luck = torch.zeros((self.n_games, self.LUCK_DIM), dtype=torch.float32)
         self._branch = None  # (scratch buffers for branch(), grown on demand)
         if scenario_frac > 0.0:
             self.set_scenario_frac(scenario_frac)
@@ -505,6 +512,14 @@ class Env:
                 ctypes.c_void_p(self._ended_probs.data_ptr()),
             )
         return self._ended_teams, self._ended_probs
+
+    def read_step_luck(self) -> torch.Tensor:
+        """Return exact zero-mean chance martingales [n_games, LUCK_DIM] float32 CPU (P1 POV) from last step."""
+        if hasattr(self.lib, "pkrl_read_step_luck"):
+            self.lib.pkrl_read_step_luck(self.handle, ctypes.c_void_p(self._step_luck.data_ptr()))
+        else:
+            self._step_luck.zero_()
+        return self._step_luck
 
     def stats(self) -> dict:
         s = _Stats()
