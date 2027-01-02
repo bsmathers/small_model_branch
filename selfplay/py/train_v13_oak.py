@@ -4870,7 +4870,7 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "ema", "iterations", "save_every", "log_grad_split_every", "val_cal_every",
         "cooldown_from", "cooldown_iters", "cooldown_save_every", "stop_after_cooldown", "swa_last",
     },
-    "eval": {"every", "games", "final_games", "opponents"},
+    "eval": {"every", "games", "final_games", "opponents", "rby5c_tour"},
 }
 
 

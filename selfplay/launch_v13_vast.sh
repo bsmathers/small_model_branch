@@ -116,6 +116,7 @@ kv = {
     "STOP_AFTER_COOLDOWN": "1" if bool(rl.get("stop_after_cooldown", True)) else "0",
     "SWA_LAST": str(int(rl.get("swa_last", 8))),
     "EVAL_FINAL_GAMES": str(int(ev.get("final_games", 4000))),
+    "RBY5C_TOUR": str(ev.get("rby5c_tour", "")),
 }
 for k, v in kv.items():
     print(f"{k}={shlex.quote(v)}")
@@ -389,6 +390,20 @@ fi
 # 7. Stage 1: Clean oak Expected-SARSA PPO (100% from TOML config)
 # --------------------------------------------------------------------------- #
 mkdir -p "$RL_DIR"
+
+# Optional one-time 2000-game pre-training tournament vs oak rby5c (T=0, T=1, T=1 top-3)
+if [ -n "$RBY5C_TOUR" ] && [ -n "$RL_INIT" ] && [ ! -f "$RL_DIR/latest.pt" ] && [ ! -f "$OUT/rby5c_tour.done" ]; then
+  if [ ! -d "$REPO_ROOT/../oak/cpp/include/encode" ] && [ ! -d "/root/oak/cpp/include/encode" ]; then
+    OAK_DST="$( [ -w /root ] && echo /root/oak || echo "$REPO_ROOT/../oak" )"
+    say "cloning pokemon-labs/oak (shallow) -> $OAK_DST for rby5c bridge..."
+    git clone --depth 1 https://github.com/pokemon-labs/oak.git "$OAK_DST"
+  fi
+  say "running 2000-game rby5c tournament (T=0, T=1, T=1 top-3) vs $RL_INIT..."
+  "$PYTHON" -u selfplay/py/tour_rby5c.py \
+    --cand "$RL_INIT" --rby5c "$RBY5C_TOUR" --games 2000 --auto-swap --config "$CFG_ABS"
+  touch "$OUT/rby5c_tour.done"
+  cp -f "$CFG_ABS" "$OUT/config_used.toml"
+fi
 
 RL_EXTRA_ARGS=()
 [ -n "$RL_INIT" ] && [ ! -f "$RL_DIR/latest.pt" ] && RL_EXTRA_ARGS+=(--init "$RL_INIT")

@@ -231,6 +231,7 @@ swa_last = 10
 every = 100
 games = 2000
 final_games = 4000
+rby5c_tour = "/root/work/rby5c_ckpt5400.pt"
 opponents = [
   "v14=sp:/root/work/v14_cooldown/rl/ema_1000.pt",
   "v4=sp:/root/work/v13_oak_v4_midgame/rl/ema_6900.pt",
