@@ -69,6 +69,7 @@ def _is_muon_param(name: str, p: torch.Tensor) -> bool:
         "belief_", "oppact.", "katago_", "move_head.", "switch_head.", "pair_bias.",
         "pol_q.", "pol_km.", "pol_ks.", "opp_pol_q.", "opp_pol_km.", "opp_pol_ks.",
         "policy_q.", "key_move.", "key_switch.",
+        "hist_gru.", "mem_gru.",
         "jq_u_", "jq_v_", "jq_opp_a.", "val_to_pol.",
         "pp_usage_head.", "pp_margin_head.", "turn_outcome_head.", "volatility_head.",
     )):

@@ -456,3 +456,366 @@ class MartingaleLuckCorrector:
                 last_loss = float(loss.item())
         self.updates += 1
         return last_loss
+
+
+# Strictly action-independent state indices from `extract_luck_ctx` (excludes action slots 15, 16, 19..27)
+_STATE_CTX_IDX = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 17, 18, 28)
+_STATE_CTX_DIM = len(_STATE_CTX_IDX)
+
+
+class _PrivCriticNet(nn.Module):
+    """Compact (~60K param) asymmetric privileged critic residual over public value.
+
+    Strictly pre-action (reads ONLY public own team + state context + true opponent hidden team
+    `priv_ids`/`priv_floats`, NEVER reads the chosen action). Zero-initialized residual output
+    guarantees `V_priv == V_pub` at iter 1.
+    """
+
+    def __init__(self, n_species: int = 152, n_moves: int = 168, n_status: int = 16, hidden: int = 64):
+        super().__init__()
+        self.n_species = n_species
+        self.n_moves = n_moves
+        self.n_status = n_status
+        self.sp_emb = nn.Embedding(n_species, 12)
+        self.mv_emb = nn.Embedding(n_moves, 8)
+        self.st_emb = nn.Embedding(n_status, 4)
+        # Per opp-mon: sp(12) + mv_mean(8) + st(4) + priv_floats(3: hp, seen, active) = 27
+        self.opp_mlp = nn.Sequential(nn.Linear(27, 32), nn.SiLU(), nn.Linear(32, 32))
+        # Per own-mon: sp(12) + hp(1) + alive(1) + active(1) = 15
+        self.own_mlp = nn.Sequential(nn.Linear(15, 24), nn.SiLU(), nn.Linear(24, 24))
+        # Head input: pub_probs(3) + state_ctx(18) + own_pool(24) + opp_all(32) + opp_unseen(32) + priv_hp_delta(2) = 111
+        in_d = 3 + _STATE_CTX_DIM + 24 + 32 + 32 + 2
+        self.head = nn.Sequential(
+            nn.LayerNorm(in_d),
+            nn.Linear(in_d, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, 1),
+        )
+        nn.init.zeros_(self.head[-1].weight)
+        nn.init.zeros_(self.head[-1].bias)
+        self.register_buffer("_state_idx", torch.tensor(_STATE_CTX_IDX, dtype=torch.long), persistent=False)
+
+    def forward(
+        self,
+        pub_probs: torch.Tensor,
+        ctx: torch.Tensor,
+        own_ids: torch.Tensor,
+        own_hp: torch.Tensor,
+        priv_ids: torch.Tensor,
+        priv_floats: torch.Tensor,
+    ) -> torch.Tensor:
+        N = pub_probs.shape[0]
+        pids = priv_ids.long().view(N, 6, 6)
+        pfl = priv_floats.float().view(N, 6, 3)
+
+        # Opponent true team encoding (all 6 + unseen-only pool + exact hidden HP/alive delta)
+        sp = self.sp_emb(pids[:, :, 0].clamp(0, self.n_species - 1))            # [N, 6, 12]
+        mv_raw = pids[:, :, 1:5]
+        mv_mask = (mv_raw > 0).float().unsqueeze(-1)                            # [N, 6, 4, 1]
+        mv_e = self.mv_emb(mv_raw.clamp(0, self.n_moves - 1)) * mv_mask         # [N, 6, 4, 8]
+        mv_mean = mv_e.sum(dim=2) / mv_mask.sum(dim=2).clamp_min(1.0)           # [N, 6, 8]
+        st = self.st_emb(pids[:, :, 5].clamp(0, self.n_status - 1))             # [N, 6, 4]
+
+        opp_h = self.opp_mlp(torch.cat([sp, mv_mean, st, pfl], dim=-1))         # [N, 6, 32]
+        pres = (pids[:, :, 0] > 0).float().unsqueeze(-1)                        # [N, 6, 1]
+        seen = (pfl[:, :, 1] > 0.5).float().unsqueeze(-1)                       # [N, 6, 1]
+        unseen = pres * (1.0 - seen)
+        opp_all_pool = (opp_h * pres).sum(dim=1) / 6.0                          # [N, 32]
+        opp_unseen_pool = (opp_h * unseen).sum(dim=1) / 6.0                     # [N, 32]
+
+        # Exact hidden opp HP & alive minus public estimate (zero when all mons revealed!)
+        true_opp_hp = (pfl[:, :, 0].clamp(0.0, 1.0) * pres.squeeze(-1)).sum(dim=1) / 6.0
+        true_opp_alive = ((pfl[:, :, 0] > 1e-4).float() * pres.squeeze(-1)).sum(dim=1) / 6.0
+        priv_hp_delta = torch.stack([true_opp_hp - ctx[:, 6], true_opp_alive - ctx[:, 4]], dim=-1)
+
+        # Own team encoding so network sees true hidden matchup (e.g., hidden Golem vs our Starmie/Zapdos)
+        osp = self.sp_emb(own_ids.long()[:, 0:6].clamp(0, self.n_species - 1))  # [N, 6, 12]
+        ohp = own_hp.float().clamp(0.0, 1.0).unsqueeze(-1)                      # [N, 6, 1]
+        oal = (ohp > 1e-4).float()
+        oact = torch.zeros_like(ohp)
+        oact[:, 0, 0] = 1.0
+        own_h = self.own_mlp(torch.cat([osp, ohp, oal, oact], dim=-1))          # [N, 6, 24]
+        own_pres = (own_ids[:, 0:6] > 0).float().unsqueeze(-1)
+        own_pool = (own_h * own_pres).sum(dim=1) / 6.0                          # [N, 24]
+
+        st_ctx = ctx.index_select(1, self._state_idx)
+        h_in = torch.cat(
+            [pub_probs.float(), st_ctx.float(), own_pool, opp_all_pool, opp_unseen_pool, priv_hp_delta],
+            dim=-1,
+        )
+        delta_logit = 2.5 * torch.tanh(self.head(h_in).squeeze(-1) / 2.5)
+
+        v_pub = (pub_probs.float()[:, 0] + 0.5 * pub_probs.float()[:, 2]).clamp(1e-4, 1.0 - 1e-4)
+        base_logit = torch.log(v_pub / (1.0 - v_pub))
+        return torch.sigmoid(base_logit + delta_logit)
+
+
+class PrivilegedCriticCorrector:
+    """Out-of-sample Asymmetric Privileged Critic V_priv(o_t, h_opp) + companion RNG martingale for GAE.
+
+    Removes BOTH hidden-team/reveal luck AND exact RNG luck from policy advantages A_t with ZERO policy
+    bias, while NEVER modifying the public value head targets (public value head stays 100% honest!).
+    """
+
+    def __init__(
+        self,
+        device: torch.device,
+        *,
+        hidden: int = 64,
+        lr: float = 3e-4,
+        weight_decay: float = 1e-2,
+        warmup_iters: int = 5,
+        fit_epochs: int = 1,
+        batch_size: int = 8192,
+    ):
+        self.device = device
+        self.warmup_iters = max(1, int(warmup_iters))
+        self.fit_epochs = max(1, int(fit_epochs))
+        self.batch_size = max(512, int(batch_size))
+        self.net = _PrivCriticNet(hidden=hidden).to(device)
+        self.opt = torch.optim.AdamW(self.net.parameters(), lr=lr, weight_decay=weight_decay)
+        # Companion chance-martingale weight net specifically for delta_priv = V_priv(s_{t+1}) - V_priv(s_t)
+        self.luck_priv = MartingaleLuckCorrector(
+            device, warmup_iters=warmup_iters, fit_epochs=max(2, self.fit_epochs), batch_size=self.batch_size, fit_lambda=0.0,
+        )
+        self.updates = 0
+        self._last_active = False
+
+    def is_active(self) -> bool:
+        return bool(self._last_active)
+
+    def state_dict(self) -> dict:
+        return {
+            "net": self.net.state_dict(),
+            "opt": self.opt.state_dict(),
+            "luck_priv": self.luck_priv.state_dict(),
+            "updates": self.updates,
+            "last_active": self._last_active,
+        }
+
+    def load_state_dict(self, sd: dict | None) -> None:
+        if not sd:
+            return
+        if "net" in sd:
+            self.net.load_state_dict(sd["net"])
+        if "opt" in sd:
+            self.opt.load_state_dict(sd["opt"])
+        if "luck_priv" in sd:
+            self.luck_priv.load_state_dict(sd["luck_priv"])
+        self.updates = int(sd.get("updates", 0))
+        self._last_active = bool(sd.get("last_active", False))
+
+    @torch.no_grad()
+    def predict(
+        self,
+        pub_probs: torch.Tensor,
+        ctx: torch.Tensor,
+        ids: torch.Tensor,
+        floats: torch.Tensor,
+        priv_ids: torch.Tensor,
+        priv_floats: torch.Tensor,
+    ) -> torch.Tensor:
+        """Predict out-of-sample V_priv(o_t, h_opp) in (0, 1) [N] float32."""
+        self.net.eval()
+        N = int(pub_probs.shape[0])
+        if N == 0:
+            return torch.zeros(0, dtype=torch.float32, device=self.device)
+        out = torch.empty(N, dtype=torch.float32, device=self.device)
+        bs = self.batch_size
+        for s in range(0, N, bs):
+            e = min(N, s + bs)
+            out[s:e] = self.net(
+                pub_probs[s:e].to(self.device, dtype=torch.float32),
+                ctx[s:e].to(self.device, dtype=torch.float32),
+                ids[s:e, 0:6].to(self.device),
+                floats[s:e, 0:60:10].to(self.device, dtype=torch.float32),
+                priv_ids[s:e].to(self.device),
+                priv_floats[s:e].to(self.device),
+            )
+        return out
+
+    @torch.no_grad()
+    def compute_double_luck_gae(
+        self,
+        pub_probs: torch.Tensor,
+        ctx: torch.Tensor,
+        ids: torch.Tensor,
+        floats: torch.Tensor,
+        priv_ids: torch.Tensor,
+        priv_floats: torch.Tensor,
+        luck_m: torch.Tensor,
+        action: torch.Tensor,
+        start: torch.Tensor,
+        length: torch.Tensor,
+        reward: torch.Tensor,
+        truncated: torch.Tensor | None = None,
+        *,
+        gae_lambda: float = 0.5,
+    ) -> dict[str, torch.Tensor | float | bool]:
+        """Strictly out-of-sample double-luck-adjusted GAE (privileged baseline + RNG martingale).
+
+        Auto-gates on unseen Brier improvement (brier_priv < brier_pub - 0.0003) and 1-step TD variance
+        reduction. Never modifies public value targets!
+        """
+        dev = pub_probs.device
+        G = int(length.numel())
+        N = int(pub_probs.shape[0])
+        if G == 0 or N == 0:
+            return {
+                "active": False,
+                "adv": pub_probs.new_zeros((N,), dtype=torch.float32),
+                "delta_priv": pub_probs.new_zeros((N,), dtype=torch.float32),
+                "brier_pub": 0.0,
+                "brier_priv": 0.0,
+                "td_var_ratio": 1.0,
+                "adv_var_ratio": 1.0,
+                "max_act_z": 0.0,
+            }
+
+        v_priv = self.predict(pub_probs, ctx, ids, floats, priv_ids, priv_floats).to(dev)
+        v_pub = (pub_probs.float()[:, 0] + 0.5 * pub_probs.float()[:, 2]).clamp(0.0, 1.0)
+
+        T = int(length.max().item())
+        pos = torch.arange(N, device=dev, dtype=torch.long) - torch.repeat_interleave(start.long(), length.long())
+        row = torch.repeat_interleave(torch.arange(G, device=dev, dtype=torch.long), length.long())
+        g_ar = torch.arange(G, device=dev, dtype=torch.long)
+
+        r = reward.long()
+        z_term = 0.5 * (r.float() + 1.0)
+        z_flat = torch.repeat_interleave(z_term, length.long())
+
+        V_pub = torch.zeros(G, T + 1, dtype=torch.float32, device=dev)
+        V_prv = torch.zeros(G, T + 1, dtype=torch.float32, device=dev)
+        V_pub[row, pos] = v_pub
+        V_prv[row, pos] = v_priv
+        V_pub[g_ar, length.long()] = z_term
+        V_prv[g_ar, length.long()] = z_term
+        if truncated is not None and bool(truncated.any()):
+            g_t = torch.nonzero(truncated.bool(), as_tuple=False).squeeze(1)
+            lt = length.long()[g_t]
+            V_pub[g_t, lt] = V_pub[g_t, lt - 1]
+            V_prv[g_t, lt] = V_prv[g_t, lt - 1]
+
+        valid = torch.zeros(G, T, dtype=torch.bool, device=dev)
+        valid[row, pos] = True
+        d_pub = (V_pub[:, 1:] - V_pub[:, :-1]) * valid.float()
+        d_prv = (V_prv[:, 1:] - V_prv[:, :-1]) * valid.float()
+        d_pub_flat = d_pub[row, pos]
+        d_prv_flat = d_prv[row, pos]
+
+        # Out-of-sample RNG martingale specifically for delta_priv
+        l_prv_flat = self.luck_priv.predict_luck(ctx, luck_m).to(dev)
+        use_l_prv = (self.luck_priv.updates >= self.warmup_iters) and (
+            float((d_prv_flat - l_prv_flat).var(unbiased=False).item())
+            < 0.995 * max(float(d_prv_flat.var(unbiased=False).item()), 1e-12)
+        )
+        l_eff_flat = l_prv_flat if use_l_prv else torch.zeros_like(l_prv_flat)
+        L_mat = torch.zeros(G, T, dtype=torch.float32, device=dev)
+        L_mat[row, pos] = l_eff_flat
+
+        # Unseen Brier audit (excluding truncated games)
+        if truncated is not None and bool(truncated.any()):
+            not_trunc = ~torch.repeat_interleave(truncated.bool(), length.long())
+        else:
+            not_trunc = torch.ones(N, dtype=torch.bool, device=dev)
+
+        if bool(not_trunc.any()):
+            brier_pub = float(((v_pub[not_trunc] - z_flat[not_trunc]) ** 2).mean().item())
+            brier_priv = float(((v_priv[not_trunc] - z_flat[not_trunc]) ** 2).mean().item())
+        else:
+            brier_pub = brier_priv = 0.0
+
+        td_var_pub = float(d_pub_flat.var(unbiased=False).item())
+        td_var_dbl = float((d_prv_flat - l_eff_flat).var(unbiased=False).item())
+        td_var_ratio = td_var_dbl / max(td_var_pub, 1e-12)
+
+        # Compute raw public GAE vs double-luck privileged GAE
+        adv_pub_m = torch.zeros(G, T, dtype=torch.float32, device=dev)
+        adv_dbl_m = torch.zeros(G, T, dtype=torch.float32, device=dev)
+        acc_p = torch.zeros(G, dtype=torch.float32, device=dev)
+        acc_d = torch.zeros(G, dtype=torch.float32, device=dev)
+        zero_g = torch.zeros(G, dtype=torch.float32, device=dev)
+        for t in range(T - 1, -1, -1):
+            nxt = valid[:, t + 1].float() if t + 1 < T else zero_g
+            acc_p = 2.0 * d_pub[:, t] + gae_lambda * acc_p * nxt
+            acc_d = 2.0 * (d_prv[:, t] - L_mat[:, t]) + gae_lambda * acc_d * nxt
+            adv_pub_m[:, t] = acc_p
+            adv_dbl_m[:, t] = acc_d
+
+        adv_pub = adv_pub_m[row, pos]
+        adv_dbl = adv_dbl_m[row, pos]
+        adv_var_ratio = float(adv_dbl.var(unbiased=False).item()) / max(float(adv_pub.var(unbiased=False).item()), 1e-12)
+
+        # Per-action zero-bias check on l_prv
+        max_act_z = 0.0
+        act_d = action.to(dev)
+        if float(l_prv_flat.std(unbiased=False).item()) > 1e-9:
+            for a_slot in range(9):
+                m_a = act_d == a_slot
+                cnt = int(m_a.sum().item())
+                if cnt >= 200:
+                    xa = l_prv_flat[m_a]
+                    se_a = float(xa.std(unbiased=False).item()) / (cnt ** 0.5)
+                    if se_a > 1e-12:
+                        max_act_z = max(max_act_z, abs(float(xa.mean().item())) / se_a)
+
+        active = (
+            (self.updates >= self.warmup_iters)
+            and (brier_priv < brier_pub - 3e-4)
+            and (td_var_ratio < 0.99)
+        )
+        self._last_active = active
+        return {
+            "active": active,
+            "adv": adv_dbl if active else adv_pub,
+            "delta_priv": d_prv_flat,
+            "brier_pub": brier_pub,
+            "brier_priv": brier_priv,
+            "td_var_ratio": td_var_ratio,
+            "adv_var_ratio": adv_var_ratio,
+            "max_act_z": max_act_z,
+        }
+
+    def fit(
+        self,
+        pub_probs: torch.Tensor,
+        ctx: torch.Tensor,
+        ids: torch.Tensor,
+        floats: torch.Tensor,
+        priv_ids: torch.Tensor,
+        priv_floats: torch.Tensor,
+        y_score_unclipped: torch.Tensor,
+        luck_m: torch.Tensor,
+        delta_priv: torch.Tensor,
+    ) -> float:
+        """Fit V_priv on current iter's unclipped luck-adjusted returns + companion RNG martingale."""
+        N = int(pub_probs.shape[0])
+        if N < 64:
+            return 0.0
+        self.net.train()
+        pr_d = pub_probs.to(self.device, dtype=torch.float32)
+        ctx_d = ctx.to(self.device, dtype=torch.float32)
+        oids_d = ids[:, 0:6].to(self.device)
+        ohp_d = floats[:, 0:60:10].to(self.device, dtype=torch.float32)
+        pids_d = priv_ids.to(self.device)
+        pfl_d = priv_floats.to(self.device)
+        y_d = y_score_unclipped.to(self.device, dtype=torch.float32)
+        bs = self.batch_size
+        last_loss = 0.0
+        for _ in range(self.fit_epochs):
+            perm = torch.randperm(N, device=self.device)
+            for s in range(0, N, bs):
+                idx = perm[s : s + bs]
+                pred = self.net(pr_d[idx], ctx_d[idx], oids_d[idx], ohp_d[idx], pids_d[idx], pfl_d[idx])
+                loss = F.mse_loss(pred, y_d[idx])
+                self.opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
+                self.opt.step()
+                last_loss = float(loss.item())
+        self.updates += 1
+        self.luck_priv.fit(ctx_d, luck_m, delta_priv)
+        return last_loss
+

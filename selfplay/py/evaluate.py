@@ -131,16 +131,24 @@ class PolicyValuePlayer:
 
 
 class Ablated:
-    """A player with its memory and/or its battle log removed, or its own temperature (make_player's PLAYER@options)."""
+    """A player with its memory and/or its battle log removed, or its own temperature/topk (make_player's PLAYER@options)."""
 
-    def __init__(self, player, nomem: bool = False, nolog: bool = False, temperature: float | None = None, nodmg: bool = False, nopostmem: bool = False):
-        self.player, self.nomem, self.nolog, self.temperature, self.nodmg, self.nopostmem = player, nomem, nolog, temperature, nodmg, nopostmem
+    def __init__(self, player, nomem: bool = False, nolog: bool = False, temperature: float | None = None, nodmg: bool = False, nopostmem: bool = False, topk: int | None = None):
+        self.player, self.nomem, self.nolog, self.temperature, self.nodmg, self.nopostmem, self.topk = player, nomem, nolog, temperature, nodmg, nopostmem, topk
         self.d = player.d
         self.has_hist = getattr(player, "has_hist", False)
         self.stateless = getattr(player, "stateless", False)
         self.needs_events = getattr(player, "needs_events", not self.stateless)
         m_cfg = getattr(getattr(player, "model", None), "cfg", None)
         self._pre_hist_d = int(getattr(m_cfg, "hist_gru_d", 0)) if m_cfg is not None else 0
+
+    def attach(self, env, R: int, device) -> None:
+        if hasattr(self.player, "attach"):
+            self.player.attach(env, R, device)
+
+    def pre_step(self, o: dict, valid: torch.Tensor, amp: bool) -> None:
+        if hasattr(self.player, "pre_step"):
+            self.player.pre_step(o, valid, amp)
 
     def __call__(self, o: dict, rows: torch.Tensor, h: torch.Tensor, amp: bool):
         if self.nolog:
@@ -166,12 +174,16 @@ def make_player(spec: str, device):
         player = SelfPlayPlayer(load_selfplay(path, device))
     elif kind == "pv":
         player = PolicyValuePlayer(path, device)
+    elif kind == "oak":
+        from oak_rby5_player import OakRby5Player
+        player = OakRby5Player(path, device)
     else:
-        raise ValueError(f"player {spec!r}: expected sp:PATH or pv:PATH (optionally @nomem,nopostmem,nolog,t=X)")
+        raise ValueError(f"player {spec!r}: expected sp:PATH, pv:PATH, or oak:PATH (optionally @nomem,nopostmem,nolog,t=X,topk=K)")
     if not opts:
         return player
     nomem = nolog = nodmg = nopostmem = False
     temperature = None
+    topk = None
     for o in opts.split(","):
         if o == "nomem":
             nomem = True
@@ -183,14 +195,16 @@ def make_player(spec: str, device):
             nodmg = True
         elif o.startswith("t="):
             temperature = float(o[2:])
+        elif o.startswith("topk="):
+            topk = int(o[5:])
         else:
-            raise ValueError(f"player {spec!r}: unknown option {o!r} (nomem, nopostmem, nolog, nodmg, t=X)")
-    return Ablated(player, nomem=nomem, nolog=nolog, temperature=temperature, nodmg=nodmg, nopostmem=nopostmem)
+            raise ValueError(f"player {spec!r}: unknown option {o!r} (nomem, nopostmem, nolog, nodmg, t=X, topk=K)")
+    return Ablated(player, nomem=nomem, nolog=nolog, temperature=temperature, nodmg=nodmg, nopostmem=nopostmem, topk=topk)
 
 
 @torch.no_grad()
 def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float = 0.5, shares=None, threads: int = 0, seed: int = 12345,
-         temperature: float = 1.0, device=None, amp: bool | None = None, max_turns: int = 1000, lib: str | None = None) -> dict:
+         temperature: float = 1.0, topk: int = 0, device=None, amp: bool | None = None, max_turns: int = 1000, lib: str | None = None) -> dict:
     """`games` paired games (rounded up to a multiple of 4); returns the candidate's score and its standard error."""
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     amp = (device.type == "cuda") if amp is None else amp
@@ -222,7 +236,7 @@ def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float 
                 p.attach(env, R, device)
         transfer_keys = tuple(obs.keys()) if need_events else ("valid", "forced", "first", "ids", "floats", "legal")
         while not bool(done.all()):
-            o = {k: obs[k].to(device, non_blocking=True) for k in transfer_keys}
+            o = {k: obs[k].to(device, non_blocking=(device.type == "cuda")) for k in transfer_keys}
             valid = o["valid"].bool() & ~done[game_of]
             forced = o["forced"].bool()
             first = o["first"].bool()
@@ -245,10 +259,19 @@ def play(candidate, opponent, *, games: int, tables: str, teams, share_a: float 
                     h[key][rows] = hn
                 temp = getattr(player, "temperature", None)
                 temp = temperature if temp is None else temp
+                tk = getattr(player, "topk", None)
+                tk = topk if tk is None else tk
+                leg_r = o["legal"][rows] > 0
+                logits_m = logits.float().masked_fill(~leg_r, float("-inf"))
                 if temp <= 0:
-                    a = logits.argmax(-1)
+                    a = logits_m.argmax(-1)
                 else:
-                    a = torch.multinomial(torch.softmax(logits / temp, -1), 1, generator=gen).squeeze(-1)
+                    if tk > 0 and tk < logits_m.shape[-1]:
+                        top_vals, top_idx = torch.topk(logits_m, k=tk, dim=-1)
+                        logits_tk = torch.full_like(logits_m, float("-inf"))
+                        logits_tk.scatter_(1, top_idx, top_vals)
+                        logits_m = torch.where(leg_r, logits_tk, torch.full_like(logits_m, float("-inf")))
+                    a = torch.multinomial(torch.softmax(logits_m / temp, -1), 1, generator=gen).squeeze(-1)
                 actions[rows] = a
             obs = env.step(actions.to(torch.uint8).cpu())
             ended = obs["ended"].to(device).bool() & ~done
@@ -278,17 +301,23 @@ def main() -> None:
     ap.add_argument("opponent", help="sp:PATH or pv:PATH, optionally @nomem,nolog,t=X")
     ap.add_argument("--games", type=int, default=1000)
     ap.add_argument("--temperature", type=float, default=1.0, help="both players' (unless a player has its own t=X); 0: argmax")
+    ap.add_argument("--topk", type=int, default=0, help="if >0 and temperature>0, sample from top-k legal actions only")
     ap.add_argument("--seed", type=int, default=12345)
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--tables", default=str(REPO / "selfplay" / "data" / "tables"))
     ap.add_argument("--teams-a", default=str(REPO / "duel" / "teamset"))
     ap.add_argument("--teams-b", default=str(REPO / "selfplay" / "data" / "teams" / "hl_05_26" / "gen1ou"))
+    ap.add_argument("--teams-c", default=None)
+    ap.add_argument("--shares", default=None, help="comma-separated team pool weights, e.g. 1,1,1")
+    ap.add_argument("--max-turns", type=int, default=1000)
     ap.add_argument("--device", default=None)
     args = ap.parse_args()
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     c, o = make_player(args.candidate, device), make_player(args.opponent, device)
-    r = play(c, o, games=args.games, tables=args.tables, teams=(args.teams_a, args.teams_b), threads=args.threads, seed=args.seed,
-             temperature=args.temperature, device=device)
+    teams = (args.teams_a, args.teams_b, args.teams_c) if args.teams_c else (args.teams_a, args.teams_b)
+    shares = tuple(float(x) for x in args.shares.split(",")) if args.shares else None
+    r = play(c, o, games=args.games, tables=args.tables, teams=teams, shares=shares, threads=args.threads, seed=args.seed,
+             temperature=args.temperature, topk=args.topk, device=device, max_turns=args.max_turns)
     print(f"{args.candidate} vs {args.opponent}: {100 * r['score']:.1f}% ± {100 * r['se']:.1f} over {r['games']} games "
           f"({r['wins']}-{r['losses']}-{r['ties']}), {r['seconds']} s; cut off {r['cut_off']}, invalid actions {r['invalid_actions']}")
 

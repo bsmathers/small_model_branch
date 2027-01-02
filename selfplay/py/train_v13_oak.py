@@ -48,8 +48,15 @@ import evaluate as evalmod  # noqa: E402
 from cpus import available_cpus  # noqa: E402
 from distill_v65 import _load_distill_teacher, parse_team_mix  # noqa: E402
 from loxias_model import belief_loss_from_logits, belief_targets  # noqa: E402
-from luck_martingale import LUCK_M_DIM, MartingaleLuckCorrector, extract_luck_ctx, pov_step_luck  # noqa: E402
+from luck_martingale import (  # noqa: E402
+    LUCK_M_DIM,
+    MartingaleLuckCorrector,
+    PrivilegedCriticCorrector,
+    extract_luck_ctx,
+    pov_step_luck,
+)
 from model import trim_events  # noqa: E402
+from vine_rollout import run_vine_sweep  # noqa: E402
 from muon import MuonAdamW, set_optimizer_lr, split_muon_param_groups  # noqa: E402
 from oak_rby5_model import (  # noqa: E402
     NEG_LOGIT,
@@ -749,9 +756,9 @@ def flat_rl_step_v13(
         p_sc_b = v_pr_b[:, 0] + 0.5 * v_pr_b[:, 2]
         y_sc_b = tgt_v.float()[:, 0] + 0.5 * tgt_v.float()[:, 2]
         y_dr_b = tgt_v.float()[:, 2].clamp(0.0, 1.0)
-        brier_l = (4.0 * ((p_sc_b - y_sc_b) ** 2) * wn_v).mean()
+        brier_l = (((p_sc_b - y_sc_b) ** 2) * wn_v).mean()
         draw_l = (F.binary_cross_entropy(v_pr_b[:, 2].clamp(1e-6, 1.0 - 1e-6), y_dr_b, reduction="none") * wn_v).mean()
-        value_loss = brier_l + 0.15 * draw_l
+        value_loss = brier_l + 0.05 * draw_l
     else:
         value_loss = (-(tgt_v.float() * F.log_softmax(val_logits.float(), dim=-1)).sum(-1) * wn_v).mean()
 
@@ -1094,8 +1101,8 @@ def measure_trunk_grad_split(
             y_sc_b = tgt_v.float()[:, 0] + 0.5 * tgt_v.float()[:, 2]
             y_dr_b = tgt_v.float()[:, 2].clamp(0.0, 1.0)
             val_l = vf_coef * (
-                (4.0 * ((p_sc_b - y_sc_b) ** 2) * wn_v).mean()
-                + 0.15 * (F.binary_cross_entropy(v_pr_b[:, 2].clamp(1e-6, 1.0 - 1e-6), y_dr_b, reduction="none") * wn_v).mean()
+                (((p_sc_b - y_sc_b) ** 2) * wn_v).mean()
+                + 0.05 * (F.binary_cross_entropy(v_pr_b[:, 2].clamp(1e-6, 1.0 - 1e-6), y_dr_b, reduction="none") * wn_v).mean()
             )
         else:
             val_l = vf_coef * (-(tgt_v.float() * F.log_softmax(val_logits.float(), dim=-1)).sum(-1) * wn_v).mean()
@@ -1775,6 +1782,7 @@ def build_bptt_chunks(
     seq_len: int,
     device: torch.device,
     val_unfiltered: bool = False,
+    include_priv: bool = True,
 ) -> dict[str, torch.Tensor]:
     """Slice complete contiguous trajectories into fixed `seq_len` BPTT chunks for recurrent GRU PPO.
 
@@ -1837,7 +1845,7 @@ def build_bptt_chunks(
         "val_w": chunk_vw,
         "h_init": _gpu_gather(cg_data["h_prev"], cs_d),  # [C, hist_d]
     }
-    if "priv_ids" in cg_data and "priv_floats" in cg_data:
+    if include_priv and "priv_ids" in cg_data and "priv_floats" in cg_data:
         out["priv_ids"] = _gpu_gather(cg_data["priv_ids"], safe_d)
         out["priv_floats"] = _gpu_gather(cg_data["priv_floats"], safe_d)
     return out
@@ -2143,6 +2151,11 @@ class CompleteGameCollector:
         midgame_max_alive: int = 10,
         collect_priv: bool = False,
         collect_luck: bool = False,
+        vine_pairs_per_sweep: int = 0,
+        vine_every_turns: int = 6,
+        vine_horizon: int = 8,
+        vine_max_pairs_per_iter: int = 0,
+        vine_min_z_neq: float = 0.05,
         seed: int = 0,
     ):
         self.envs = list(envs)
@@ -2151,6 +2164,11 @@ class CompleteGameCollector:
         self.hist_d = int(cfg.hist_gru_d) + int(getattr(cfg, "post_mem_d", 0))
         self.collect_priv = bool(collect_priv)
         self.collect_luck = bool(collect_luck)
+        self.vine_pairs_per_sweep = max(0, int(vine_pairs_per_sweep))
+        self.vine_every_turns = max(1, int(vine_every_turns))
+        self.vine_horizon = max(1, int(vine_horizon))
+        self.vine_max_pairs_per_iter = max(0, int(vine_max_pairs_per_iter))
+        self.vine_min_z_neq = float(vine_min_z_neq)
         self.act_full_fn = act_full_fn or (_act_v13_full_rec if self.hist_d > 0 else _act_v13_full)
         self.act_pol_fn = act_pol_fn or (_act_v13_pol_rec if self.hist_d > 0 else _act_v13_pol)
         self.team_exp3 = team_exp3
@@ -2244,6 +2262,7 @@ class CompleteGameCollector:
         games_per_iter: int,
         pool_opp: OakRby5Model | None = None,
         pool_frac: float = 0.0,
+        priv_critic=None,
     ) -> tuple[dict[str, torch.Tensor], dict]:
         model.eval()
         if pool_opp is not None:
@@ -2273,6 +2292,9 @@ class CompleteGameCollector:
         pool_wins = 0.0
         pool_games = 0
         turns_run = 0
+        vine_chunks: list[dict[str, torch.Tensor]] = []
+        vine_pairs_total = 0
+        vine_term_total = 0
         team_ids_list, team_probs_list, team_out_list = [], [], []
         mut_ids_list, mut_probs_list, mut_out_list = [], [], []
 
@@ -2475,6 +2497,36 @@ class CompleteGameCollector:
                 else:
                     self._pending_eg[i] = None
 
+                # Optional TRPO "Vine" CRN counterfactual sweep while lane `i` is paused before env.step()
+                if (
+                    self.vine_pairs_per_sweep > 0
+                    and vine_pairs_total < self.vine_max_pairs_per_iter
+                    and (turns_run % self.vine_every_turns == 0)
+                ):
+                    rem_v = self.vine_max_pairs_per_iter - vine_pairs_total
+                    vc = run_vine_sweep(
+                        self.envs[i],
+                        raw,
+                        probs_a,
+                        safe_logp,
+                        action,
+                        h_prev,
+                        self.h[i] if self.h is not None else None,
+                        model,
+                        self.act_full_fn,
+                        amp,
+                        gen,
+                        max_pairs=min(self.vine_pairs_per_sweep, rem_v),
+                        horizon=self.vine_horizon,
+                        min_game=pg,
+                        min_z_neq=self.vine_min_z_neq,
+                        priv_critic=priv_critic,
+                    )
+                    if vc is not None:
+                        vine_chunks.append(vc)
+                        vine_pairs_total += int(vc["n_pairs"].item())
+                        vine_term_total += int(vc["n_term"].item())
+
                 self._prev_turn[i].copy_(raw["turn"])
                 pre_fn = (
                     (lambda e=self.envs[i], m=self.ovo_per_lane, nb=self.eg_rescore: e.rescore_1v1(m, nb))
@@ -2505,6 +2557,11 @@ class CompleteGameCollector:
 
         n_capped = int(self.buf.n_capped)
         data = self.buf.take()
+        if vine_chunks and data:
+            v_keys = ("ids", "floats", "legal", "action", "safe_logp", "adv", "row_w") + (
+                ("h_prev",) if (self.hist_d > 0 and "h_prev" in vine_chunks[0]) else ()
+            )
+            data["vine"] = {k: torch.cat([c[k] for c in vine_chunks], dim=0) for k in v_keys}
         plr_size = sum(a.size for a in self.plr_archives) if self.plr_archives is not None else 0
         plr_mean_s = (
             float(np.mean([a.scores[:a.size].mean() for a in self.plr_archives if a.size > 0]))
@@ -2514,6 +2571,7 @@ class CompleteGameCollector:
         stats = {
             "games": total_ended, "capped": n_capped, "turns": turns_run, "pool_wins": pool_wins, "pool_games": pool_games,
             "plr_size": plr_size, "plr_restored": total_restored, "plr_mean_s": plr_mean_s,
+            "vine_pairs": vine_pairs_total, "vine_term": vine_term_total,
         }
         return data, stats
 
@@ -3548,6 +3606,15 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             out_dir, pool_model, max_iter=start_it, max_snaps=args.pool_size,
             stratified=bool(args.pool_stratified), stats_out=pool_seed_stats,
         )
+        if not pool_snaps and str(args.pool_seed_dir).strip():
+            ext_snaps = _seed_historical_pool(
+                Path(str(args.pool_seed_dir).strip()), pool_model, max_iter=10**9, max_snaps=args.pool_size,
+                stratified=bool(args.pool_stratified), stats_out=pool_seed_stats,
+            )
+            if ext_snaps:
+                # Shift external parent-run iter numbers strictly below 0 so new-run stratified eviction stays ordered
+                max_ext = max(x[0] for x in ext_snaps)
+                pool_snaps = [(it_e - max_ext - 1, sd_e) for it_e, sd_e in ext_snaps]
         pool_fnt_mig = int(pool_seed_stats.get("fnt_migrated", 0))
         if not pool_snaps:
             pool_snaps.append((start_it, {k: v.detach().cpu().clone() for k, v in ema.state_dict().items()}))
@@ -3605,7 +3672,20 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
         f"{col_mode} on {device} ({n_threads}t)",
     )
 
-    collect_priv_cg = bool(cfg.belief_head and args.bel_w > 0.0 and use_rec)
+    priv_critic = None
+    if args.priv_critic and args.complete_games:
+        priv_critic = PrivilegedCriticCorrector(
+            device,
+            warmup_iters=int(args.luck_warmup),
+        )
+        if resumed:
+            ck_pc = torch.load(latest_path, map_location="cpu", weights_only=False).get("priv_critic")
+            priv_critic.load_state_dict(ck_pc)
+        log(
+            out_dir,
+            f"priv_critic enabled: warmup={args.luck_warmup} (resumed updates={priv_critic.updates}, active={priv_critic.is_active()})",
+        )
+    collect_priv_cg = bool((cfg.belief_head and args.bel_w > 0.0 and use_rec) or (priv_critic is not None))
     luck_corr = None
     if args.luck_martingale and args.complete_games:
         luck_corr = MartingaleLuckCorrector(
@@ -3624,6 +3704,12 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             f"warmup={args.luck_warmup} val_lam={args.luck_td_lambda:g} fit_lam={args.luck_fit_lambda:g} "
             f"(resumed updates={luck_corr.updates})",
         )
+    if args.vine_pairs > 0 and args.vine_max_pairs > 0 and args.complete_games:
+        log(
+            out_dir,
+            f"TRPO Vine enabled: pairs/sweep={args.vine_pairs} every={args.vine_every}t H={args.vine_horizon} "
+            f"max_pairs/iter={args.vine_max_pairs} coef={args.vine_coef:g} min_z={args.vine_min_z_neq:g}",
+        )
     if args.complete_games:
         col = CompleteGameCollector(
             envs, device, cfg,
@@ -3641,7 +3727,12 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
             midgame_min_alive=args.midgame_min_alive,
             midgame_max_alive=args.midgame_max_alive,
             collect_priv=collect_priv_cg,
-            collect_luck=bool(luck_corr is not None),
+            collect_luck=bool(luck_corr is not None or priv_critic is not None),
+            vine_pairs_per_sweep=int(args.vine_pairs),
+            vine_every_turns=int(args.vine_every),
+            vine_horizon=int(args.vine_horizon),
+            vine_max_pairs_per_iter=int(args.vine_max_pairs),
+            vine_min_z_neq=float(args.vine_min_z_neq),
             seed=args.seed + start_it,
         )
     else:
@@ -3719,6 +3810,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     model, amp, gen,
                     games_per_iter=args.games_per_iter,
                     pool_opp=pool_model, pool_frac=args.pool_frac,
+                    priv_critic=priv_critic,
                 )
             else:
                 b, boot, cstats = col.run(model, amp, gen, pool_opp=pool_model, pool_frac=args.pool_frac)
@@ -3740,36 +3832,67 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     td_lambda=args.td_lambda, gae_lambda=args.gae_lambda,
                 )
                 luck_str = ""
-                if luck_corr is not None and "luck_m" in cg_data:
+                ctx_l = None
+                luck_m_d = None
+                if (luck_corr is not None or priv_critic is not None) and "luck_m" in cg_data:
+                    cg_act_d = cg_data["action"].to(device)
                     ctx_l = extract_luck_ctx(
                         cg_probs,
                         cg_data["floats"].to(device),
-                        cg_data["action"].to(device),
+                        cg_act_d,
                         cg_data["legal"].to(device),
                     )
                     luck_m_d = cg_data["luck_m"].to(device)
-                    lres = luck_corr.apply_out_of_sample(
-                        ctx_l, luck_m_d, cg_probs, cg_data["action"].to(device),
-                        cg_start, cg_len, cg_rew, cg_trunc,
-                        val_lambda=float(args.luck_td_lambda),
-                        gae_lambda=float(args.gae_lambda),
-                        apply_to_adv=bool(args.luck_adv),
-                    )
-                    if lres["active"]:
-                        f_tgt_v = lres["tgt_v"]
-                        if args.luck_adv:
-                            f_adv = lres["adv"]
-                    luck_corr.fit(ctx_l, luck_m_d, lres["fit_target"])
-                    st_l = (
-                        "ON"
-                        if lres["active"]
-                        else (f"w{luck_corr.updates}/{args.luck_warmup}" if luck_corr.updates < args.luck_warmup else "gate")
-                    )
-                    luck_str = (
-                        f" | luck_m({st_l},dv={lres['dvar_ratio']:.3f},"
-                        f"zv={lres['zvar_ratio']:.3f},z={lres['max_act_z']:.1f}s)"
-                    )
-                    del ctx_l, luck_m_d
+                    if luck_corr is not None:
+                        lres = luck_corr.apply_out_of_sample(
+                            ctx_l, luck_m_d, cg_probs, cg_act_d,
+                            cg_start, cg_len, cg_rew, cg_trunc,
+                            val_lambda=float(args.luck_td_lambda),
+                            gae_lambda=float(args.gae_lambda),
+                            apply_to_adv=bool(args.luck_adv),
+                        )
+                        if lres["active"]:
+                            f_tgt_v = lres["tgt_v"]
+                            if args.luck_adv:
+                                f_adv = lres["adv"]
+                        luck_corr.fit(ctx_l, luck_m_d, lres["fit_target"])
+                        st_l = (
+                            "ON"
+                            if lres["active"]
+                            else (f"w{luck_corr.updates}/{args.luck_warmup}" if luck_corr.updates < args.luck_warmup else "gate")
+                        )
+                        luck_str += (
+                            f" | luck_m({st_l},dv={lres['dvar_ratio']:.3f},"
+                            f"zv={lres['zvar_ratio']:.3f},z={lres['max_act_z']:.1f}s)"
+                        )
+                    if priv_critic is not None and "priv_ids" in cg_data and "priv_floats" in cg_data:
+                        pres = priv_critic.compute_double_luck_gae(
+                            cg_probs, ctx_l,
+                            cg_data["ids"], cg_data["floats"],
+                            cg_data["priv_ids"], cg_data["priv_floats"],
+                            luck_m_d, cg_act_d,
+                            cg_start, cg_len, cg_rew, cg_trunc,
+                            gae_lambda=float(args.gae_lambda),
+                        )
+                        if pres["active"]:
+                            f_adv = pres["adv"]
+                        y_sc_priv = f_tgt_v[:, 0] + 0.5 * f_tgt_v[:, 2]
+                        priv_critic.fit(
+                            cg_probs, ctx_l,
+                            cg_data["ids"], cg_data["floats"],
+                            cg_data["priv_ids"], cg_data["priv_floats"],
+                            y_sc_priv, luck_m_d, pres["delta_priv"],
+                        )
+                        st_p = (
+                            "ON"
+                            if pres["active"]
+                            else (f"w{priv_critic.updates}/{args.luck_warmup}" if priv_critic.updates < args.luck_warmup else "gate")
+                        )
+                        luck_str += (
+                            f" | priv_g({st_p},br={pres['brier_pub']:.4f}->{pres['brier_priv']:.4f},"
+                            f"td={pres['td_var_ratio']:.3f},av={pres['adv_var_ratio']:.3f})"
+                        )
+                    del ctx_l, luck_m_d, cg_act_d
                 cg_qexp = cg_data["q_exp"].to(device)
                 cg_qpick = cg_data["q_pick"].to(device)
                 f_q_tgt, f_q_adv = complete_game_sarsa_targets(
@@ -3880,6 +4003,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 bptt_chunks = build_bptt_chunks(
                     cg_data, f_adv, f_tgt_v, f_q_tgt, kept_idx, row_w,
                     seq_len=bptt_k, device=device, val_unfiltered=val_unfilt,
+                    include_priv=bool(cfg.belief_head and args.bel_w > 0.0),
                 )
                 if not bptt_chunks:
                     continue
@@ -4270,6 +4394,80 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     grad_norm_t = grad_norm_t + gn_t.float()
                     opt_steps += 1
 
+            # Optional TRPO "Vine" policy-only counterfactual PPO steps (vf_coef=0 so value calibration stays untouched)
+            vine_str = ""
+            vine_d = cg_data.get("vine") if (args.complete_games and isinstance(cg_data, dict)) else None
+            if vine_d is not None and args.vine_coef > 0.0 and int(vine_d["ids"].shape[0]) >= 64:
+                v_ids = vine_d["ids"].to(device, non_blocking=True)
+                v_fl = vine_d["floats"].to(device, non_blocking=True)
+                v_leg = vine_d["legal"].to(device, non_blocking=True)
+                v_act = vine_d["action"].to(device, non_blocking=True)
+                v_slp = vine_d["safe_logp"].to(device, non_blocking=True)
+                v_adv = vine_d["adv"].to(device, non_blocking=True)
+                v_w = vine_d["row_w"].to(device, non_blocking=True)
+                v_h = vine_d["h_prev"].to(device, non_blocking=True) if "h_prev" in vine_d else None
+                n_v = int(v_ids.shape[0])
+                v_ref_slp = None
+                if ref_model is not None:
+                    ref_model.eval()
+                    v_ref_slp = torch.zeros_like(v_slp, dtype=torch.float16)
+                    with torch.no_grad():
+                        for rs in range(0, n_v, ub_r_rows):
+                            re_i = min(n_v, rs + ub_r_rows)
+                            if v_h is not None:
+                                v_ref_slp[rs:re_i] = _ref_pol_slp_bptt(
+                                    ref_model, v_ids[rs:re_i], v_fl[rs:re_i], v_leg[rs:re_i], v_h[rs:re_i], 1, amp,
+                                )
+                            else:
+                                v_ref_slp[rs:re_i] = _ref_pol_slp_flat(
+                                    ref_model, v_ids[rs:re_i], v_fl[rs:re_i], v_leg[rs:re_i], amp,
+                                )
+                v_zero_tgt = torch.zeros((ub, 3), dtype=torch.float32, device=device)
+                v_zero_q = torch.zeros((ub,), dtype=torch.float32, device=device)
+                v_perm = torch.randperm(n_v, generator=gen, device=device)
+                v_steps = 0
+                for s in range(0, n_v, mb):
+                    grp_v = v_perm[s : s + mb]
+                    g_nv = int(grp_v.numel())
+                    if g_nv < 64:
+                        continue
+                    g_vw_mean = v_w[grp_v].mean()
+                    opt.zero_grad(set_to_none=True)
+                    for k in range(0, g_nv, ub):
+                        sl_v = grp_v[k : k + ub]
+                        m_nv = int(sl_v.numel())
+                        loss_v, _ = flat_rl_step_v13(
+                            model,
+                            v_ids[sl_v], v_fl[sl_v], v_leg[sl_v], v_act[sl_v], v_slp[sl_v],
+                            v_adv[sl_v], v_zero_tgt[:m_nv], v_zero_q[:m_nv], v_w[sl_v],
+                            None, None, None, None, None,
+                            amp=amp, clip=args.clip, policy_coef=float(args.vine_coef),
+                            vf_coef=0.0, kl_coef=args.kl_coef, magnet_t=magnet_t,
+                            q_coef=0.0, pp_w=0.0, bel_w=0.0,
+                            magnet_kind=args.magnet_kind,
+                            dual_clip=args.dual_clip, rnad_eta=args.rnad_eta,
+                            ref_safe_logp=v_ref_slp[sl_v] if v_ref_slp is not None else None,
+                            pol_w_mean=g_vw_mean,
+                            val_rank_w=0.0,
+                            val_brier=False,
+                            h_in=v_h[sl_v] if v_h is not None else None,
+                            seq_len=1,
+                        )
+                        (loss_v * (float(m_nv) / float(g_nv))).backward()
+                    if base_params_freeze is not None:
+                        for p in base_params_freeze:
+                            p.grad = None
+                    gn_v = torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
+                    opt.step()
+                    grad_norm_t = grad_norm_t + gn_v.float()
+                    opt_steps += 1
+                    v_steps += 1
+                v_rms = float(v_adv.float().pow(2).mean().sqrt().item())
+                v_pairs = int(cstats.get("vine_pairs", n_v // 2))
+                v_term_pct = 100.0 * float(cstats.get("vine_term", 0)) / max(2 * v_pairs, 1)
+                vine_str = f" | vine({v_pairs}p,{v_steps}st,rms={v_rms:.3f},tm={v_term_pct:.0f}%)"
+                del v_ids, v_fl, v_leg, v_act, v_slp, v_adv, v_w, v_h, v_ref_slp
+
             sums = {k: float(v.item()) for k, v in sums_t.items()}
             grad_norm_sum = float(grad_norm_t.item())
             update_ema(ema, model, args.ema)
@@ -4472,7 +4670,7 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 f"H {avg.get('H', 0):.3f} Hn {avg.get('Hn', 0):.3f} p99 {100*avg.get('p99', 0):.1f}% "
                 f"clip {avg.get('clip', 0):.3f} KL {kl_step:.4f}/{kl_iter:.4f}{klt_str}{rnad_str} mag {magnet:.4f} gn {grad_norm_sum/max(opt_steps,1):.2f} | "
                 f"lr {lr:.2e}{lr_w_str} steps {opt_steps} | act {t1-t0:.1f}s tr {t2-t1:.1f}s(p={t_prep_done-t1:.1f},r={t_ref_done-t_prep_done:.1f},b={t2-t_ref_done:.1f}) mem {mem_gb:.1f}GiB"
-                f"{gpu_str}{g_str}{eg_str}{plr_str}{pool_str}{exp3_str}{luck_str}{mem_b_str}",
+                f"{gpu_str}{g_str}{eg_str}{plr_str}{pool_str}{exp3_str}{luck_str}{vine_str}{mem_b_str}",
             )
 
             # Out-of-sample isotonically-calibrated WLD entropy & KL miscalibration audit (D treated as 0.5)
@@ -4572,6 +4770,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                     payload["ref_model"] = ref_model.state_dict()
                 if luck_corr is not None:
                     payload["luck_corrector"] = luck_corr.state_dict()
+                if priv_critic is not None:
+                    payload["priv_critic"] = priv_critic.state_dict()
                 atomic_save(payload, latest_path)
                 if save_ckpt:
                     atomic_save(payload, out_dir / f"latest_{it}.pt")
@@ -4615,6 +4815,8 @@ def run_rl(args, cfg: OakRby5Config, out_dir: Path, device: torch.device, amp: b
                 payload["ref_model"] = ref_model.state_dict()
             if luck_corr is not None:
                 payload["luck_corrector"] = luck_corr.state_dict()
+            if priv_critic is not None:
+                payload["priv_critic"] = priv_critic.state_dict()
             atomic_save(payload, latest_path)
         col.close()
 
@@ -4660,10 +4862,11 @@ _CONFIG_SCHEMA: dict[str, set[str]] = {
         "clip", "dual_clip", "rnad_eta", "rnad_every", "policy_coef", "vf_coef", "val_rank_w", "kl_coef", "q_coef", "q_td_mix", "pp_w", "bel_w",
         "jepa_w", "jepa_steps", "jepa_val_equiv_w", "jepa_var_w", "jepa_trunk_scale", "jepa_pol_w", "jepa_delta",
         "gamma", "td_lambda", "gae_lambda", "timeout_loss", "adv_winsor", "adv_target_rms",
-        "luck_martingale", "luck_val_brier", "luck_adv", "luck_warmup", "luck_td_lambda", "luck_fit_lambda",
+        "luck_martingale", "luck_val_brier", "luck_adv", "luck_warmup", "luck_td_lambda", "luck_fit_lambda", "priv_critic",
+        "vine_pairs", "vine_every", "vine_horizon", "vine_max_pairs", "vine_coef", "vine_min_z_neq",
         "adv_filt_mode", "val_unfiltered", "q_spread_keep", "q_spread_floor", "q_spread_warmup",
         "ht_top_frac", "ht_low_frac", "adv_filt_rate", "adv_filt_thresh",
-        "pool_frac", "pool_size", "pool_every", "pool_switch_every", "pool_stratified", "pool_pfsp",
+        "pool_frac", "pool_size", "pool_every", "pool_switch_every", "pool_stratified", "pool_pfsp", "pool_seed_dir",
         "ema", "iterations", "save_every", "log_grad_split_every", "val_cal_every",
         "cooldown_from", "cooldown_iters", "cooldown_save_every", "stop_after_cooldown", "swa_last",
     },
@@ -4937,6 +5140,13 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--luck-warmup", type=int, default=5)
     ap.add_argument("--luck-td-lambda", type=float, default=1.0)
     ap.add_argument("--luck-fit-lambda", type=float, default=0.0)
+    ap.add_argument("--priv-critic", action="store_true", default=False)
+    ap.add_argument("--vine-pairs", type=int, default=0)
+    ap.add_argument("--vine-every", type=int, default=6)
+    ap.add_argument("--vine-horizon", type=int, default=8)
+    ap.add_argument("--vine-max-pairs", type=int, default=0)
+    ap.add_argument("--vine-coef", type=float, default=1.0)
+    ap.add_argument("--vine-min-z-neq", type=float, default=0.05)
 
     ap.add_argument("--adv-filt-mode", choices=["q_spread", "ht", "abs", "none"], default="q_spread")
     ap.add_argument("--val-unfiltered", action="store_true", default=False)
@@ -4955,6 +5165,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--pool-switch-every", type=int, default=2)
     ap.add_argument("--pool-stratified", action="store_true", default=False)
     ap.add_argument("--pool-pfsp", action="store_true", default=False)
+    ap.add_argument("--pool-seed-dir", default="")
 
     # TeamExp3 (OU + optional above-median Exp3 on mutated OU pool)
     ap.add_argument("--team-exp3", action="store_true", default=True)

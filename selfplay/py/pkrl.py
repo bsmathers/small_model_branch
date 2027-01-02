@@ -119,6 +119,9 @@ def _load(path: Path) -> ctypes.CDLL:
         lib.pkrl_luck_dim.restype = ctypes.c_uint32
         lib.pkrl_read_step_luck.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         lib.pkrl_read_step_luck.restype = None
+    if hasattr(lib, "pkrl_read_rby5_raw"):
+        lib.pkrl_read_rby5_raw.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p] * 5
+        lib.pkrl_read_rby5_raw.restype = None
     return lib
 
 
@@ -520,6 +523,29 @@ class Env:
         else:
             self._step_luck.zero_()
         return self._step_luck
+
+    def read_rby5_raw(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Export raw battle/log/choice arrays for exact external oak rby5 encoding."""
+        if not hasattr(self.lib, "pkrl_read_rby5_raw"):
+            raise RuntimeError("libpkrl was built without pkrl_read_rby5_raw; rebuild selfplay/zig")
+        if not hasattr(self, "_rby5_raw"):
+            self._rby5_raw = (
+                torch.zeros((self.n_games, 384), dtype=torch.uint8),
+                torch.zeros((self.n_games,), dtype=torch.uint8),
+                torch.zeros((self.n_games, 4096), dtype=torch.uint8),
+                torch.zeros((self.n_games,), dtype=torch.uint16),
+                torch.zeros((self.rows, 9), dtype=torch.uint8),
+            )
+        b, r, lg, ll, sc = self._rby5_raw
+        self.lib.pkrl_read_rby5_raw(
+            self.handle,
+            ctypes.c_void_p(b.data_ptr()),
+            ctypes.c_void_p(r.data_ptr()),
+            ctypes.c_void_p(lg.data_ptr()),
+            ctypes.c_void_p(ll.data_ptr()),
+            ctypes.c_void_p(sc.data_ptr()),
+        )
+        return self._rby5_raw
 
     def stats(self) -> dict:
         s = _Stats()

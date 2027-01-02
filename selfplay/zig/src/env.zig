@@ -608,6 +608,7 @@ const Game = struct {
     rng: std.Random.DefaultPrng = undefined,
     players: [2]Player = .{ .{}, .{} },
     log: [LOG_BYTES]u8 = undefined,
+    log_len: u16 = 0,
 };
 
 const MAX_POOLS = 4;
@@ -1411,6 +1412,39 @@ pub export fn pkrl_read_step_luck(env: *Env, out: [*]f32) void {
     }
 }
 
+/// Export raw battle struct [G, 384], result [G], raw protocol log [G, 4096], log_len [G],
+/// and per-row choice bytes [2*G, 9] for exact external oak rby5 encoding in evaluate.py.
+pub export fn pkrl_read_rby5_raw(
+    env: *Env,
+    battles_out: [*]u8,
+    results_out: [*]u8,
+    logs_out: [*]u8,
+    log_lens_out: [*]u16,
+    slot_choices_out: [*]u8,
+) void {
+    const BSIZE = @sizeOf(Battle);
+    comptime std.debug.assert(BSIZE == 384);
+    comptime std.debug.assert(@sizeOf(pkmn.Result) == 1);
+    for (env.games, 0..) |*game, g| {
+        const b_bytes: *const [BSIZE]u8 = @ptrCast(&game.battle);
+        @memcpy(battles_out[g * BSIZE .. (g + 1) * BSIZE], b_bytes);
+        results_out[g] = @bitCast(game.result);
+        const ll: usize = @min(@as(usize, game.log_len), LOG_BYTES);
+        log_lens_out[g] = @intCast(ll);
+        if (ll > 0) {
+            @memcpy(logs_out[g * LOG_BYTES .. g * LOG_BYTES + ll], game.log[0..ll]);
+        }
+        for (0..2) |p| {
+            const pl = &game.players[p];
+            const r = 2 * g + p;
+            for (0..SLOTS) |s| {
+                const ci = pl.slot_choice[s];
+                slot_choices_out[r * SLOTS + s] = if (ci != NONE and ci < pl.n_choices) @bitCast(pl.choices[ci]) else 0;
+            }
+        }
+    }
+}
+
 /// The number of teams loaded into each pool (A, B).
 pub export fn pkrl_pool_sizes(env: *Env, out: *[2]u32) void {
     out.* = .{ @intCast(env.pools[0].len), @intCast(env.pools[1].len) };
@@ -1736,6 +1770,7 @@ fn stepGame(job: *Job, g: usize) !void {
             try finish(job, game, g, 0, false);
             return;
         };
+        game.log_len = @intCast(writer.pos);
         readLog(job, game, writer.buffer[0..writer.pos]);
         break :blk r;
     };
@@ -1929,6 +1964,7 @@ fn startGame(job: *Job, game: *Game, g: usize) !void {
         game.public_brn_drops = .{ 0, 0 };
         game.public_par_drops = .{ 0, 0 };
         game.start_turn = 0;
+        game.log_len = @intCast(writer.pos);
         readLog(job, game, writer.buffer[0..writer.pos]);
     }
     try observeBoth(job, game, g, .{ .{}, .{} }, .{ .{}, .{} });
